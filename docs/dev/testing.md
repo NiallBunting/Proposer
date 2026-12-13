@@ -1,0 +1,53 @@
+# Testing Proposer
+
+Use Node 24.20 or later. Run `npm ci` for a clean checkout. Use synthetic fixtures,
+temporary directories and local stand-ins. Never point automated checks at a personal
+workspace or live account.
+
+## Isolated CLI exercise
+
+Run from the repository root in a fresh shell. Keep the same temporary home throughout.
+
+```sh
+export PROPOSER_HOME="$(mktemp -d)"
+node src/cli.js receive examples/flight.json
+node src/cli.js pending
+node src/cli.js tasks
+```
+
+Expect four validated answers, one pending Inbox task and an empty task list.
+Inspect the proposed file contents. Replace TOKEN below with the pending token.
+
+```sh
+node src/cli.js approve TOKEN
+node src/cli.js tasks
+node src/cli.js history
+node src/cli.js trace 1
+node src/cli.js receive examples/flight.json
+node src/cli.js tasks
+```
+
+Expect one **Confirm the flight booking if possible** task after both deliveries. Check the
+input marker, history and completion event against [the input flow](input-flow.md).
+To check rejection, repeat in a fresh temporary home and use `reject TOKEN` instead.
+The task list should stay empty.
+
+## Choose checks by change
+
+Run a focused file with `node --test test/guard.test.js` or substitute a file below.
+Run `npm test` for the full Node suite.
+
+| Test file | What to exercise |
+| --- | --- |
+| [guard](../../test/guard.test.js) | Wire types, rejected answers, budgets, candidate integrity, policy defaults and sender tags |
+| [app](../../test/app.test.js) | Delivery, plan tampering, revocation, recovery, deduplication and version history |
+| [desktop](../../test/desktop.test.js) | Reader isolation, routing, owner edits, threads, schedules and memory |
+| [live](../../test/live.test.js) | Cursor separation, connection changes, path confinement, model context and PA permissions |
+
+For protocol changes, run `npm run protocols` with OpenSSL and loopback access.
+For desktop flows, run `npm run smoke` with a graphical session. See the
+[verification matrix](../SPEC-REVIEW.md#verification) for the scenarios covered.
+
+Prefer observable outcomes over assertions about implementation details. Supply
+fixed dates and explicit state instead of sleeping. For a security change, demonstrate
+that the forbidden effect fails and the permitted path still works.

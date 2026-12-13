@@ -1,0 +1,6 @@
+.proposer/
+node_modules/
+.DS_Store
+.proposer-sample/
+desktop/bundle.js
+dist/

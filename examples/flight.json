@@ -1,0 +1,5 @@
+{
+  "id": "sample-flight-request",
+  "from": "alice@example.com",
+  "body": "Please confirm your flight booking for the summer holiday."
+}

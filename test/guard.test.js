@@ -1,0 +1,93 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { validate, interrogate } from '../src/guard.js'
+import { decide, mode, project } from '../src/policy.js'
+import { metadata, propose } from '../src/mail.js'
+
+for (const [type, good, bad] of [
+  ['hint', 'flight', ['Flight', 'flight ', 'flight\n', 'Other', 'Unknown', 'flіght', 'flight now']],
+  ['boolean', true, ['true', 1, null, {}]],
+  ['enum', 'a', [['a'], 'A', 'c']],
+  ['choice', 'b', [{ choice: 'a' }, 'b\n']],
+  ['multiple', ['a', 'b'], [[], ['a', 'a'], ['a', 'c'], ['a', 'b', 'd']]],
+  ['integer', 2, [2.1, true, '2', -1, Infinity, 3]],
+  ['decimal', 1.25, [NaN, -1, '1.25', 3]],
+  ['date', '2028-02-29', ['2027-02-29', '2026-04-31', '2026-4-3']],
+  [
+    'datetime',
+    '2027-06-14T08:30:00+01:00',
+    ['2026-02-29T00:00:00Z', '2026-01-01T00:00:00', '2026-01-01T24:00:00Z', '2026-01-01T00:00:00+14:01']
+  ]
+]) {
+  test('strict ' + type, () => {
+    const q = { type, options: ['a', 'b', 'd'], min: 0, max: 2 }
+    assert.deepEqual(validate(q, good), good)
+    for (const value of bad) assert.throws(() => validate(q, value))
+    if (type !== 'hint') for (const v of ['Unknown', 'Other']) assert.equal(validate(q, v), v)
+  })
+}
+
+test('rejections consume budget and quarantine invalid wire data', () => {
+  const records = []
+  const ask = interrogate(
+    () => '"flight" SECRET',
+    (...args) => records.push(args),
+    1
+  )
+  assert.throws(() => ask({ type: 'hint' }), /invalid/)
+  assert.throws(() => ask({ type: 'hint' }), /budget/)
+  assert.equal(records[0][0].valid, false)
+  assert.doesNotMatch(JSON.stringify(records[0][0]), /SECRET/)
+  assert.match(records[0][1], /SECRET/)
+})
+
+const call = { tool: 'projects.create_task', project, title: 'Review flight confirmation' }
+test('reader cannot mutate the candidate and abstention is explicit', () => {
+  for (const selection of ['review', 'skip', 'Other', 'Unknown']) {
+    const ask = interrogate(
+      (q) => {
+        if (q.candidates) q.candidates.review.title = 'changed'
+        return JSON.stringify(
+          { topic: 'flight', related: true, kind: 'confirmation', select: selection }[q.id]
+        )
+      },
+      () => {}
+    )
+    assert.deepEqual(
+      propose({}, { topic: 'flight', outputs: [call.tool], project }, ask),
+      selection === 'review' ? call : undefined
+    )
+  }
+})
+
+test('policy defaults, disabled outputs, scopes and exact arguments', () => {
+  const config = { [call.tool]: 'allow' }
+  assert.equal(decide({}, 'proposer', call), 'ask')
+  assert.equal(decide(config, 'proposer', call), 'allow')
+  assert.equal(decide({ [call.tool]: 'off' }, 'proposer', call), 'off')
+  for (const actor of ['reader', 'dream', '__proto__']) assert.equal(decide(config, actor, call), 'off')
+  for (const delta of [{ project: '../pa' }, { tool: 'other' }, { title: 'custom' }, { extra: true }])
+    assert.equal(decide(config, 'proposer', { ...call, ...delta }), 'off')
+  assert.throws(() => mode({ [call.tool]: 'yes' }, call.tool))
+})
+
+test('pseudonyms are stable, key specific and domain scoped', () => {
+  const parts = (from, key = 'key') => metadata(key, { id: '1', from, body: '' }).sender.split('@')
+  const a = parts('a@one.test')
+  assert.deepEqual(a, parts('a@ONE.test'))
+  assert.notDeepEqual(a, parts('a@one.test', 'different'))
+  assert.notEqual(a[0], parts('a@two.test')[0])
+  assert.equal(a[1], parts('b@one.test')[1])
+})
+
+test('a schema-valid answer must also be in the original policy domain', () => {
+  const q = { id: 'select', type: 'choice', options: ['review', 'skip'], allowed: ['skip'] }
+  const ask = interrogate(
+    (copy) => {
+      copy.allowed.push('review')
+      return '"review"'
+    },
+    () => {}
+  )
+  assert.throws(() => ask(q), /invalid reader response/)
+})

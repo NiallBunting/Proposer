@@ -1,0 +1,37 @@
+{
+  "name": "proposer",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "start": "npm run build && electron .",
+    "cli": "node src/cli.js",
+    "build": "esbuild desktop/ui.jsx --bundle --minify --outfile=desktop/bundle.js",
+    "reader": "wat2wasm src/reader.wat -o src/reader.wasm",
+    "mac": "npm run build && node scripts/mac.js",
+    "smoke": "npm run build && node scripts/smoke.js",
+    "protocols": "node scripts/protocols.js"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "esbuild": "^0.28.2",
+    "lucide-react": "^0.577.0",
+    "playwright-core": "^1.66.0",
+    "prettier": "^3.10.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "wabt": "^1.0.39"
+  },
+  "main": "desktop/main.js",
+  "productName": "Proposer",
+  "version": "0.5.0",
+  "dependencies": {
+    "fast-xml-parser": "^5.12.1",
+    "imapflow": "^2.12.4",
+    "mailparser": "^3.15.5",
+    "nodemailer": "^10.6.7"
+  }
+}

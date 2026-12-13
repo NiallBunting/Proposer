@@ -1,0 +1,39 @@
+// Retain origin keys and monotonic event IDs for deduplication and dream checkpoints.
+// Versions have a separate lifetime. Only the project key is needed for history.
+export function expire(bus, { eventDays, conversationDays }, now) {
+  const cutoff = (days) =>
+    new Date(now.getTime() - days * 86400000).toISOString().slice(0, 19).replace('T', ' ')
+  return bus.transaction(() => {
+    bus.db.exec(`CREATE TEMP TABLE IF NOT EXISTS expired_ids(id INTEGER PRIMARY KEY);
+      DELETE FROM expired_ids;`)
+    const settled = `e.state IN ('done','failed') AND (o.state IS NULL OR o.state IN
+      ('executed','rejected','blocked','failed','conflict','skipped'))`
+    if (eventDays)
+      bus.run(
+        `INSERT INTO expired_ids SELECT e.id FROM events e LEFT JOIN operations o ON e.id=o.event
+      WHERE e.parent IS NULL AND e.topic NOT IN ('expired','chat.received') AND e.created<? AND ${settled}`,
+        cutoff(eventDays)
+      )
+    if (conversationDays) {
+      const thread = "coalesce(json_extract(e.metadata,'$.thread'),'main')"
+      bus.run(
+        `INSERT INTO expired_ids SELECT e.id FROM events e WHERE topic='chat.received' AND ${thread} IN
+        (SELECT ${thread} FROM events e LEFT JOIN operations o ON e.id=o.event WHERE e.topic='chat.received'
+        GROUP BY ${thread} HAVING max(e.created)<? AND min(${settled})=1)`,
+        cutoff(conversationDays)
+      )
+      const old = `id IN (SELECT ${thread} FROM events e JOIN expired_ids USING(id) WHERE topic='chat.received')`
+      bus.run(`DELETE FROM threads WHERE id!='main' AND ${old}`)
+      bus.run(`UPDATE threads SET title='General',project='',archived=0 WHERE id='main' AND ${old}`)
+    }
+    bus.db.exec(`INSERT OR IGNORE INTO expired_ids WITH RECURSIVE tree(id) AS
+      (SELECT id FROM expired_ids UNION ALL SELECT events.id FROM events JOIN tree ON events.parent=tree.id)
+      SELECT id FROM tree;
+      DELETE FROM trace WHERE event IN expired_ids;
+      DELETE FROM quarantine WHERE event IN expired_ids;
+      DELETE FROM operations WHERE event IN expired_ids AND event NOT IN (SELECT event FROM versions);
+      UPDATE operations SET plan=json_object('call',json_object('project',json_extract(plan,'$.call.project')))
+        WHERE event IN expired_ids;`)
+    return bus.run("UPDATE events SET topic='expired',metadata='{}' WHERE id IN expired_ids").changes
+  })
+}
