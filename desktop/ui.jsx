@@ -1,9 +1,13 @@
-import Chat from './chat.jsx'
+import { isReviewFailure } from './timeline.js'
+import Timeline, { ProposerChat, ReviewFailure } from './timeline.jsx'
+import Chat, { Decision } from './chat.jsx'
 import Scheduled from './scheduled.jsx'
-import Settings from './settings.jsx'
-import React, { useEffect, useState, useContext, createContext } from 'react'
+import Settings, { Waiting } from './settings.jsx'
+import React, { useEffect, useState, useRef, useContext, createContext } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
+  CalendarDays,
+  Wrench,
   LayoutDashboard,
   Inbox,
   CircleCheck,
@@ -36,7 +40,8 @@ import {
   ArrowLeft,
   SlidersHorizontal,
   Pencil,
-  Database
+  Database,
+  Cog
 } from 'lucide-react'
 import Landscape from './landscape.jsx'
 
@@ -53,33 +58,34 @@ const nav = {
   Scheduled: Clock3,
   Settings: Settings2
 }
-const labels = {
-  'calendar.changed': 'Calendar change',
-  'file.changed': 'File change',
-  'output.requested': 'Tool output',
-  'email.received': 'Email received',
-  'review.due': 'Project review',
-  'owner.edit': 'Workspace edit',
-  'task.due': 'Scheduled task',
-  'dream.run': 'Dreamer',
-  'chat.received': 'Chat message'
+const topics = {
+  'calendar.changed': { label: 'Calendar change', icon: CalendarDays },
+  'file.changed': { label: 'File change', icon: FileText },
+  'output.requested': { label: 'Tool output', icon: Wrench },
+  'email.received': { label: 'Email received', icon: Mail },
+  'review.due': { label: 'Project review', icon: FolderClosed },
+  'owner.edit': { label: 'Workspace edit', icon: Pencil },
+  'task.due': { label: 'Scheduled task', icon: Clock3 },
+  'dream.run': { label: 'Dreamer', icon: Moon },
+  'proposer.command': { label: 'Proposer command', icon: Bot },
+  'chat.received': { label: 'Chat message', icon: MessagesSquare }
 }
 const actors = {
   scheduler: 'Scheduler',
   external: 'Tool output',
+  inspection: 'Proposer',
   proposer: 'Proposer',
   pa: 'Personal assistant',
   dream: 'Dream worker',
   owner: 'You'
 }
-const icons = {
-  'email.received': Mail,
-  'review.due': Moon,
-  'owner.edit': Pencil,
-  'chat.received': MessagesSquare
-}
 const actionTitle = (op) =>
-  op.call.title || op.call.name || (op.call.job ? 'Memory · ' + op.call.job : 'Update project summary')
+  (op.inspection && 'Run ' + op.call.tool + ' for this input') ||
+  op.call.title ||
+  op.call.name ||
+  (op.call.tool.startsWith('workspace.') && op.call.path) ||
+  (op.call.tool === 'memory.note' && 'Save unverified memory note') ||
+  (op.call.job ? 'Memory · ' + op.call.job : 'Update project summary')
 const date = (s) =>
   new Date(s.replace(' ', 'T') + 'Z').toLocaleString(undefined, {
     day: 'numeric',
@@ -113,7 +119,8 @@ function mailParts(raw) {
 const tasks = (p) =>
   p.docs['TASKS.md'].split('\n').flatMap((line, n) => {
     const match = /^- \[([ xX])\] (.*)/.exec(line)
-    return match ? [{ p, n, done: match[1] !== ' ', text: match[2].split(' <!--')[0] }] : []
+    const input = Number(/ <!-- unverified input ([1-9]\d*) -->$/.exec(line)?.[1])
+    return match ? [{ p, n, input, done: match[1] !== ' ', text: match[2].split(' <!--')[0] }] : []
   })
 function Empty({ children }) {
   return <div className="empty">{children}</div>
@@ -179,7 +186,7 @@ function Root() {
     [collapsed, fold] = useState(false),
     [project, select] = useState(null)
   const safeToLeave = () =>
-    !document.querySelector('.editor[data-dirty="true"]') || confirm('Discard unsaved edits?')
+    !document.querySelector('.editorPane[data-dirty="true"]') || confirm('Discard unsaved edits?')
   const go = (name, id = null) => {
     if (!safeToLeave()) return
     open(null)
@@ -187,13 +194,13 @@ function Root() {
     select(id)
     document.querySelector('main')?.scrollTo(0, 0)
   }
-  const run = async (command, payload, success) => {
+  const run = async (command, payload, success, failure = notify) => {
     try {
       const response = await window.owner.request(command, payload)
       if (response.state && typeof response.state === 'object') set(response.state)
       success?.(response.result ?? response)
     } catch (e) {
-      notify(e.message.split('Error: ').pop())
+      failure(e.message.split('Error: ').pop())
     }
   }
   useEffect(() => {
@@ -218,6 +225,7 @@ function Root() {
     .map((p) => ({
       ...p,
       name:
+        p.name ||
         p.docs['PROJECT.md'].match(/^# (.+)/m)?.[1] ||
         p.id
           .split('-')
@@ -243,7 +251,8 @@ function Root() {
     Approvals: <Approvals />,
     'To-do': <Todos />,
     Projects: current ? <ProjectFiles key={current.id} item={current} /> : <Projects />,
-    Memory: <Editor item={{ name: 'Personal memory', id: '@memory', docs: data.memory }} />,
+    Memory: <ProjectFiles item={{ name: 'Personal memory', id: '@memory', entries: data.memory }} />,
+    Dreamer: <ProjectFiles item={{ name: 'Dreamer workspace', id: '@dreamer', entries: data.dreamer }} />,
     Chat: <Chat key={data.storage} app={state} sidebar={sidebar} />,
     Inputs: <Inputs />,
     Scheduled: <Scheduled app={state} />,
@@ -262,11 +271,11 @@ function Root() {
           </div>
           {Object.entries(nav).map(([key, Icon], i) => (
             <React.Fragment key={key}>
-              {[0, 7].includes(i) && <small>{i ? 'Configuration' : 'Workspace'}</small>}
+              {(i === 0 || key === 'Scheduled') && <small>{i ? 'Configuration' : 'Workspace'}</small>}
               <button className={page === key ? 'active' : ''} onClick={() => go(key)}>
                 <Icon />
                 {key}
-                {key === 'Approvals' && data.pending.length > 0 && <b>{data.pending.length}</b>}
+                {key === 'Approvals' && approvalCount(data) > 0 && <b>{approvalCount(data)}</b>}
               </button>
               {key === 'Chat' && page === 'Chat' && <div ref={mount} className="chatNav" />}
             </React.Fragment>
@@ -318,10 +327,14 @@ function Root() {
             {page === 'Chat' ? (
               pages.Chat
             ) : (
-              <article key={page + project}>
+              <article key={page + project} className={page === 'Approvals' ? 'wide' : undefined}>
                 <div className="heading">
                   <div>
-                    <h1>{current?.name || (page === 'Memory' ? 'Personal memory' : page)}</h1>
+                    <h1>
+                      {current?.name ||
+                        { Memory: 'Personal memory', Dreamer: 'Dreamer workspace' }[page] ||
+                        page}
+                    </h1>
                     {page === 'Overview' && (
                       <p>
                         {new Date().toLocaleDateString('en-GB', {
@@ -352,6 +365,7 @@ function Root() {
                             : 'New task'}
                     </button>
                   )}
+                  {page === 'Approvals' && approvalCount(data) > 0 && <DeclineAll />}
                 </div>
                 {pages[page]}
               </article>
@@ -361,7 +375,7 @@ function Root() {
       </div>
       {modal?.type === 'new' && <Create initial={modal.kind} />}
       {modal?.type === 'review' && <Review op={modal.op} />}
-      {modal?.type === 'trace' && <Trace key={modal.id} id={modal.id} />}
+      {modal?.type === 'trace' && <Trace initialChat={modal.chat} key={modal.id} id={modal.id} />}
       {modal?.type === 'search' && <Find />}
       {modal?.type === 'workspace' && (
         <Modal title="Workspace">
@@ -429,17 +443,98 @@ function Overview() {
     </div>
   )
 }
-function Approvals() {
-  const { pending, open, name, page } = useApp()
+// The tray counts every owner decision: proposed actions, sender sharing and held text.
+const approvalCount = ({ pending, contactRequests, events }) =>
+  pending.length + contactRequests.length + events.filter((e) => e.state === 'disclosure').length
+function DeclineAll() {
+  const app = useApp()
+  const count = approvalCount(app)
   return (
-    <Section title="Approvals" count={pending.length}>
-      {!pending.length && <Empty>All caught up. No decisions pending.</Empty>}
+    <button
+      className="secondary"
+      onClick={() =>
+        window.confirm(
+          `Decline all ${count} pending approvals? Held text is declined unshared. Every rejection is journalled.`
+        ) && app.run('declineAll')
+      }
+    >
+      Decline all
+    </button>
+  )
+}
+function ContactApproval({ request: { event, address, domain } }) {
+  const { run, go, page } = useApp()
+  const [action, choose] = useState('')
+  if (page === 'Overview')
+    return (
+      <button className="row" onClick={() => go('Approvals')}>
+        <strong>Share sender with Proposer?</strong>
+        <span className="grow">Input #{event}</span>View sender
+      </button>
+    )
+  return (
+    <div className="row contactReview">
+      <div className="grow">
+        <strong>Share {address} with Proposer?</strong>
+        <sub>
+          Proposer sees this sender as username and domain codes until shared. Applies across mailboxes;
+          domain access also recognises other senders at {domain}. Senders can be forged.
+        </sub>
+      </div>
+      <div className="contactControls">
+        <select
+          aria-label={'Disclosure for ' + address}
+          value={action}
+          onChange={(e) => choose(e.target.value)}
+        >
+          <option value="" disabled>
+            Choose what to share
+          </option>
+          <option value="both">This username and whitelist domain</option>
+          <option value="all">All usernames from this domain</option>
+        </select>
+        <button className="primary" disabled={!action} onClick={() => run('contact', { event, action })}>
+          Allow
+        </button>
+        <button className="secondary" onClick={() => run('contact', { event, action: 'decline' })}>
+          Decline
+        </button>
+      </div>
+    </div>
+  )
+}
+function Approvals() {
+  const { pending, contactRequests, events, open, name, page, run } = useApp()
+  const count = approvalCount({ pending, contactRequests, events })
+  const held = events.filter((e) => e.state === 'disclosure')
+  const [details, setDetails] = useState([])
+  const ids = contactRequests.map((r) => r.event).join(',')
+  useEffect(() => {
+    if (page !== 'Approvals' || !ids) return
+    let active = true
+    run('contactRequests', {}, (rows) => {
+      if (active) setDetails(rows)
+    })
+    return () => {
+      active = false
+    }
+  }, [page, ids])
+  const requests =
+    page === 'Overview'
+      ? contactRequests.slice(0, Math.max(0, 2 - pending.length))
+      : details.filter((row) => contactRequests.some((r) => r.event === row.event))
+  return (
+    <Section title="Approvals" count={count} flat={page !== 'Overview'}>
+      {requests.map((request) => (
+        <ContactApproval key={request.event} request={request} />
+      ))}
+      {!count && <Empty>All caught up. No decisions pending.</Empty>}
       {pending
         .slice()
         .reverse()
         .slice(0, page === 'Overview' ? 2 : undefined)
         .map((op) => (
-          <div className="row approval" key={op.token}>
+          <button className="row approval" key={op.token} onClick={() => open({ type: 'review', op })}>
             <Glyph
               icon={op.actor === 'dream' ? Moon : op.actor === 'pa' ? MessagesSquare : Plane}
               tone={op.actor === 'dream' ? 'purple' : 'blue'}
@@ -450,18 +545,36 @@ function Approvals() {
                 {op.destination || name(op.call.project)} · {actors[op.actor]}
               </sub>
             </div>
-            <button className="review" onClick={() => open({ type: 'review', op })}>
-              Review
-            </button>
-          </div>
+            <span className="review">Review</span>
+          </button>
         ))}
+      {held.map((e) => (
+        <button
+          className="row approval"
+          key={'held-' + e.id}
+          onClick={() => open({ type: 'trace', id: e.id })}
+        >
+          <Glyph icon={topics[e.topic]?.icon || Activity} tone="amber" />
+          <div className="grow">
+            <strong>Share held text with Proposer?</strong>
+            <sub>
+              Input #{e.id} · {e.metadata.name || topics[e.topic]?.label || e.topic} · held answers stay
+              hidden
+            </sub>
+          </div>
+          <span className="review">Review disclosure</span>
+        </button>
+      ))}
     </Section>
   )
 }
 function Todos() {
-  const { items, all, page, run, projects } = useApp()
+  const { items, all, page, run, projects, events, open } = useApp()
   const [done, show] = useState(false),
     home = page === 'Overview'
+  const available = new Map(events.map((event) => [event.id, event.id]))
+  for (const event of events)
+    for (const step of event.steps) if (step.child) available.set(step.child, event.id)
   const list = home ? items.slice(0, 3) : done ? all.filter((t) => t.done) : items
   return (
     <Section title="To-do" count={items.length}>
@@ -474,21 +587,27 @@ function Todos() {
         </header>
       )}
       {!list.length && <Empty>No {done ? 'completed' : 'open'} tasks.</Empty>}
-      {list.map(({ p, n, text, done }) => (
-        <button
-          className="task row"
-          key={p.id + n}
-          onClick={() => {
-            const base = p.docs['TASKS.md'],
-              lines = base.split('\n')
-            lines[n] = lines[n].replace(/^- \[.\]/, done ? '- [ ]' : '- [x]')
-            run('save', { id: p.id, file: 'TASKS.md', base, after: lines.join('\n') })
-          }}
-        >
-          <span className={'checkbox ' + (done ? 'checked' : '')}>{done && <Check size={13} />}</span>
-          <span className="grow">{text}</span>
+      {list.map(({ p, n, text, done, input }) => (
+        <div className="task row" key={p.id + n}>
+          <button
+            className="taskToggle"
+            onClick={() => {
+              const base = p.docs['TASKS.md'],
+                lines = base.split('\n')
+              lines[n] = lines[n].replace(/^- \[.\]/, done ? '- [ ]' : '- [x]')
+              run('save', { id: p.id, file: 'TASKS.md', base, after: lines.join('\n') })
+            }}
+          >
+            <span className={'checkbox ' + (done ? 'checked' : '')}>{done && <Check size={13} />}</span>
+            <span className="grow">{text}</span>
+          </button>
+          {available.has(input) && (
+            <button className="taskSource" onClick={() => open({ type: 'trace', id: available.get(input) })}>
+              Input #{available.get(input)} <ArrowUpRight />
+            </button>
+          )}
           <Tag tone={['purple', 'green', 'amber'][projects.indexOf(p) % 3]}>{p.name}</Tag>
-        </button>
+        </div>
       ))}
     </Section>
   )
@@ -498,66 +617,92 @@ function Projects() {
   return (
     <Section title="Projects" flat>
       <div className="gallery">
-        {projects.slice(0, page === 'Overview' ? 3 : undefined).map((p, i) => {
-          const list = tasks(p),
-            done = list.filter((t) => t.done).length
-          return (
-            <button className="card" key={p.id} onClick={() => go('Projects', p.id)}>
-              <Landscape theme={i} />
-              <div>
-                <strong>
-                  {p.name}
-                  <ChevronRight />
-                </strong>
-                <sub>
-                  {list.length - done} open {list.length - done === 1 ? 'task' : 'tasks'}
-                  <span className="spacer" />
-                  {p.entries.filter((e) => !e.folder).length}{' '}
-                  {p.entries.filter((e) => !e.folder).length === 1 ? 'file' : 'files'}
-                </sub>
-                <div className={'track color' + (i % 3)}>
-                  <div style={{ width: (100 * done) / (list.length || 1) + '%' }} />
+        {projects
+          .filter((p) => p.id !== '@memory')
+          .slice(0, page === 'Overview' ? 3 : undefined)
+          .map((p, i) => {
+            const list = tasks(p),
+              done = list.filter((t) => t.done).length
+            return (
+              <button className="card" key={p.id} onClick={() => go('Projects', p.id)}>
+                <Landscape theme={i} />
+                <div>
+                  <strong>
+                    {p.name}
+                    <ChevronRight />
+                  </strong>
+                  <sub>
+                    {list.length - done} open {list.length - done === 1 ? 'task' : 'tasks'}
+                    <span className="spacer" />
+                    {p.entries.filter((e) => !e.folder).length}{' '}
+                    {p.entries.filter((e) => !e.folder).length === 1 ? 'file' : 'files'}
+                  </sub>
+                  <div className={'track color' + (i % 3)}>
+                    <div style={{ width: (100 * done) / (list.length || 1) + '%' }} />
+                  </div>
                 </div>
-              </div>
-            </button>
-          )
-        })}
+              </button>
+            )
+          })}
       </div>
     </Section>
   )
 }
 function Inputs() {
-  const { events, page, open } = useApp()
+  const { events, page, open, status } = useApp()
   const [filter, set] = useState('')
+  const [shown, count] = useState(60)
+  const sentinel = useRef(null)
   const home = page === 'Overview'
   const list = events.filter((e) => !filter || e.topic === filter).slice(0, home ? 4 : undefined)
+  useEffect(() => {
+    if (home || !sentinel.current) return
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) count((n) => n + 60)
+    })
+    observer.observe(sentinel.current)
+    return () => observer.disconnect()
+  }, [home, shown, list.length])
+  const visible = home ? list : list.slice(0, shown)
   return (
-    <Section title="Inputs">
+    <Section title="Inputs" flat={!home}>
       {!home && (
         <header>
           <h2>Event history</h2>
           <select value={filter} onChange={(e) => set(e.target.value)}>
             <option value="">All sources</option>
-            {Object.entries(labels).map(([id, n]) => (
+            {Object.entries(topics).map(([id, { label }]) => (
               <option key={id} value={id}>
-                {n}
+                {label}
               </option>
             ))}
           </select>
         </header>
       )}
       {!list.length && <Empty>No matching inputs yet.</Empty>}
-      {list.map((e) => {
-        const hint = e.steps.find((s) => s.question?.type === 'hint')?.answer
+      {!home && list.length > visible.length && (
+        <sub className="muted">
+          Showing {visible.length} of {list.length} inputs · scroll for older
+        </sub>
+      )}
+      {visible.map((e) => {
+        const hint = e.steps.findLast((s) => s.question?.type === 'hint')?.answer
+        const wait = e.state === 'waiting' && status.find((s) => s.id === e.metadata.connection)
         const action =
+          ((e.state === 'failed' || e.action === 'failed' || e.commands.some((c) => c.state === 'failed')) &&
+            'Error') ||
+          (e.commands.some((c) => c.state === 'disclosure') && 'Review disclosure') ||
+          (e.state === 'no_action_needed' && 'No action needed') ||
+          (e.state === 'disclosure' && 'Review disclosure') ||
+          (e.state === 'waiting' && 'Waiting') ||
           e.action ||
           (e.steps.some((s) => s.reply) ? 'answered' : '') ||
           e.steps.find((s) => s.outcome)?.outcome ||
           e.state
         return (
           <button className="row input" key={e.id} onClick={() => open({ type: 'trace', id: e.id })}>
-            <Glyph icon={icons[e.topic] || Activity} tone={hint ? 'blue' : 'purple'} />
-            <strong>{labels[e.topic] || e.topic}</strong>
+            <Glyph icon={topics[e.topic]?.icon || Activity} tone={hint ? 'blue' : 'purple'} />
+            <strong>{topics[e.topic]?.label || e.topic}</strong>
             <span className="grow muted">
               {e.metadata.name ||
                 e.metadata.connection ||
@@ -568,16 +713,29 @@ function Inputs() {
             </span>
             <Tag
               tone={
-                action === 'pending' ? 'amber' : action === 'executed' || action === 'done' ? 'green' : ''
+                action === 'Error'
+                  ? 'red'
+                  : wait?.deadline || ['pending', 'Review disclosure'].includes(action)
+                    ? 'amber'
+                    : action === 'executed' || action === 'done' || action === 'No action needed'
+                      ? 'green'
+                      : ''
               }
             >
-              {action === 'pending' ? 'Pending review' : action}
+              {action !== 'Error' && wait?.deadline ? (
+                <Waiting deadline={wait.deadline} />
+              ) : action === 'pending' ? (
+                'Pending review'
+              ) : (
+                action
+              )}
             </Tag>
             <time>{date(e.created)}</time>
             <ChevronRight />
           </button>
         )
       })}
+      {!home && list.length > visible.length && <div ref={sentinel} className="sentinel" />}
     </Section>
   )
 }
@@ -667,6 +825,7 @@ function Review({ op }) {
       notify(
         {
           executed: 'Completed',
+          queued: 'Approved for this call',
           uncertain: 'Delivery uncertain. Check the destination before trying again.',
           failed: 'Output failed. Check Inputs.',
           rejected: 'Rejected',
@@ -676,15 +835,21 @@ function Review({ op }) {
       )
     })
   return (
-    <Modal title="Review change" wide>
+    <Modal title={op.inspection ? 'Review tool request' : 'Review change'} wide>
       <h3>{actionTitle(op)}</h3>
       <p>
         {actors[op.actor]} · {op.destination || name(op.call.project)} {op.file && ' / ' + op.file}
       </p>
       <code>{op.call.tool}</code>
       {op.stale && <p>The file changed. Refresh to review a new version before approving.</p>}
-      <h4>{op.external ? 'Exact output' : 'File after approval'}</h4>
-      <pre>{op.external ? JSON.stringify(op.call, null, 2) : op.after}</pre>
+      <h4>
+        {op.inspection
+          ? 'Tool request · result shared with the model'
+          : op.external
+            ? 'Exact output'
+            : 'File after approval'}
+      </h4>
+      <pre>{op.external || op.inspection ? JSON.stringify(op.call, null, 2) : op.after}</pre>
       <details>
         <summary>Exact parameters and approval ID</summary>
         <pre>{JSON.stringify(op, null, 2)}</pre>
@@ -719,63 +884,151 @@ function Review({ op }) {
     </Modal>
   )
 }
-function TraceTags({ step: s }) {
-  const tainted = s.tainted || s.question || s.reader || s.model
-  const proposer = (s.actor === 'proposer' && !s.reader) || s.outcome?.startsWith('Route to ')
-  return (
-    <>
-      {tainted && <span className="traceTag taint">Tainted</span>}
-      {proposer && <span className="traceTag proposal">Proposer</span>}
-      {(s.gate || s.policy || s.question) && <span className="traceTag gate">Policy gate</span>}
-    </>
+function Trace({ id, initialChat = false }) {
+  const app = useApp()
+  const { run, pending, events } = app
+  const event = events.find((e) => e.id === id) || events.flatMap((e) => e.commands).find((e) => e.id === id)
+  const runId = event?.metadata?.runId
+  const updated = JSON.stringify(
+    runId
+      ? events
+          .filter((e) => e.metadata.runId === runId)
+          .map((e) => [e.id, e.state, e.steps.length, e.commands])
+      : [event?.steps.length ?? event?.steps, event?.commands]
   )
-}
-function Trace({ id }) {
-  const { run, pending, open, events } = useApp()
-  const updated = events.find((e) => e.id === id)?.steps.length
+  const [chat, showChat] = useState(initialChat)
+  const worker = event?.topic === 'task.due' ? 'Schedule' : event?.topic === 'dream.run' ? 'Dreamer' : null
+  const decide = (token, approve, reuse) => run('disclose', { id, token, approve, reuse })
   const [trace, set] = useState(),
     [raw, reveal] = useState()
   useEffect(() => {
-    run('trace', { id }, set)
-  }, [id, updated])
+    run('trace', { id, chat }, set)
+  }, [id, updated, event?.state, chat])
   useEffect(() => {
     // Show the original input at the top. It is fetched per view for the owner and never enters events or logs.
-    if (trace?.event?.topic === 'email.received' && raw === undefined) run('raw', { id }, reveal)
+    if (trace?.signals && ['email.received', 'file.changed'].includes(trace.event.topic) && raw === undefined)
+      run('raw', { id }, reveal)
   }, [trace, id])
+  const wait = event?.state === 'waiting' && app.status.find((s) => s.id === event.metadata.connection)
   const op = pending.find((p) => p.event === id)
+  const file = trace?.event?.topic === 'file.changed' && raw
   const mail = trace?.event?.topic === 'email.received' && raw ? mailParts(raw) : null
   return (
     <Modal title={'Input #' + id} wide>
       {trace && (
         <>
           <h3>
-            {labels[trace.event.topic]} · {date(trace.event.created)}
+            {file?.content !== undefined
+              ? 'Text file ' + (file.change === 'changed' ? 'update' : file.change)
+              : topics[trace.event.topic]?.label || trace.event.topic}{' '}
+            · {date(trace.event.created)}
           </h3>
+          {['proposer.command', 'proposal.requested'].includes(trace.event.topic) && (
+            <button onClick={() => app.open({ type: 'trace', id: trace.event.parent })}>
+              View input #{trace.event.parent}
+            </button>
+          )}
+          {(worker ||
+            (trace.signals &&
+              ['email.received', 'file.changed', 'calendar.changed'].includes(trace.event.topic))) && (
+            <button className="secondary jumpApproval" onClick={() => showChat(true)}>
+              <MessagesSquare />
+              View {worker || 'Proposer'} chat
+            </button>
+          )}
+          {chat && (
+            <ProposerChat
+              name={worker || 'Proposer'}
+              fileKey={file?.key}
+              trace={trace}
+              close={() => showChat(false)}
+              app={app}
+              decision={(eventId) => {
+                const request = pending.find((p) => p.event === eventId)
+                return request && <Decision key={request.token} op={request} app={app} />
+              }}
+            />
+          )}
+          {trace.disclosures?.length > 0 && (
+            <button
+              className="secondary jumpApproval"
+              onClick={(e) =>
+                e.currentTarget
+                  .closest('.modal')
+                  .querySelector('.discloseStep')
+                  .scrollIntoView({ block: 'center' })
+              }
+            >
+              Review disclosure ({trace.disclosures.length}) <ChevronDown />
+            </button>
+          )}
+          {file && (
+            <section className="fileInput">
+              <strong>{file.path || file.body}</strong>
+              <p>
+                {JSON.parse(trace.event.metadata).name} · {file.change} ·{' '}
+                {file.modified
+                  ? (file.change === 'removed' ? 'Last modified ' : 'Modified ') + emailDate(file.modified)
+                  : 'Modification time unavailable'}
+              </p>
+              <details>
+                <summary>See more · File diff</summary>
+                {file.diff ? (
+                  <pre>{file.diff}</pre>
+                ) : (
+                  <p>{file.diffUnavailable || 'No snapshot was recorded for this input.'}</p>
+                )}
+                {file.content !== undefined && (
+                  <>
+                    <h4>
+                      {file.change === 'removed' ? 'Last file before removal' : 'Full file at capture'} ·
+                      untrusted
+                    </h4>
+                    <pre>{file.content}</pre>
+                  </>
+                )}
+              </details>
+            </section>
+          )}
           {mail && (
             <>
-              <h4>Untrusted original · owner only</h4>
-              <p>
-                <strong>Subject: </strong>
-                {mail.subject || '(none)'}
-              </p>
-              <p>
-                <strong>To: </strong>
-                {mail.to || '(unknown)'}
-                <br />
-                <strong>From: </strong>
-                {mail.from || '(unknown)'}
-                <br />
-                <strong>Date: </strong>
-                {mail.date && !Number.isNaN(Date.parse(mail.date))
-                  ? emailDate(mail.date)
-                  : date(trace.event.created) + ' · received'}
-              </p>
-              <pre>{mail.text}</pre>
-              <button onClick={() => reveal(null)}>Hide original</button>
+              <div className="mailOverview">
+                <h4>Untrusted original · owner only</h4>
+                <p>
+                  <strong>Subject: </strong>
+                  {mail.subject || '(none)'}
+                </p>
+                <p>
+                  <strong>To: </strong>
+                  {mail.to || '(unknown)'}
+                  <br />
+                  <strong>From: </strong>
+                  {mail.from || '(unknown)'}
+                  <br />
+                  <strong>Date: </strong>
+                  {mail.date && !Number.isNaN(Date.parse(mail.date))
+                    ? emailDate(mail.date)
+                    : date(trace.event.created) + ' · received'}
+                </p>
+                <details open={mail.text.length < 240}>
+                  <summary>Original message</summary>
+                  <pre>{mail.text}</pre>
+                </details>
+              </div>
             </>
           )}
-          <pre>{JSON.stringify(JSON.parse(trace.event.metadata), null, 2)}</pre>
-          {['file.changed', 'calendar.changed'].includes(trace.event.topic) &&
+          <details>
+            <summary>Start details</summary>
+            <pre>
+              {JSON.stringify(
+                trace.steps.filter((s) => s.reader || s.outcome?.endsWith('review queued')),
+                null,
+                2
+              )}
+            </pre>
+            <pre>{JSON.stringify(JSON.parse(trace.event.metadata), null, 2)}</pre>
+          </details>
+          {trace.event.topic === 'calendar.changed' &&
             (raw ? (
               <>
                 <h4>Untrusted original · owner only</h4>
@@ -787,43 +1040,38 @@ function Trace({ id }) {
                 Inspect original input
               </button>
             ))}
-          <h4>Processing history</h4>
-          <p className="traceNote">
-            Tainted answers can be wrong even when they pass validation. Expand a step to inspect the
-            permitted choices and checks.
-          </p>
-          {trace.steps.map((s, i) => (
-            <details key={i}>
-              <summary>
-                <TraceTags step={s} />
-                {s.question
-                  ? (s.question.prompt ||
-                      { kind: 'Booking type', topic: 'Initial hint', select: 'Candidate selection' }[
-                        s.question.id
-                      ]) +
-                    ' → ' +
-                    (s.valid ? String(s.answer) + ' · validated' : 'Rejected')
-                  : s.selected
-                    ? s.selected.tool + ' · ' + s.policy
-                    : s.reader
-                      ? 'Reader · ' + s.reader
-                      : (s.tainted && s.reply
-                          ? s.error
-                            ? 'PA request rejected or failed'
-                            : s.outcome || 'PA model reply'
-                          : s.reply) ||
-                        s.outcome ||
-                        s.state ||
-                        s.error}
-              </summary>
-              <pre>{JSON.stringify(s, null, 2)}</pre>
-            </details>
+          <Timeline
+            trace={trace}
+            retry={() => run('retryReview', { id })}
+            decide={decide}
+            deadline={wait?.deadline}
+          />
+          {trace.commands.map((turn) =>
+            turn.steps
+              .filter(isReviewFailure)
+              .map((step, i) => (
+                <ReviewFailure
+                  key={turn.event.id + '-' + i}
+                  trace={turn}
+                  step={step}
+                  retry={() => run('retryReview', { id: turn.event.id })}
+                />
+              ))
+          )}
+          {trace.commands.map((turn) => (
+            <button key={turn.event.id} className="row" onClick={() => showChat(true)}>
+              <MessagesSquare />
+              Command #{turn.event.id} · {JSON.parse(turn.event.metadata).ownerCommand.slice(0, 80)} ·{' '}
+              {turn.event.state}
+            </button>
           ))}
-          {trace.children.map((c) => (
-            <p key={c.id}>
-              #{c.id} · {c.topic} · {JSON.parse(c.metadata).file}
-            </p>
-          ))}
+          {trace.children
+            .filter((c) => c.topic !== 'proposer.command')
+            .map((c) => (
+              <p key={c.id}>
+                #{c.id} · {c.topic} · {JSON.parse(c.metadata).file}
+              </p>
+            ))}
           {trace.version && (
             <details>
               <summary>File change · {trace.version.file}</summary>
@@ -835,7 +1083,7 @@ function Trace({ id }) {
           )}
           {op && (
             <footer>
-              <button className="primary" onClick={() => open({ type: 'review', op })}>
+              <button className="primary" onClick={() => app.open({ type: 'review', op })}>
                 Review change
               </button>
             </footer>
@@ -845,11 +1093,110 @@ function Trace({ id }) {
     </Modal>
   )
 }
+function inlineMd(text, prefix) {
+  const out = []
+  const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*]+\*)|(~~[^~]+~~)|(\[[^\]\n]+\]\([^)\s]+\))/g
+  let at = 0,
+    key = 0
+  for (const m of text.matchAll(re)) {
+    if (m.index > at) out.push(text.slice(at, m.index))
+    const tok = m[0]
+    if (tok.startsWith('`')) out.push(<code key={prefix + key++}>{tok.slice(1, -1)}</code>)
+    else if (tok.startsWith('**')) out.push(<strong key={prefix + key++}>{tok.slice(2, -2)}</strong>)
+    else if (tok.startsWith('~~')) out.push(<s key={prefix + key++}>{tok.slice(2, -2)}</s>)
+    else if (tok.startsWith('*')) out.push(<em key={prefix + key++}>{tok.slice(1, -1)}</em>)
+    else {
+      const label = tok.slice(1, tok.indexOf(']'))
+      const url = tok.slice(tok.indexOf('](') + 2, -1)
+      out.push(
+        /^https?:\/\//i.test(url) ? (
+          <a key={prefix + key++} href={url} target="_blank" rel="noreferrer noopener">
+            {label}
+          </a>
+        ) : (
+          <span key={prefix + key++} className="mdLink">
+            {label}
+          </span>
+        )
+      )
+    }
+    at = m.index + tok.length
+  }
+  if (at < text.length) out.push(text.slice(at))
+  return out
+}
+// Rendered reading view. Everything is React text nodes; tainted files can never inject markup.
+function Markdown({ text }) {
+  const lines = String(text ?? '').split('\n')
+  const blocks = []
+  let para = []
+  const flush = () => {
+    if (para.length) blocks.push(<p key={blocks.length}>{inlineMd(para.join(' '), 'p' + blocks.length)}</p>)
+    para = []
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const head = /^(#{1,6})\s+(.*)$/.exec(line)
+    const quote = /^\s*>\s?(.*)$/.exec(line)
+    const item = /^\s*([-*]|\d+[.)])\s+(\[[ xX]\]\s+)?(.*)$/.exec(line)
+    if (/^\s*```/.test(line)) {
+      flush()
+      const body = []
+      i++
+      while (i < lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i++])
+      blocks.push(
+        <pre key={blocks.length}>
+          <code>{body.join('\n')}</code>
+        </pre>
+      )
+    } else if (head) {
+      flush()
+      const Tag = 'h' + head[1].length
+      blocks.push(<Tag key={blocks.length}>{inlineMd(head[2], 'h' + blocks.length)}</Tag>)
+    } else if (/^\s*(?:-{3,}|\*{3,})\s*$/.test(line)) {
+      flush()
+      blocks.push(<hr key={blocks.length} />)
+    } else if (quote) {
+      flush()
+      const body = [quote[1]]
+      while (i + 1 < lines.length && /^\s*>\s?/.test(lines[i + 1]))
+        body.push(lines[++i].replace(/^\s*>\s?/, ''))
+      blocks.push(
+        <blockquote key={blocks.length}>{inlineMd(body.join(' '), 'q' + blocks.length)}</blockquote>
+      )
+    } else if (item) {
+      flush()
+      const ordered = /^\d/.test(item[1])
+      const items = []
+      for (;;) {
+        const m = /^\s*([-*]|\d+[.)])\s+(\[[ xX]\]\s+)?(.*)$/.exec(lines[i])
+        if (!m) break
+        items.push({ mark: m[2], body: m[3] })
+        i++
+      }
+      const List = ordered ? 'ol' : 'ul'
+      blocks.push(
+        <List key={blocks.length}>
+          {items.map(({ mark, body }, n) => (
+            <li key={n}>
+              {mark && <span className="taskMark">{/[Xx]/.test(mark) ? '☑' : '☐'}</span>}
+              {inlineMd(body, 'li' + blocks.length + '-' + n)}
+            </li>
+          ))}
+        </List>
+      )
+    } else if (!line.trim()) flush()
+    else para.push(line.trim())
+  }
+  flush()
+  return <div className="md">{blocks}</div>
+}
 function Editor({ item, onSave }) {
   const { run, notify } = useApp()
-  const [file, choose] = useState(Object.keys(item.docs)[0]),
+  const [file] = useState(Object.keys(item.docs)[0]),
     [draft, edit] = useState(),
-    [history, show] = useState()
+    [history, show] = useState(),
+    [mode, mark] = useState('read')
   const base = item.docs[file]
   const save = () =>
     run('save', { id: item.id, file, base: draft?.base ?? base, after: draft?.text ?? base }, () => {
@@ -859,46 +1206,40 @@ function Editor({ item, onSave }) {
       notify('File saved')
     })
   return (
-    <div className="stack">
-      {item.id === '@memory' && (
+    <div className="stack editorPane" data-dirty={!!draft}>
+      <div className="editorBar">
         <div className="tabs">
-          {Object.keys(item.docs).map((f) => (
-            <button
-              key={f}
-              className={f === file ? 'active' : ''}
-              onClick={() => {
-                if (!draft || confirm('Discard unsaved edits?')) {
-                  choose(f)
-                  edit()
-                  show()
-                }
-              }}
-            >
-              {f}
-            </button>
-          ))}
+          <button className={mode === 'read' ? 'active' : ''} onClick={() => mark('read')}>
+            Read
+          </button>
+          <button className={mode === 'edit' ? 'active' : ''} onClick={() => mark('edit')}>
+            Edit
+          </button>
         </div>
-      )}
-      <textarea
-        className="editor"
-        data-dirty={!!draft}
-        value={draft?.text ?? base}
-        placeholder="Write in Markdown…"
-        onChange={(e) => edit({ base: draft?.base ?? base, text: e.target.value })}
-      />
-      <footer>
+        <span className="spacer" />
         <button onClick={() => (history ? show() : run('history', { id: item.id, file }, show))}>
           <History />
           Version history
         </button>
-        <span className="spacer" />
         {draft && <button onClick={() => edit()}>Discard</button>}
         <button className="primary" disabled={!draft} onClick={save}>
           Save changes
         </button>
-      </footer>
+      </div>
+      <div className="editorBody">
+        {mode === 'read' && !draft ? (
+          <Markdown text={base} />
+        ) : (
+          <textarea
+            className="editor"
+            value={draft?.text ?? base}
+            placeholder="Write in Markdown…"
+            onChange={(e) => edit({ base: draft?.base ?? base, text: e.target.value })}
+          />
+        )}
+      </div>
       {history && (
-        <section className="panel">
+        <section className="panel historyPanel">
           {!history.length && <Empty>No saved versions</Empty>}
           {history.map((v) => (
             <details key={v.event}>
@@ -929,7 +1270,10 @@ function Find() {
     ...Object.keys(nav).map((n) => [n, () => go(n)]),
     ...projects.map((p) => [p.name, () => go('Projects', p.id)]),
     ...all.map((t) => [t.text, () => go('To-do')]),
-    ...events.map((e) => ['#' + e.id + ' ' + labels[e.topic], () => open({ type: 'trace', id: e.id })])
+    ...events.map((e) => [
+      '#' + e.id + ' ' + (topics[e.topic]?.label || e.topic),
+      () => open({ type: 'trace', id: e.id })
+    ])
   ]
     .filter(([n]) => n.toLowerCase().includes(text.toLowerCase()))
     .slice(0, 12)
@@ -956,7 +1300,7 @@ function Find() {
 createRoot(document.getElementById('root')).render(<Root />)
 
 function ProjectFiles({ item }) {
-  const { run, notify } = useApp()
+  const { run, notify, go } = useApp()
   const { entries, id } = item
   const [file, select] = useState(entries.find((e) => e.file === 'PROJECT.md')?.file || entries[0]?.file)
   const [adding, add] = useState('')
@@ -964,7 +1308,7 @@ function ProjectFiles({ item }) {
   const entry = entries.find((e) => e.file === file)
   const folder = entry?.folder ? file : file?.split('/').slice(0, -1).join('/') || ''
   const canChange = () =>
-    !document.querySelector('.editor[data-dirty="true"]') || confirm('Discard unsaved edits?')
+    !document.querySelector('.editorPane[data-dirty="true"]') || confirm('Discard unsaved edits?')
   useEffect(() => {
     let active = true
     if (entry?.editable)
@@ -988,7 +1332,7 @@ function ProjectFiles({ item }) {
     })
   }
   return (
-    <div className="stack">
+    <div className="stack fillPage">
       <header>
         <button className="secondary" onClick={() => add('document')}>
           <Plus />
@@ -999,6 +1343,17 @@ function ProjectFiles({ item }) {
           New folder
         </button>
         <span className="spacer" />
+        {!item.id.startsWith('@') && (
+          <button
+            aria-label={'Delete ' + item.name}
+            onClick={() => {
+              if (confirm('Delete ' + item.name + '? Files are removed; journal history is kept.'))
+                run('deleteProject', { id }, () => go('Projects'))
+            }}
+          >
+            <Cog />
+          </button>
+        )}
         <button onClick={() => run('projectFolder', { id })}>
           Open in Finder <ArrowUpRight />
         </button>
@@ -1048,8 +1403,7 @@ function ProjectFiles({ item }) {
             </button>
           ))}
         </div>
-        <div className="stack">
-          <h2>{file || item.name}</h2>
+        <div className="stack fileMain">
           {entry?.editable && doc?.file === file ? (
             <Editor
               key={file}

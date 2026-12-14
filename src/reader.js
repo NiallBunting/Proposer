@@ -9,21 +9,42 @@ const signals = [
   ['please', 'request', 'required', 'action', 'due', 'respond'],
   ['newsletter', 'promotion', 'marketing']
 ]
-export function reader(body) {
+// Bit 23 marks memory-worthy wording for the memorable question.
+const memoryWords = ['fact', 'remember', 'memorize', 'record']
+export const signalLabels = Object.freeze(['confirmation', 'cancellation', 'request', 'advertising'])
+
+function mask(body) {
   const words = new Set(body.toLowerCase().match(/[a-z]+/g))
-  let mask = 0
+  let m = 0
   vocabulary.slice(0, -1).forEach((word, i) => {
-    if (words.has(word)) mask |= 1 << i
+    if (words.has(word)) m |= 1 << i
   })
   signals.forEach((group, i) => {
-    if (group.some((w) => words.has(w))) mask |= 1 << (24 + i)
+    if (group.some((w) => words.has(w))) m |= 1 << (24 + i)
   })
-  if (/\bplease confirm (?:your |the )?flight\b/i.test(body)) mask |= 1 << 28
+  if (/\bplease confirm (?:your |the )?flight\b/i.test(body)) m |= 1 << 28
+  if (memoryWords.some((w) => words.has(w))) m |= 1 << 23
+  return m
+}
+
+// The flags the fixed reader saw, for the owner's trace view only.
+export function describe(body) {
+  const m = mask(body)
+  return {
+    words: vocabulary.slice(0, -1).filter((word, i) => m & (1 << i)),
+    groups: signalLabels.filter((label, i) => m & (1 << (24 + i))),
+    flight: Boolean(m & (1 << 28))
+  }
+}
+
+export function reader(body) {
+  const m = mask(body)
   const { answer } = new WebAssembly.Instance(rules, {}).exports
   return (question) => {
+    if (question.id === 'memorable') return JSON.stringify(Boolean(m & (1 << 23)))
     const index = questions.indexOf(question.id)
     if (index < 0) throw Error('unknown question')
-    const code = answer(index, mask)
+    const code = answer(index, m)
     const value = [
       vocabulary[code] ?? 'message',
       Boolean(code),

@@ -11,7 +11,10 @@ Use the [isolated CLI exercise](testing.md#isolated-cli-exercise) to trace
    Replaying the same fixture returns the existing event. Reusing its ID with
    changed content fails while the original is retained. After cleanup the origin still suppresses replay.
 2. **Classify.** [The reader](../../src/reader.js) reduces the text to word flags.
-   The proposer asks for a topic, relevance and intent before [routing](../../src/routing.js).
+   With a regular model, see [Batched questions](#batched-questions).
+   The proposer asks for a topic, relevance and intent before [routing](../../src/routing.js), plus
+   a memory-worthiness question: a yes proposes an approval-gated note written under
+   `memory/<source folder>/<sender or connection>/` once the owner approves it.
    An abstention can stop the flow before a project is chosen. Policy checks each question
    before dispatch. [The guard](../../src/guard.js) validates the encoded answer against
    the original domain. The final reader choice refers to a fixed host proposal.
@@ -29,10 +32,196 @@ Use the [isolated CLI exercise](testing.md#isolated-cli-exercise) to trace
 ## Where live inputs differ
 
 [Live connections](../../src/live.js) use [host adapters](../../src/connectors.js)
-and per-source cursors. A new connection baselines existing items. For a routing
+and per-source cursors. A new connection baselines existing items. Calendar
+connections are either CalDAV collections or read-only iCal feed links; feeds
+carry no credentials, are polled with a plain GET and never create events. For a routing
 problem, check the source pin, then the validated hint and owner description against
 project files, then the fallback project. Inspect the recorded reason in Inputs.
 
 An incoming item can lead to a review task. Sending mail, creating a calendar item
 or writing to a connected folder uses a separate live operation and approval path.
 See [security invariants](invariants.md) before changing either executor.
+
+## File snapshots
+
+The watcher compares hashed relative paths and revisions. [Capture](../../src/file-input.js)
+checks the opened file against the inspected device, inode, size, modification time and
+link count. The host processes files individually, commits the new file_baseline rows,
+quarantine records and cursor together, and supplies the captured diff and text to
+the reader. A rewrite whose captured text equals the baseline publishes nothing, so inode
+and mtime jitter cannot kick off the same change twice. A removal uses the previous snapshot. Comparisons have a work limit.
+Older cursors seed unchanged files silently. Missing history is labelled in the owner view.
+See [watched files](../../README.md#watched-files) for size, storage and cleanup.
+
+Detected changes hold for a shared quiet period (the `watcherDelay` setting, whole
+seconds, default 120, 0 disables) before capture. Each file gets a `waiting` event and
+trace entry immediately. `waiting_files` links the connection and hashed path to
+that event across polls and restarts. Once settled, the watcher queues the same
+event in the transaction that saves the quarantined record and cursor and journals
+a `waited` step with the time it waited. Changes that disappear, are suppressed or
+are cancelled close as `no_action_needed`. `Live.holdWatch` fingerprints the polled
+cursor in `source_waits`, shows the deadline as a countdown in the source status and
+in **Inputs** waiting rows and arms a timer; a newer fingerprint restarts the wait
+and the interval poll re-arms a timer lost with a restart. Pausing, removing or retargeting a watcher clears the
+wait. Bursts beyond the limit and the first baseline bypass it.
+
+## Polling intervals
+
+Email, File / Folder Watcher and Calendar each have a shared policy value in seconds
+(`mailInterval`, `watcherInterval`, `calendarInterval`). The scheduler compares it with
+each enabled source's own last check. Changing the interval leaves connection signatures,
+cursors and pending approvals intact. When no value is set, [settings](../../src/settings.js)
+uses the longest valid legacy interval of that type or the [default](../../README.md#connect-a-tool).
+IDLE and native file notifications can trigger earlier checks. A watcher's quiet period
+remains specific to the connection and starts after detection.
+
+## Batched questions
+
+[Live](../../src/live.js) checks source revision, model configuration and task permission.
+Each model request has fresh messages. The reader gets the source without prior turns,
+tools or workspace context. Its first reply must match a lowercase English entry in
+word-list or the fixed classifier vocabulary. Invalid hints become a generic topic.
+No raw reply or model commentary is forwarded. The proposer receives USER.md, SOUL.md, AGENT.md and
+MEMORY.md, then a guide showing each eligible destination’s PROJECT.md before
+TASKS.md and SUMMARY.md. The guide labels the source destination or, for unrestricted
+inputs, the configured default (initially @memory). Describe each project's purpose
+in PROJECT.md. The proposer uses that purpose to match work and sends unmatched
+tasks to the default. Personal facts use the separately approved memory_note tool.
+These routing instructions guide the model. The host still checks destination scope. The
+introduction uses the journal arrival time in UTC, the hint and a hidden email address
+unless the owner grants [sender disclosure](../references/approvals.md#sender-disclosure).
+[Contact rules](../../src/contacts.js) preserve local-part case and lowercase domains.
+Fresh messages queue one independent request per unknown address. The owner view
+loads pending addresses on demand. The host resolves the captured sender at each
+turn, with an explicitly shared interview answer taking precedence. Stored event
+metadata remains unchanged. Removing an event also clears its pending request. Workspace text and tool results confer no authority.
+
+The [host loop](../../src/agents.js) offers [function schemas](../../src/prompts.js)
+through Chat Completions. It checks arguments locally and
+reconstructs assistant calls and checked tool results from the journal on resume.
+The [reader switches](../references/approvals.md#reader-tools) persist as booleans
+under `reader.<function name>` in policy.json and default to true. The host checks
+each returned name against the filtered tool list before dispatch.
+Plain assistant content cannot dispatch an action. Each reader round uses one method.
+For model-driven input triage, the host passes `proposalLimit` in context and enables
+parallel function calls above one. The final response may combine any offered
+proposal tools, including repeated tools for distinct work. The prompt describes
+the owner's goals. Host code checks tool availability, arguments and policy.
+An oversized batch, duplicate action or invalid call fails the batch. Inspection,
+reader calls, replies and abstention remain separate turns.
+
+The journal keeps the first proposal on the input and links each additional
+proposal through a `proposal.requested` child. The host stages the batch in one
+transaction before executing eligible writes. Each operation has its own approval,
+expiry and stale-file checks. Two edits to the same file can require a refresh
+after the first is approved. See [proposal limits](../references/approvals.md#proposal-limit).
+
+Chat and scheduled workers still call one tool per turn.
+
+- `systemone` requires an enabled Jev reader. The host constructs `state` with the
+  proposer's context string and a separate `untrusted` source. Only an exact choice,
+  score within the ordered levels or noul probability from zero to one crosses the guard.
+- `safetype` accepts bounded integers and decimals, dates and datetimes.
+- `ask` takes one question string, for example `{"question":"What is the invoice number?"}`.
+  The host forwards the question unchanged. For email it supplies a fresh masked
+  sender address and resolves that alias in the answer locally before owner review.
+  The reader interprets requests for excerpts and summaries. An exact echo of the entire
+  message or file triggers correction and is withheld if repeated.
+- `disclosure` takes a reason and requests the complete reader snapshot locally.
+  It accepts no question or field selector. The prompt reserves this for an
+  explicit owner request. The host always requires approval before release.
+  Both tools accept a checked `inputId` for search matches.
+
+After the third round reader tools disappear. Workspace inspection has its own budget. The proposer can finish earlier.
+`no_action_needed` records a reason and settles the event without an operation.
+`create_task` and `memory_note` submit proposals to policy when enabled and in scope.
+The host chooses the memory path. A malformed call fails the review.
+
+The host reserves each of three rounds in SQLite before dispatch.
+Once per Proposer run, a malformed batch on an offered reader tool gets one
+correction before dispatch. The trace and next turn receive host-written guidance
+in place of the rejected arguments. For example, a free-text question on
+`systemone` gets a structured Jev example and directions for using `ask`.
+The host places the correction after prior answers in the conversation. Missing
+Jev context gets a complete example with top-level `state` and the selected
+search match ID when applicable. A rejected batch spends no reader round. The replacement goes through the same
+tool, permission and disclosure checks. A second invalid batch fails the review.
+
+Ask calls request one item. The reader returns plain text, including on correction.
+The host wraps the literal reply in the answer array before validation and owner review.
+SafeType and Jev accept up to ten questions per call. SafeType readers return an ordered JSON array. A failed check gets one correction per
+answer within that round. The host batches only failed positions and sends its own
+validation messages. If the array cannot be aligned, the entire remote batch gets one
+retry. Original indices identify the corrected answers. The one-word hint also has
+one correction. Jev, provider failures, valid Unknown or Other replies and owner decisions
+do not retry. Failed answers remain Unknown. An interrupted reservation counts against
+the budget. Only the checked history reaches the next proposer turn.
+
+Pending text stays outside the transcript, ordinary trace and snapshot. Generated answers
+allow 4,000 characters. Owners can explicitly designate answers up to 500 characters as reusable summaries, excluding replies containing the sender alias. Full disclosures use the captured
+source length. The owner trace fetches them separately. Decisions bind the event, model
+configuration, round, question, position and exact answer. Approval adds only that text
+to unverified history. Declining removes it. Free-form tasks still require separate
+approval. Event expiry removes interviews with their source. Pending decisions prevent
+expiry.
+
+The [desktop timeline](../../desktop/timeline.js) groups older and current records by
+role and round. It shows checked answers, host errors, decision reasons and tool requests.
+Unapproved text appears only in its disclosure control. The trace never needs provider
+reasoning or rejected payloads.
+
+## Follow-up commands and workspace calls
+
+The desktop owner handler publishes a `proposer.command` child of a captured input.
+Each child uses its own interview, tool budget and approval. Its reader uses the
+parent quarantine record. The Proposer receives the current command and up to six
+previous turns from this input, including checked answers, decisions and results.
+Model bindings prevent reuse of another model's interview. The parent cannot expire
+during an active child review, disclosure or pending operation.
+
+[Workspace inspection](../../src/workspace-tools.js) returns bounded results for
+the current model run. The journal retains requests and status. A restart or
+disclosure pause can require another read, which counts against the same eight
+calls. The existing reader budget is separate. A terminal action goes through
+the host's plan and approval path. See [workspace restrictions](invariants.md#proposer-workspace-access).
+
+## Failed reviews
+
+The host stores bounded rejected Proposer calls in a separate local SQLite
+table, `review_failures`, available in the owner input view. Event expiry removes
+these rows. They can contain private draft content. Keep them out of normal
+trace steps, prompts and model history. Capture up to four calls per failure,
+200 characters per name and 16,000 per argument string. Only known exception
+messages and error codes are displayed. Never store provider bodies or stacks.
+
+[Retry review](../references/approvals.md#retry-a-failed-review) requeues the
+same failed event in one transaction. This preserves the interview budget,
+model binding for saved answers and inspection history. The worker requests a
+new decision under current policy. No rejected call is executed by retry.
+
+## Searching retained inputs
+
+[Local search](../../src/input-search.js) scans earlier quarantined mail, calendar
+and file records. It ranks by the number of distinct matching terms, newest first
+on ties. A few English aliases broaden matches. There is no external embedding
+request or persistent text index. Each event gets three searches of up to 180
+characters and ten matches per search. The journal records the query and IDs,
+so a resumed interview keeps its budget. Source availability, revision and
+project scope are checked again before a reader gets the original. A project
+filter admits unassigned sources and sources assigned to that project.
+
+The PA and other workers use the same native function calls,
+[schemas](../../src/prompts.js) and [reader validation](../../src/agents.js).
+Only a returned integer `inputId` can select an earlier input. Omit it only
+for the current source. Chat has no current source. After search, its reader tools
+require a match ID. The host resolves the sender and snapshot from that match alone.
+Only full disclosure bypasses the reader model. Both Ask and Disclosure count toward the same three reader rounds. The asking event owns the
+interview and pending decisions. After a decision the host resumes that event
+in its original role. Search results never authorize an output.
+
+Only explicit future sharing creates a `shared_summaries` reference to an approved
+answer. Search resolves the latest such reference for the same model binding.
+Expiry of either event removes the reference. A one-review approval, pending text,
+rejected answer or raw snippet never becomes a search result. The reader still
+receives the source under the configured reader policy. Match membership can
+reveal whether a term occurs, so IDs are evidence and are not anonymous.

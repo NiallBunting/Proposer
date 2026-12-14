@@ -21,7 +21,6 @@ export function route(files, source, hint, fallback, kind = '') {
   )
   const scores = files
     .projects()
-    .filter((id) => id !== 'inbox')
     .map((project) => {
       const title = terms(project),
         body = terms(files.read('PROJECT.md', project))

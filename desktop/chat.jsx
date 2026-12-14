@@ -6,17 +6,20 @@ import {
   MessageSquare,
   Archive,
   Pencil,
-  Send,
+  ArrowUp,
+  Folder,
+  Cpu,
+  Zap,
   Check,
   ShieldCheck,
-  Wrench,
   Bot,
   Clock3,
   ArrowUpRight
 } from 'lucide-react'
-import { Output, types } from './settings.jsx'
 
-function Decision({ op, app }) {
+import Timeline from './timeline.jsx'
+
+export function Decision({ op, app }) {
   const [busy, set] = useState(false)
   async function decide(approve) {
     set(true)
@@ -30,7 +33,7 @@ function Decision({ op, app }) {
         {op.call.tool}
       </h2>
       <p>{op.destination || app.name(op.call.project) + ' / ' + op.file}</p>
-      <pre>{op.external ? JSON.stringify(op.call, null, 2) : op.after}</pre>
+      <pre>{op.external || op.inspection ? JSON.stringify(op.call, null, 2) : op.after}</pre>
       <footer>
         <button onClick={() => app.open({ type: 'review', op })}>
           Details <ArrowUpRight />
@@ -39,7 +42,9 @@ function Decision({ op, app }) {
         <button className="secondary" disabled={busy} onClick={() => decide(false)}>
           Reject
         </button>
-        {op.stale ? (
+        {op.stale && op.call.job ? (
+          <p>Reject this outdated plan and run the job again.</p>
+        ) : op.stale ? (
           <button className="primary" onClick={() => app.run('refreshProposal', { token: op.token })}>
             Refresh changed file
           </button>
@@ -61,8 +66,7 @@ export default function Chat({ app, sidebar }) {
     [archive, show] = useState(false),
     [editing, edit] = useState(false),
     [drafts, setDrafts] = useState({}),
-    [working, wait] = useState(null),
-    [tool, choose] = useState('')
+    [working, wait] = useState(null)
   const box = useRef(null)
   const chats = threads.filter((t) => !!t.archived === archive)
   const current = chats.find((t) => t.id === id) || chats[0]
@@ -71,28 +75,29 @@ export default function Chat({ app, sidebar }) {
     .filter((e) => e.topic === 'chat.received' && (e.metadata.thread || 'main') === thread)
     .reverse()
   const model = activeModels(connections).chat
-  const choices = connections.flatMap((c) =>
-    Object.entries(types[c.type].outputs)
-      .filter(([key]) => ['allow', 'ask'].includes(c[key]) && (c.type !== 'mail' || c.smtp))
-      .map(([key, label]) => ({ c, key, label, id: c.id + key }))
-  )
-  const action = choices.find((v) => v.id === tool)
   const draft = drafts[thread] || ''
   const fill = (text) => setDrafts((v) => ({ ...v, [thread]: text }))
   const change = (next) => {
     sessionStorage.setItem(app.storage, next || 'main')
     select(next)
     edit(false)
-    choose('')
   }
   const update = (values) =>
     run('thread', { ...current, archived: !!current.archived, ...values }, () => edit(false))
   useEffect(() => {
     if (box.current) box.current.scrollTop = box.current.scrollHeight
   }, [thread, messages.length, working])
+  const count = messages.filter((e) => e.metadata.text).length
+  const lastOwner = messages.findLast((e) => e.metadata.text)
+  const usage = messages.flatMap((e) => e.steps).findLast((s) => s.in || s.out)
+  const input = useRef(null)
+  const insert = (prefix) => {
+    fill(prefix + draft)
+    input.current?.focus()
+  }
   async function send(text) {
     if (!text.trim() || working || opening) return
-    wait({ thread, text })
+    wait({ thread, text, last: messages.at(-1)?.id ?? 0 })
     await run('chat', { text, thread }, () => fill(''))
     wait(null)
   }
@@ -167,11 +172,16 @@ export default function Chat({ app, sidebar }) {
                 <strong>{current.title}</strong>
               )}
               <sub>
-                {model
-                  ? model.name + (model.workspace ? ' · Workspace access' : ' · Single message')
-                  : 'Personal assistant · Local commands'}
+                {messages.length
+                  ? count + (count === 1 ? ' message' : ' messages') + ' from you'
+                  : 'Personal assistant'}
               </sub>
             </div>
+            {usage && (
+              <span className="usage" title="Last reported model usage">
+                {usage.in ?? '–'} in · {usage.out ?? '–'} out
+              </span>
+            )}
             <button title="Rename chat" aria-label="Rename chat" onClick={() => edit(!editing)}>
               <Pencil />
             </button>
@@ -202,66 +212,54 @@ export default function Chat({ app, sidebar }) {
               const op = pending.find((o) => o.event === e.id)
               return (
                 <div key={e.id}>
+                  {e === lastOwner && messages[0] !== e && (
+                    <div className="turnDivider">Your last message</div>
+                  )}
                   {e.metadata.text && <div className="bubble me">{e.metadata.text}</div>}
-                  {e.steps
-                    .filter((s) => s.reply)
-                    .map((s, i) => (
-                      <div key={i} className="bubble">
-                        {s.reply}
-                      </div>
-                    ))}
+                  <Timeline trace={e} compact pending={!!op} />
                   {op ? (
                     <Decision op={op} app={app} />
                   ) : (
-                    e.action && (
-                      <button className="quiet outcome" onClick={() => open({ type: 'trace', id: e.id })}>
-                        {e.action === 'executed' ? <Check /> : <Clock3 />}
-                        {e.steps.find((s) => s.selected)?.selected.tool} · {e.action} <ArrowUpRight />
-                      </button>
-                    )
+                    <button className="quiet outcome" onClick={() => open({ type: 'trace', id: e.id })}>
+                      {e.action === 'executed' ? <Check /> : <Clock3 />}
+                      Input #{e.id} ·{' '}
+                      {e.state === 'disclosure' ? 'Review disclosure' : e.action || 'View history'}{' '}
+                      <ArrowUpRight />
+                    </button>
                   )}
                 </div>
               )
             })}
             {working?.thread === thread && (
               <>
-                <div className="bubble me">{working.text}</div>
+                {!messages.some((e) => e.id > working.last && e.metadata.text === working.text) && (
+                  <div className="bubble me">{working.text}</div>
+                )}
                 <p>Working…</p>
               </>
             )}
           </div>
           {!archive && (
             <div className="composer">
-              {action && (
-                <div className="toolbox">
-                  <Output
-                    key={thread + tool}
-                    c={action.c}
-                    tool={action.key}
-                    notify={app.notify}
-                    run={(cmd, data, ok) =>
-                      run(cmd, { ...data, thread }, (s) => {
-                        ok(s)
-                        choose('')
-                      })
-                    }
-                  />
-                </div>
-              )}
               <form
-                className="inline"
+                className="writeBox"
                 onSubmit={(e) => {
                   e.preventDefault()
                   send(draft)
                 }}
               >
                 <textarea
+                  ref={input}
                   aria-label="Message"
                   value={draft}
                   disabled={opening || !options.chat || !!working}
                   onChange={(e) => fill(e.target.value)}
                   maxLength={8000}
-                  placeholder={options.chat ? 'Message your PA…' : 'Chat disabled in Settings'}
+                  placeholder={
+                    options.chat
+                      ? 'Message your PA…   Shift + Enter for a new line'
+                      : 'Chat disabled in Settings'
+                  }
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault()
@@ -269,16 +267,32 @@ export default function Chat({ app, sidebar }) {
                     }
                   }}
                 />
-                <button
-                  className="primary"
-                  aria-label="Send"
-                  disabled={!draft.trim() || !!working || !options.chat}
-                >
-                  <Send />
-                  Send
-                </button>
+                <footer>
+                  {options['schedules.create'] !== 'off' && (
+                    <button type="button" onClick={() => insert('schedule 09:00 ')}>
+                      <Zap /> Schedule
+                    </button>
+                  )}
+                  <button type="button" onClick={() => insert('task ')}>
+                    <Plus /> Task
+                  </button>
+                  <button type="button" onClick={() => insert('note ')}>
+                    <Plus /> Note
+                  </button>
+                  <span className="spacer" />
+                  <button
+                    className="send"
+                    aria-label="Send"
+                    title="Send"
+                    disabled={!draft.trim() || !!working || !options.chat}
+                  >
+                    <ArrowUp />
+                    <span>Send</span>
+                  </button>
+                </footer>
               </form>
               <footer>
+                <Folder />
                 <select
                   disabled={opening}
                   aria-label="Default chat project"
@@ -292,31 +306,11 @@ export default function Chat({ app, sidebar }) {
                     </option>
                   ))}
                 </select>
-                {choices.length > 0 && options.chat && (
-                  <>
-                    <Wrench />
-                    <select aria-label="Use tool" value={tool} onChange={(e) => choose(e.target.value)}>
-                      <option value="">Use tool</option>
-                      {choices.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.c.name} · {v.label}
-                        </option>
-                      ))}
-                    </select>
-                  </>
-                )}
                 <div className="spacer" />
-                {options['schedules.create'] !== 'off' && (
-                  <button className="quiet" onClick={() => fill('schedule 09:00 ')}>
-                    + Schedule
-                  </button>
-                )}
-                <button className="quiet" onClick={() => fill('task ')}>
-                  + Task
-                </button>
-                <button className="quiet" onClick={() => fill('note ')}>
-                  + Note
-                </button>
+                <Cpu />
+                <span className="modelName">{model?.name || 'Local commands'}</span>
+                <ShieldCheck />
+                {model ? 'Workspace access' : 'On device'}
               </footer>
             </div>
           )}

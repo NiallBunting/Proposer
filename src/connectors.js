@@ -1,9 +1,12 @@
+import { Agent, fetch as modelFetch } from 'undici'
+import { defaultModelTimeoutMinutes } from './settings.js'
 import { ImapFlow } from 'imapflow'
 import { simpleParser } from 'mailparser'
 import { createTransport } from 'nodemailer'
 import { XMLParser, XMLValidator } from 'fast-xml-parser'
 import { join, dirname, isAbsolute, basename, sep } from 'node:path'
 import { realpathSync, lstatSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs'
+import { revision } from './file-input.js'
 import { digest } from './policy.js'
 
 export const outputs = {
@@ -15,12 +18,14 @@ export const outputs = {
 export const fields = {
   mail: ['host', 'port', 'user', 'mailbox', 'smtp', 'smtpPort', 'from'],
   watcher: ['path'],
-  calendar: ['url', 'user'],
+  calendar: ['kind', 'url', 'user'],
   model: ['url', 'model', 'workspace', 'provider']
 }
+const isFeed = (c) => c.type === 'calendar' && c.kind === 'ical'
 const email = (value) => typeof value === 'string' && /^[a-z0-9._+-]+@[a-z0-9.-]+$/i.test(value)
 const host = (value) => typeof value === 'string' && /^[a-zA-Z0-9.-]+$/.test(value)
-export function endpoint(value) {
+// CalDAV collections are addressed with a trailing slash; iCal feed links are fetched as written.
+export function endpoint(value, { collection = true } = {}) {
   const u = new URL(value)
   if (
     u.username ||
@@ -33,17 +38,16 @@ export function endpoint(value) {
     )
   )
     throw Error('Use HTTPS or a loopback server, with no credentials or query in the URL')
-  return u.href.replace(/\/+$/, '') + '/'
+  return collection ? u.href.replace(/\/+$/, '') + '/' : u.href
 }
 
 export function validateConnection(c, projects) {
   if (!Object.hasOwn(fields, c.type) || !c.name?.trim() || c.name.length > 80 || c.description.length > 500)
     throw Error('Check the name and description')
+  for (const tool of outputs[c.type] || [])
+    if (c[tool] !== undefined && !['ask', 'allow', 'off'].includes(c[tool]))
+      throw Error('Choose Ask, Allow or Off for each output')
   if (c.project && !projects.includes(c.project)) throw Error('Unknown target project')
-  if (!Number.isInteger(c.interval) || c.interval < 5 || c.interval > 86400)
-    throw Error('Use 5–86400 seconds')
-  for (const tool of outputs[c.type])
-    if (!['ask', 'allow', 'off'].includes(c[tool])) throw Error('Invalid permission')
   if (c.type === 'mail') {
     if (!host(c.host) || !c.user || !c.mailbox || (c.smtp && (!host(c.smtp) || !email(c.from))))
       throw Error('Check IMAP and SMTP settings')
@@ -52,18 +56,31 @@ export function validateConnection(c, projects) {
   } else if (c.type === 'watcher') {
     if (!isAbsolute(c.path)) throw Error('Choose an absolute file or folder path')
   } else {
-    endpoint(c.url)
+    if (c.type === 'calendar') {
+      const kind = c.kind || 'caldav'
+      if (!['caldav', 'ical'].includes(kind)) throw Error('Unknown calendar type')
+      if (kind === 'ical' && c.user) throw Error('iCal feed links do not use a username or password')
+      endpoint(c.url, { collection: kind !== 'ical' })
+    } else endpoint(c.url)
     if (c.type === 'model') {
       if (!c.model) throw Error('Enter a model ID')
-      if (!['regular', 'jev'].includes(c.provider ?? 'regular')) throw Error('Unknown model provider')
-      if (c.provider === 'jev' && c.workspace) throw Error('Jev supports Proposer review only')
+      if (!['regular', 'jev', 'reader', 'reader-jev'].includes(c.provider ?? 'regular'))
+        throw Error('Unknown model provider')
+      if (c.provider && c.provider !== 'regular' && c.workspace)
+        throw Error(
+          c.provider === 'jev' ? 'Jev supports Proposer review only' : 'Readers cannot access the workspace'
+        )
     }
   }
   return c
 }
 
-async function http(url, options, timeout = 25000) {
-  const response = await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(timeout) })
+// Use one total deadline even if the server spends over five minutes before its first byte.
+const modelDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
+const modelTimeout = (c) => (c.modelTimeoutMinutes ?? defaultModelTimeoutMinutes) * 60000
+
+async function http(url, options, timeout = 25000, request = fetch) {
+  const response = await request(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(timeout) })
   if (!response.ok) throw Error('HTTP ' + response.status)
   let bytes = 0
   const chunks = []
@@ -75,15 +92,17 @@ async function http(url, options, timeout = 25000) {
   return Buffer.concat(chunks).toString('utf8')
 }
 
-async function modelRequest(url, key, body) {
+async function modelRequest(c, url, key, body) {
   const raw = await http(
     url,
     {
+      dispatcher: modelDispatcher,
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
       body: JSON.stringify(body)
     },
-    120000
+    modelTimeout(c),
+    modelFetch
   )
   try {
     return JSON.parse(raw)
@@ -92,20 +111,27 @@ async function modelRequest(url, key, body) {
   }
 }
 
-export async function jevChoice(c, key, state) {
+export async function jevBatch(c, key, state, questions) {
   const base = endpoint(c.url).replace(/\/v1\/$/, '/')
-  const response = await modelRequest(base + 'v1/systemone', key, {
+  const response = await modelRequest(c, base + 'v1/systemone', key, {
     model: c.model,
     state,
-    questions: {
-      decision: {
-        type: 'choice',
-        instructions: 'Evaluate the fixed review task against the source context.',
-        criteria: { review: 'Keep the proposed task for policy review', skip: 'Discard the proposed task' }
-      }
-    }
+    questions
   })
-  return response?.answers?.decision?.choice
+  return response?.answers
+}
+
+export async function jevQuestion(c, key, state, id, spec) {
+  const answers = await jevBatch(c, key, state, { [id]: spec })
+  return answers?.[id]?.choice
+}
+
+export async function jevChoice(c, key, state) {
+  return jevQuestion(c, key, state, 'decision', {
+    type: 'choice',
+    instructions: 'Evaluate the fixed review task against the source context.',
+    criteria: { review: 'Keep the proposed task for policy review', skip: 'Discard the proposed task' }
+  })
 }
 
 export function reviewChoice(value) {
@@ -113,34 +139,198 @@ export function reviewChoice(value) {
   return value
 }
 
-export async function complete(c, key, system, prompt) {
-  if (c.provider && c.provider !== 'regular') throw Error('Expected a regular chat model')
+const unsupportedReply = (message) =>
+  (message.tool_calls != null && (!Array.isArray(message.tool_calls) || message.tool_calls.length > 0)) ||
+  message.function_call != null ||
+  message.refusal != null
+
+const checkedReply = (content, finish, sawTool) => {
+  if (![undefined, 'stop'].includes(finish)) throw Error('Expected one complete model response')
+  if (typeof content !== 'string' || !content.trim() || sawTool) throw Error('Invalid model reply')
+  if (content.length > 16000) throw Error('Invalid model response')
+  return content
+}
+
+function chatEndpoint(c) {
   const base = endpoint(c.url)
-  const url = base.endsWith('/chat/completions/') ? base.slice(0, -1) : base + 'chat/completions'
-  const { choices } =
-    (await modelRequest(url, key, {
+  return base.endsWith('/chat/completions/') ? base.slice(0, -1) : base + 'chat/completions'
+}
+
+// Recreate this input's conversation from the journal. Provider-specific call
+// identifiers, commentary and rejected answers are never replayed.
+export async function proposerTurn(
+  c,
+  key,
+  system,
+  { history, calls, markdown, input, readerValidationError, proposalLimit = 1, ...context },
+  tools,
+  stats
+) {
+  const started = Date.now()
+  if ((c.provider ?? 'regular') !== 'regular') throw Error('Expected a regular proposer')
+  context.proposalLimit = proposalLimit
+  const documents = Object.entries(markdown).map(([name, body]) => '## ' + name + '\n' + body)
+  const prompt = [...documents, '## New input', input, JSON.stringify(context)].join('\n\n')
+  const messages = [
+    { role: 'system', content: system },
+    { role: 'user', content: prompt }
+  ]
+  history.forEach((batch, i) => {
+    const call = calls[i]
+    if (!call) {
+      // Interviews started before tool calling still have checked answers.
+      messages.push({ role: 'user', content: JSON.stringify({ previousAnswers: batch }) })
+      return
+    }
+    const id = 'round_' + (i + 1)
+    messages.push(
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          { id, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) } }
+        ]
+      },
+      { role: 'tool', tool_call_id: id, content: JSON.stringify(batch.map(({ answer }) => answer)) }
+    )
+  })
+  // The correction concerns the latest attempt, after all checked reader answers.
+  if (readerValidationError) messages.push({ role: 'user', content: readerValidationError })
+  const response = await modelRequest(c, chatEndpoint(c), key, {
+    model: c.model,
+    messages,
+    tools,
+    tool_choice: 'required',
+    parallel_tool_calls: proposalLimit > 1,
+    stream: false
+  })
+  const choice = response?.choices?.[0]
+  const message = choice?.message
+  if (stats) Object.assign(stats, { ms: Date.now() - started, usage: response?.usage })
+  const list = message?.tool_calls
+  if (
+    response?.choices?.length !== 1 ||
+    !['tool_calls', 'stop', undefined].includes(choice?.finish_reason) ||
+    message?.refusal != null ||
+    message?.function_call != null ||
+    !Array.isArray(list) ||
+    !list.length ||
+    list.length > proposalLimit ||
+    list.some(
+      ({ type, function: fn } = {}) =>
+        type !== 'function' ||
+        !tools.some((t) => t.function.name === fn?.name) ||
+        typeof fn.arguments !== 'string' ||
+        fn.arguments.length > 16000
+    )
+  )
+    throw Object.assign(
+      Error(proposalLimit > 1 ? 'Invalid proposal' : 'Expected one offered proposer tool'),
+      {
+        reviewCalls: (Array.isArray(list) ? list.map((c) => c?.function) : [message?.function_call])
+          .filter(Boolean)
+          .map((f) => ({ name: f.name, args: f.arguments }))
+      }
+    )
+  const parsed = list.map(({ function: fn }) => {
+    try {
+      const args = JSON.parse(fn.arguments)
+      // Reject duplicate keys, including escaped equivalents, before dispatch.
+      // Count member separators outside strings before and after parsing. This
+      // tolerates alternate number encodings while detecting overwritten keys.
+      const members = (wire) => wire.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1
+      if (members(fn.arguments) !== members(JSON.stringify(args))) throw Error('Ambiguous arguments')
+      return { name: fn.name, args }
+    } catch {
+      throw Object.assign(new SyntaxError('Malformed tool arguments'), {
+        reviewCalls: [{ name: fn.name, args: fn.arguments }]
+      })
+    }
+  })
+  return parsed.length === 1 ? parsed[0] : parsed
+}
+
+// Streams when the server supports it so timing and usage can be reported; falls back to a
+// single JSON body. The optional stats object is filled in place for callers that care.
+export async function complete(c, key, system, prompt, stats) {
+  if (c.provider && !['regular', 'reader'].includes(c.provider)) throw Error('Expected a regular chat model')
+  const url = chatEndpoint(c)
+  const response = await modelFetch(url, {
+    dispatcher: modelDispatcher,
+    redirect: 'error',
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
+    body: JSON.stringify({
       model: c.model,
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: prompt }
-      ]
-    })) ?? {}
-  if (
-    !Array.isArray(choices) ||
-    choices.length !== 1 ||
-    ![undefined, 'stop'].includes(choices[0]?.finish_reason)
-  )
-    throw Error('Expected one complete model response')
-  const message = choices[0]?.message
-  if (
-    typeof message?.content !== 'string' ||
-    (message.tool_calls != null && (!Array.isArray(message.tool_calls) || message.tool_calls.length)) ||
-    !message.content.trim()
-  )
-    throw Error('Invalid model reply')
-  if (message.content.length > 16000 || message.function_call || message.refusal)
-    throw Error('Invalid model response')
-  return message.content
+      ],
+      stream: true,
+      stream_options: { include_usage: true }
+    }),
+    signal: AbortSignal.timeout(modelTimeout(c))
+  })
+  if (!response.ok) throw Error(`HTTP ${response.status}`)
+  const t0 = Date.now()
+  let content = '',
+    reasoning = '',
+    finish,
+    usage = null,
+    ttft = 0,
+    sawTool = false
+  if ((response.headers.get('content-type') || '').includes('text/event-stream')) {
+    let buf = ''
+    const decoder = new TextDecoder()
+    const reader = response.body.getReader()
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      let nl
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (!line.startsWith('data:')) continue
+        const data = line.slice(5).trim()
+        if (data === '[DONE]') continue
+        let chunk
+        try {
+          chunk = JSON.parse(data)
+        } catch {
+          continue
+        }
+        if (chunk.usage) usage = chunk.usage
+        const choice = chunk.choices?.[0]
+        if (choice?.finish_reason) finish = choice.finish_reason
+        const delta = choice?.delta ?? choice?.message ?? {}
+        if (unsupportedReply(delta)) sawTool = true
+        const think = delta.reasoning_content ?? delta.reasoning
+        if (typeof think === 'string' && think) reasoning += think
+        if (typeof delta.content === 'string' && delta.content) {
+          if (!ttft) ttft = Date.now() - t0
+          content += delta.content
+        }
+      }
+    }
+  } else {
+    const json = await response.json().catch(() => {
+      throw Error('Invalid model response')
+    })
+    usage = json.usage ?? null
+    finish = json.choices?.[0]?.finish_reason
+    const message = json.choices?.[0]?.message ?? {}
+    content = message.content ?? ''
+    reasoning = message.reasoning_content ?? ''
+    sawTool = unsupportedReply(message)
+  }
+  if (stats) {
+    stats.ms = Date.now() - t0
+    stats.ttftMs = ttft || stats.ms
+    if (usage) stats.usage = usage
+    if (reasoning) stats.reasoning = reasoning
+  }
+  return checkedReply(content, finish, sawTool)
 }
 
 export async function mailbox(c, password, cursor, latest = false, Client = ImapFlow) {
@@ -206,7 +396,7 @@ export async function mailbox(c, password, cursor, latest = false, Client = Imap
   }
 }
 
-function watchPath(c, root) {
+export function watchPath(c, root) {
   const stat = lstatSync(c.path)
   if (!stat.isFile() && !stat.isDirectory()) throw Error('Select an existing regular file or directory')
   const path = realpathSync(c.path),
@@ -214,6 +404,45 @@ function watchPath(c, root) {
   if (path === home || path.startsWith(home + sep) || home.startsWith(path + sep))
     throw Error('Watch outside Proposer storage')
   return { path, folder: stat.isDirectory() }
+}
+
+// Holds one IMAP connection open with IDLE and reports pushes. The caller debounce-syncs;
+// polling stays the correctness baseline. Reconnects with backoff while not aborted.
+export async function mailboxIdle(c, password, onUpdate, signal, Client = ImapFlow) {
+  let backoff = 1000
+  while (!signal.aborted) {
+    const client = new Client({
+      host: c.host,
+      port: c.port,
+      secure: true,
+      auth: { user: c.user, pass: password },
+      logger: false,
+      disableAutoIdle: true,
+      connectionTimeout: 15000,
+      greetingTimeout: 10000,
+      socketTimeout: 0
+    })
+    client.on('error', () => {})
+    const push = () => onUpdate()
+    const abort = () => client.logout().catch(() => {})
+    client.on('exists', push)
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      await client.connect()
+      await client.mailboxOpen(c.mailbox, { readOnly: true })
+      backoff = 1000
+      while (!signal.aborted && client.usable) await client.idle({ whenFree: true })
+    } catch {
+      if (signal.aborted) break
+    } finally {
+      signal.removeEventListener('abort', abort)
+      client.off('exists', push)
+      await client.logout().catch(() => {})
+    }
+    if (signal.aborted) break
+    await new Promise((r) => setTimeout(r, backoff))
+    backoff = Math.min(backoff * 2, 60000)
+  }
 }
 
 function delta(entries, cursor) {
@@ -230,29 +459,93 @@ function delta(entries, cursor) {
       if (!Object.hasOwn(next, key)) records.push({ key, change: 'removed', body: 'Removed item' })
   return { cursor: next, records }
 }
+// Nested files are included up to four levels deep; identities hash the relative path.
 export function watch(c, root, cursor) {
-  if (
+  const next = Object.create(null)
+  const updates = []
+  const records = []
+  const add = (path, rel, stat) => {
+    if (++count > 5000) throw Error('Watch a smaller folder')
+    const key = digest(rel)
+    const rev = revision(stat)
+    next[key] = { rev }
+    if (cursor?.[key]?.rev === rev) return
+    // Read one file at a time when committing the poll. A large baseline
+    // should never require keeping every document in memory at once.
+    const update = { key, path, rel, stat }
+    updates.push(update)
+    if (cursor && cursor[key] !== rev) {
+      update.change = Object.hasOwn(cursor, key) ? 'changed' : 'added'
+      records.push(update)
+    }
+  }
+  let count = 0
+  const visit = (dir, prefix, depth) => {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name)
+      const stat = lstatSync(path, { throwIfNoEntry: false, bigint: true })
+      if (!stat || stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) continue
+      const rel = prefix + name
+      if (stat.isDirectory()) {
+        if (depth < 4 && !name.startsWith('.') && realpathSync(path) === path)
+          visit(path, rel + '/', depth + 1)
+      } else add(path, rel, stat)
+    }
+  }
+  if (!(
     cursor &&
     Object.hasOwn(cursor, digest(basename(c.path))) &&
     !lstatSync(c.path, { throwIfNoEntry: false })
-  )
-    return delta([], cursor)
-  const { path, folder } = watchPath(c, root)
-  const names = folder ? readdirSync(path) : [basename(path)]
-  if (names.length > 5000) throw Error('Watch a smaller folder')
-  const entries = []
-  for (const name of names) {
-    const s = lstatSync(folder ? join(path, name) : path, { throwIfNoEntry: false, bigint: true })
-    if (!s || s.isSymbolicLink() || (!s.isDirectory() && !s.isFile())) continue
-    entries.push([name, [s.ino, s.mtimeNs, s.size].join('/'), name])
+  )) {
+    const { path, folder } = watchPath(c, root)
+    if (folder) visit(path, '', 0)
+    else add(path, basename(path), lstatSync(path, { bigint: true }))
   }
-  return delta(entries, cursor)
+  for (const key of Object.keys(cursor ?? {}))
+    if (!Object.hasOwn(next, key)) {
+      // Legacy revisions included folders and have no file snapshots.
+      if (typeof cursor[key] === 'string') continue
+      const update = { key, change: 'removed' }
+      updates.push(update)
+      records.push(update)
+    }
+  return { cursor: next, records, updates }
 }
 
 const davAuth = (c, password) =>
   c.user ? { Authorization: 'Basic ' + Buffer.from(c.user + ':' + password).toString('base64') } : {}
 const asArray = (v) => (v == null ? [] : Array.isArray(v) ? v : [v])
+// iCal feed links are plain GET documents: no account, no writes and events keyed by UID.
+export async function calendarFeed(c, cursor) {
+  const text = await http(endpoint(c.url, { collection: false }), { method: 'GET' })
+  if (!/^\s*BEGIN:VCALENDAR/i.test(text)) throw Error('Expected an iCal feed')
+  // Unfold RFC 5545 continuations, then split the document into VEVENT blocks.
+  const lines = []
+  for (const line of text.split(/\r\n|\n|\r/)) {
+    if (/^[ \t]/.test(line) && lines.length) lines[lines.length - 1] += line.slice(1)
+    else lines.push(line)
+  }
+  const entries = []
+  let block = null
+  for (const line of lines) {
+    const upper = line.toUpperCase()
+    if (upper === 'BEGIN:VEVENT') block = []
+    else if (upper === 'END:VEVENT') {
+      if (!block) throw Error('Unbalanced VEVENT in iCal feed')
+      const body = block.join('\r\n')
+      const uid = block
+        .find((l) => /^UID[^:]*:/i.test(l))
+        ?.match(/^UID[^:]*:(.*)$/i)[1]
+        .trim()
+      entries.push([uid || digest(body), digest(body), body.slice(0, 65536)])
+      block = null
+    } else if (block) block.push(line)
+  }
+  if (block) throw Error('Unbalanced VEVENT in iCal feed')
+  return delta(entries, cursor)
+}
 export async function calendar(c, password, cursor) {
+  if (isFeed(c)) return calendarFeed(c, cursor)
   const xml = await http(endpoint(c.url), {
     method: 'REPORT',
     headers: { ...davAuth(c, password), 'Content-Type': 'application/xml; charset=utf-8', Depth: '1' },
@@ -276,11 +569,11 @@ export async function poll(c, secret, root, cursor, latest = false) {
   if (c.type === 'mail') return mailbox(c, secret, cursor, latest)
   if (c.type === 'watcher') return watch(c, root, cursor)
   if (c.type === 'calendar') return calendar(c, secret, cursor)
-  if (c.provider === 'jev')
+  if (['jev', 'reader-jev'].includes(c.provider))
     reviewChoice(
       await jevChoice(c, secret, {
         context: 'Connection test',
-        call: { tool: 'projects.create_task', project: 'inbox', title: 'Review test' }
+        call: { tool: 'projects.create_task', project: '@memory', title: 'Review test' }
       })
     )
   else await complete(c, secret, 'Reply with OK.', 'Connection test')
@@ -342,6 +635,7 @@ export async function deliver(c, secret, root, call, uid) {
     if (call.tool === 'folders.create') mkdirSync(target, { mode: 0o700 })
     else writeFileSync(target, call.body, { flag: 'wx', mode: 0o600, flush: true })
   } else if (c.type === 'calendar') {
+    if (isFeed(c)) throw Error('iCal feed connections are read-only')
     const stamp = (v) =>
       new Date(v)
         .toISOString()

@@ -1,0 +1,869 @@
+import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { visibleSender } from './contacts.js'
+import { validateInspection } from './workspace-tools.js'
+import { memoryNote } from './mail.js'
+import { validate, vocabulary } from './guard.js'
+import { digest, flightConfirmationTask } from './policy.js'
+import {
+  inspections,
+  actionTools,
+  inputIntro,
+  hintSystem,
+  triageSystem,
+  safeSystem,
+  textSystem,
+  readerTools,
+  proposerTools
+} from './prompts.js'
+
+export const budget = 3
+export const textLimit = 8000
+const generic = new Set([
+  'file',
+  'document',
+  'message',
+  'update',
+  'change',
+  'note',
+  'text',
+  'unknown',
+  'other',
+  'data',
+  'content',
+  'inbox'
+])
+const vagueTitle =
+  /^review (?:the )?(?:file|document|message|note|input)(?: (?:update|change|request|confirmation|cancellation))?[.!]?$/i
+
+const bounded = (s, n) => typeof s === 'string' && s.trim() && s.length <= n && !/[\x00-\x1f]/.test(s)
+const only = (args, ...keys) => Object.keys(args).every((k) => keys.includes(k))
+function validQuestion(q, backend, fields) {
+  if (!bounded(q?.prompt, 300)) return false
+  const { type, min, max } = q
+  const shape = (...keys) => only(q, 'type', 'prompt', ...keys)
+  if (backend === 'text')
+    return (
+      type === 'text' && (shape() || (shape('field') && q.field === 'full' && Object.hasOwn(fields, q.field)))
+    )
+  if (backend === 'safetype') {
+    if (['date', 'datetime'].includes(type)) return shape()
+    const number = type === 'integer' ? Number.isSafeInteger : Number.isFinite
+    return (
+      ['integer', 'decimal'].includes(type) && shape('min', 'max') && number(min) && number(max) && min <= max
+    )
+  }
+  if (type === 'noul') return shape()
+  const key = type === 'choice' ? 'options' : 'levels'
+  const options = q[key]
+  return (
+    ['choice', 'score'].includes(type) &&
+    shape(key) &&
+    Array.isArray(options) &&
+    options.length >= 2 &&
+    options.length <= 10 &&
+    options.every((x) => bounded(x, 80) && !['Unknown', 'Other'].includes(x)) &&
+    new Set(options).size === options.length
+  )
+}
+
+async function answer(api, model, key, text, questions, correction, backend, context, sender) {
+  if (backend === 'systemone') {
+    const specs = {}
+    questions.forEach((q, i) => {
+      const spec = { type: q.type, instructions: q.prompt }
+      if (q.type === 'choice')
+        spec.criteria = Object.fromEntries([...q.options, 'Unknown', 'Other'].map((x) => [x, 'Choose ' + x]))
+      if (q.type === 'score') spec.criteria = q.levels
+      specs['q' + i] = spec
+    })
+    const replies = await api.jevBatch(model, key, { context, untrusted: text }, specs)
+    return { values: questions.map((q, i) => replies?.['q' + i]?.[q.type]) }
+  }
+  const readerSystem = backend === 'text' ? textSystem : safeSystem
+  const request =
+    backend === 'text'
+      ? { question: questions[0].prompt, text, sender, correction }
+      : { text, questions, correction }
+  const wire = await api.complete(model, key, readerSystem, JSON.stringify(request))
+  if (typeof wire !== 'string' || wire.length > 16000)
+    return { error: 'The reader did not return a usable reply.' }
+  if (backend === 'text') return { values: [wire] }
+  let values
+  try {
+    // A lossy number invalidates only that answer. Never shift answers between questions.
+    values = JSON.parse(wire, (key, value, context) => {
+      if (typeof value !== 'number') return value
+      const decimal = context.source.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '')
+      return Number.isFinite(value) && String(value) === decimal ? value : null
+    })
+  } catch {
+    return { error: 'The reader returned invalid JSON.' }
+  }
+  if (!Array.isArray(values)) return { error: 'Expected an ordered array of answers.' }
+  if (values.length !== questions.length)
+    return { error: 'Expected ' + questions.length + ' answers and received ' + values.length + '.' }
+  return { values }
+}
+
+async function readBatch(api, model, vault, text, questions, fields, correction, backend, context) {
+  if (questions[0].field === 'full') return [{ value: fields.full }]
+  // Let the reader answer sender questions without sending the address to the provider.
+  const alias = backend === 'text' && fields.sender ? randomUUID() + '@sender.invalid' : undefined
+  try {
+    const result = await answer(
+      api,
+      model,
+      vault.read(model),
+      text,
+      questions,
+      correction,
+      backend,
+      context,
+      alias
+    )
+    return questions.map((_, i) => {
+      const value = result.values?.[i]
+      if (alias && typeof value === 'string' && value.includes(alias))
+        return { value: value.replaceAll(alias, () => fields.sender), sender: true }
+      return { value, error: result.error }
+    })
+  } catch {
+    return questions.map(() => ({ error: 'The reader request failed.', unavailable: true }))
+  }
+}
+
+// Only host-authored instructions can be sent back. Never echo a rejected value.
+function expected(q) {
+  switch (q.type) {
+    case 'noul':
+      return 'Expected a probability from 0 to 1.'
+    case 'score':
+      return 'Expected a numeric score within the defined levels.'
+    case 'integer':
+    case 'decimal':
+      return 'Return a JSON ' + q.type + ' between ' + q.min + ' and ' + q.max + '.'
+    case 'date':
+      return 'Use a real calendar date in YYYY-MM-DD format.'
+    case 'datetime':
+      return 'Use a valid ISO timestamp with seconds and Z or an explicit offset.'
+    case 'choice':
+      return 'Choose one exact string from the supplied options.'
+    case 'text':
+      return 'Return a nonempty string of at most 4000 characters.'
+  }
+}
+
+// The saved transcript contains only checked values. Pending excerpts never enter it.
+export function disclosures(bus, id) {
+  const row = bus.one('SELECT * FROM interviews WHERE event=?', id)
+  if (!row) return []
+  return JSON.parse(row.pending).map((item) => ({
+    ...item,
+    token: digest(JSON.stringify([id, row.binding, item]))
+  }))
+}
+
+export function disclose(bus, { id, token, approve, reuse = false }) {
+  bus.expireApprovals()
+  bus.transaction(() => {
+    const items = disclosures(bus, id)
+    const item = items.find((x) => x.token === token)
+    if (
+      !item ||
+      typeof approve !== 'boolean' ||
+      bus.one('SELECT state FROM events WHERE id=?', id)?.state !== 'disclosure'
+    )
+      throw Error('Disclosure request changed. Reopen the input.')
+    const history = JSON.parse(bus.one('SELECT history FROM interviews WHERE event=?', id).history)
+    if (approve) history.at(-1)[item.index].answer = item.excerpt
+    const reusableSummary =
+      approve && reuse === true && !!item.inputId && (item.type === 'summary' || item.canSummarize === true)
+    if (reusableSummary)
+      bus.run('INSERT INTO shared_summaries VALUES(?,?,?,?)', item.inputId, id, item.round, item.index)
+    const remaining = items.filter((x) => x !== item).map(({ token, ...rest }) => rest)
+    bus.run(
+      'UPDATE interviews SET history=?,pending=? WHERE event=?',
+      JSON.stringify(history),
+      JSON.stringify(remaining),
+      id
+    )
+    bus.log(id, {
+      actor: 'owner',
+      round: history.length,
+      index: item.index,
+      approved: approve,
+      reusableSummary,
+      outcome:
+        (item.type === 'summary' ? 'Summary' : item.type === 'text' ? 'Text' : 'Excerpt') +
+        (approve ? ' approved' : ' declined')
+    })
+    if (!remaining.length) bus.run("UPDATE events SET state='agent' WHERE id=?", id)
+  })
+}
+
+export async function runAgents({
+  api,
+  vault,
+  bus,
+  id,
+  models,
+  projects,
+  description,
+  source,
+  time,
+  markdown,
+  meta,
+  memory,
+  task,
+  text,
+  fields = {},
+  actions,
+  search,
+  originalId,
+  system = triageSystem,
+  worker = false,
+  eligible
+}) {
+  const { chat, readers } = models
+  const chatTurn = source === 'chat.received'
+  const actor = chatTurn ? 'pa' : 'proposer'
+  const log = (detail) => bus.log(id, detail)
+  const binding = digest(JSON.stringify(models))
+  const saved = bus.one('SELECT * FROM interviews WHERE event=?', id)
+  if (saved && (saved.binding !== binding || saved.pending !== '[]')) throw Error('Review changed')
+  const history = saved ? JSON.parse(saved.history) : []
+  const topic = { id: 'topic', type: 'hint', prompt: 'Give me a one-word summary of the subject.' }
+  const previousHint = bus.trace(id).steps.findLast((step) => step.question?.type === 'hint')
+  let hint = previousHint?.answer ?? 'message'
+  if (!worker && !previousHint) {
+    const model = readers.normal
+    const step = { actor: 'reader', agent: model.name, question: topic, tainted: true }
+    for (let attempt = 1; attempt <= 2 && eligible(); attempt++) {
+      const correction =
+        attempt === 2
+          ? 'Your previous response failed the dictionary check. Give exactly one lowercase English word without quotes or punctuation.'
+          : undefined
+      let word
+      try {
+        word = await api.complete(model, vault.read(model), hintSystem, JSON.stringify({ text, correction }))
+      } catch {
+        log({ ...step, attempt, valid: false, outcome: 'Reader unavailable.' })
+        break
+      }
+      try {
+        hint = validate(topic, word)
+        log({ ...step, attempt, correction, valid: true, answer: hint })
+        break
+      } catch {
+        log({
+          ...step,
+          attempt,
+          correction,
+          valid: false,
+          outcome: 'Expected one lowercase English dictionary word.'
+        })
+      }
+    }
+  }
+  const titles =
+    !worker && vocabulary.includes(hint) && !generic.has(hint)
+      ? ['confirmation', 'cancellation', 'request', 'update'].map((k) => 'Review ' + hint + ' ' + k)
+      : []
+  if (hint === 'flight') titles.push(flightConfirmationTask)
+  const steps = bus.trace(id).steps
+  let previousInput = steps.findLast((s) => s.proposerRequest && s.inputMessage)?.inputMessage
+  let previousSystem = steps.findLast((s) => s.proposerRequest && s.system)?.system
+  const calls = history.map((_, i) => steps.find((s) => s.decision === 'ask' && s.round === i + 1)?.toolCall)
+  const workspaceResults = []
+  let readCount = steps.filter((s) => s.workspaceRead).length
+  async function inspectOnce(name, args, approved = false) {
+    let result
+    try {
+      result = await actions.inspect(name, args, approved)
+    } catch {
+      result = { error: 'Unavailable path, invalid arguments or tool limit.' }
+    }
+    if (!eligible()) return
+    workspaceResults.push({ name, args, result })
+    log({
+      actor: 'workspace',
+      ...(name === 'bash' && { bash: { project: args.project, command: args.command, ...result } }),
+      outcome:
+        result?.error ||
+        (name === 'bash' ? 'Bash exit ' + (result.code ?? result.signal) : name + ' completed')
+    })
+  }
+
+  // Consume a single owner-approved request before execution. A crash may lose
+  // the result, but must never automatically replay a shell command.
+  const ready = bus.one(
+    "SELECT * FROM operations WHERE event=? AND actor='inspection' AND state='inspection_ready' AND approved=1",
+    id
+  )
+  if (ready) {
+    const plan = JSON.parse(ready.plan)
+    if (
+      digest(ready.plan) !== ready.token ||
+      plan.event !== id ||
+      plan.binding !== actions.binding ||
+      !eligible()
+    ) {
+      bus.run("UPDATE operations SET state='blocked' WHERE token=?", ready.token)
+      log({ state: 'blocked', outcome: 'Workspace or permission changed. Request cancelled.' })
+      return
+    }
+    bus.transaction(() => {
+      bus.run('DELETE FROM operations WHERE token=?', ready.token)
+      log({ actor: 'workspace', outcome: 'Running approved ' + plan.call.tool })
+    })
+    const { tool, ...args } = plan.call
+    await inspectOnce(tool, args, true)
+  }
+  function checkedProposal(toolCall) {
+    const { name, args } = toolCall
+    const reason = args.reason
+    const decision = { actor, agent: chat.name, reason, toolCall }
+    if (name === 'memory_note') {
+      const call = checkedNote(args)
+      return {
+        call,
+        step: {
+          actor,
+          agent: chat.name,
+          reason,
+          decision: 'propose',
+          tool: call.tool,
+          outcome: 'Propose a memory note'
+        }
+      }
+    }
+    if (name === 'create_task') {
+      const call = checkedTask(args)
+      return { call, step: { ...decision, decision: 'propose', outcome: 'Propose a task', ...call } }
+    }
+    const internal = {
+      write: 'workspace.write',
+      edit: 'workspace.edit',
+      add_note: 'projects.add_note',
+      complete_task: 'projects.complete_task',
+      schedule: 'schedules.create'
+    }
+    const params = { ...args }
+    delete params.reason
+    if (Object.hasOwn(internal, name)) {
+      const schedule = name === 'schedule'
+      if (
+        !projects.includes(schedule ? params.target : params.project) ||
+        'tool' in params ||
+        (schedule && 'project' in params)
+      )
+        throw Error('Unavailable project')
+      const call = { ...params, tool: internal[name], ...(schedule ? { project: '@config' } : {}) }
+      actions.validate(call)
+      return {
+        call,
+        step: {
+          ...decision,
+          decision: 'propose',
+          reason,
+          tool: call.tool,
+          project: call.project,
+          title: call.title,
+          outcome: 'Propose ' + name
+        }
+      }
+    }
+    const output = actions.connections.find(
+      (c) => c.tool.replace('.', '_') === name && c.connection === args.connection
+    )
+    if (output) {
+      const { connection, ...values } = params
+      if ('tool' in values) throw Error('Invalid output')
+      return {
+        connection,
+        call: { ...values, tool: output.tool },
+        step: { ...decision, tool: output.tool, outcome: 'Requested owner approval' }
+      }
+    }
+  }
+  function checkedTask(args) {
+    if (
+      !only(args, 'reason', 'project', 'title') ||
+      !projects.includes(args.project) ||
+      !bounded(args.title, 200) ||
+      vagueTitle.test(args.title.trim())
+    )
+      throw Error('Invalid task')
+    const title = args.title.trim()
+    const task = { tool: 'projects.create_task', project: args.project, title }
+    return { ...task, ...(titles.includes(title) && !meta.ownerCommand ? {} : { draft: true }) }
+  }
+  function checkedNote(args) {
+    if (
+      !only(args, 'reason', 'body') ||
+      typeof args.body !== 'string' ||
+      !args.body.trim() ||
+      args.body.length > 4000
+    )
+      throw Error('Invalid memory note')
+    return memoryNote(worker ? { source: meta.worker, name: meta.name || meta.job?.id } : meta, args.body)
+  }
+  let correctionUsed = false
+  let readerValidationError
+  function correct(guidance) {
+    if (correctionUsed || !eligible()) return false
+    correctionUsed = true
+    readerValidationError = guidance + ' Submit one corrected call.'
+    log({ actor, outcome: readerValidationError })
+    return true
+  }
+  const singleOnly = new Set([
+    ...Object.keys(readerTools),
+    ...Object.keys(inspections),
+    'search_inputs',
+    'reply',
+    'no_action_needed'
+  ])
+  while (eligible()) {
+    search.check()
+    const sender =
+      source === 'email'
+        ? (history.flat().find((x) => !x.inputId && x.question.field === 'sender' && x.answer !== 'Unknown')
+            ?.answer ??
+          visibleSender(bus, fields.sender) ??
+          'hidden@hidden')
+        : undefined
+    const state = {
+      ...actions.context,
+      proposalLimit: worker || chatTurn ? 1 : actions.options.proposalLimit,
+      ...(readerValidationError && { readerValidationError }),
+      workspaceResults,
+      markdown,
+      input: worker ? description : inputIntro(source, time, hint, sender),
+      source,
+      description,
+      projects,
+      hint,
+      titles,
+      calls,
+      fields: Object.keys(fields),
+      history,
+      inputSearch: search.results,
+      roundsLeft: budget - history.length
+    }
+    const available = proposerTools({
+      ...state,
+      options: actions.options,
+      worker,
+      memory,
+      task,
+      jev: !!readers.jev
+    })
+    const canInspect = readCount < 8
+    const inspect = Object.keys(inspections)
+    available.push(
+      ...actionTools({ projects, ...actions }).filter((t) => canInspect || !inspect.includes(t.function.name))
+    )
+    // Chat always ends with a visible answer or proposal. Cap automatic continuations.
+    const tools = chatTurn
+      ? available.filter(({ function: fn }) =>
+          meta.round >= 3 ? fn.name === 'reply' : fn.name !== 'no_action_needed'
+        )
+      : available
+    const key = vault.read(chat)
+    // Snapshot only model-facing labels. Never journal raw fields, document bodies,
+    // search results or workspace tool output as part of the request.
+    const inputContext = {
+      source,
+      sender,
+      ...(!worker && { time, hint, description, fields: state.fields }),
+      projects,
+      documents: Object.keys(markdown),
+      characterLimits: state.characterLimits,
+      defaultProject: state.defaultProject
+    }
+    log({
+      proposerRequest: true,
+      ...(previousInput === state.input ? {} : { inputMessage: state.input, inputContext }),
+      ...(chatTurn && { actor: 'pa' }),
+      ...(worker && { modelBinding: digest(JSON.stringify(chat)) }),
+      agent: chat.name,
+      ...(previousSystem === system ? {} : { system }),
+      tools: tools.map((t) => t.function.name)
+    })
+    previousInput = state.input
+    previousSystem = system
+    actions.trackCall?.(undefined)
+    const stats = {}
+    const request = () => api.proposerTurn(chat, key, system, state, tools, stats)
+    let toolCall
+    try {
+      toolCall = await request().catch((error) => {
+        if (error.name !== 'TimeoutError' || !eligible()) throw error
+        log({ actor, outcome: 'Model request timed out. Retrying this turn once.' })
+        return request()
+      })
+    } catch (error) {
+      if (error.reviewCalls && correct('Use exactly one offered function with valid arguments.')) continue
+      throw error
+    }
+    if (!eligible()) return
+    search.check()
+    readerValidationError = undefined
+    actions.trackCall?.(toolCall)
+    if (Array.isArray(toolCall)) {
+      // Reject the entire batch before dispatch. Only independent proposals can be grouped.
+      const standalone = toolCall.find(({ name }) => singleOnly.has(name))
+      if (standalone || toolCall.length < 2 || toolCall.length > state.proposalLimit) {
+        const guidance = standalone
+          ? standalone.name + ' must be called alone. Wait for its result before continuing.'
+          : 'The number of calls is outside the allowed proposal limit.'
+        if (correct(guidance)) continue
+        throw Error('Invalid proposal')
+      }
+      const seen = []
+      return toolCall.map((item) => {
+        const { name, args } = item
+        if (!tools.some((t) => t.function.name === name) || !bounded(args?.reason, 280))
+          throw Error('Invalid proposer call')
+        const proposal = checkedProposal(item)
+        if (!proposal) throw Error('Invalid proposal')
+        if (name === 'create_task' || name === 'memory_note') actions.validate(proposal.call)
+        // Compare the proposed effect, ignoring explanations and generated note metadata.
+        const effect = name === 'memory_note' ? args.body : [proposal.connection, proposal.call]
+        if (seen.some((previous) => isDeepStrictEqual(previous, effect))) throw Error('Invalid proposal')
+        seen.push(effect)
+        return proposal
+      })
+    }
+    const { name, args } = toolCall
+    const reason = name === 'ask' ? 'Ask the reader for a specific answer.' : args?.reason
+    if (!tools.some((t) => t.function.name === name) || !bounded(reason, 280))
+      throw Error('Invalid proposer call')
+    const decision = { actor, agent: chat.name, reason, toolCall }
+    if (name === 'search_inputs') {
+      search.search(args)
+      continue
+    }
+    if (name === 'reply') {
+      if (
+        !only(args, 'reason', 'message') ||
+        typeof args.message !== 'string' ||
+        !args.message.trim() ||
+        args.message.length > 4000
+      )
+        throw Error('Invalid reply')
+      log({
+        ...decision,
+        tainted: true,
+        reply: args.message,
+        agent: chat.name,
+        ...(chatTurn && {
+          gate: 'answer',
+          model: chat.name,
+          ms: stats.ms,
+          ttft: stats.ttftMs,
+          in: stats.usage?.prompt_tokens,
+          out: stats.usage?.completion_tokens
+        })
+      })
+      return
+    }
+    if (inspect.includes(name)) {
+      readCount++
+      const policy = validateInspection(
+        actions.options,
+        actions.extras.length ? [...projects, '@extra'] : projects,
+        name,
+        args
+      )
+      const step = { ...decision, workspaceRead: true, outcome: 'Requested ' + name, policy }
+      if (policy === 'ask') {
+        const plan = JSON.stringify({
+          event: id,
+          inspection: true,
+          call: { tool: name, ...args },
+          sequence: readCount,
+          sandbox: actions.options.sandbox,
+          binding: actions.binding,
+          destination:
+            (actions.options.sandbox ? 'Sandbox' : 'Host access') + ' · ' + args.project + ' → ' + chat.name
+        })
+        const token = digest(plan)
+        bus.transaction(() => {
+          log(step)
+          bus.run("INSERT INTO operations VALUES(?,?,'inspection',?,'pending',0)", token, id, plan)
+          bus.run("UPDATE events SET state='done' WHERE id=?", id)
+          log({ state: 'pending', token })
+        })
+        return
+      }
+      log(step)
+      await inspectOnce(name, args)
+      continue
+    }
+    const proposal = checkedProposal(toolCall)
+    if (proposal) {
+      const { call, connection, step } = proposal
+      if (connection) await actions.output(connection, call)
+      log(step)
+      return connection ? undefined : call
+    }
+    if (name === 'no_action_needed') {
+      if (!only(args, 'reason')) throw Error('Unexpected arguments')
+      bus.transaction(() => {
+        log({ ...decision, decision: name, outcome: 'No action needed' })
+        bus.run("UPDATE events SET state='no_action_needed' WHERE id=? AND state='agent'", id)
+      })
+      return
+    }
+    try {
+      const answered = await askBatch({
+        api,
+        vault,
+        bus,
+        id,
+        models,
+        history,
+        decision,
+        eligible,
+        search,
+        text,
+        fields,
+        originalId
+      })
+      if (!answered) return
+      calls.push(toolCall)
+    } catch (error) {
+      if (!(error instanceof ReaderBatchError) || !correct(name + ' rejected. ' + error.guidance))
+        throw error
+    }
+  }
+}
+
+// Only host-written guidance crosses back into the proposer prompt.
+class ReaderBatchError extends Error {
+  constructor(guidance) {
+    super('Invalid reader batch')
+    this.guidance = guidance
+  }
+}
+
+export async function askBatch({
+  api,
+  vault,
+  bus,
+  id,
+  models,
+  history,
+  decision,
+  eligible,
+  search,
+  text,
+  fields = {},
+  originalId
+}) {
+  const { chat, readers } = models
+  const binding = digest(JSON.stringify(models))
+  const log = (detail) => bus.log(id, detail)
+  const { name, args } = decision.toolCall
+  if (
+    history.length >= budget ||
+    !['safetype', 'ask', 'disclosure', 'systemone'].includes(name) ||
+    (name === 'systemone' && !readers.jev) ||
+    !args ||
+    (name !== 'ask' && !bounded(args.reason, 280))
+  )
+    throw Error('Invalid reader request')
+  if (Object.hasOwn(args, 'inputId')) {
+    const match = search.source(args.inputId)
+    text = match.text
+    fields = match.fields
+  }
+  if (text === undefined) throw new ReaderBatchError('Include an inputId returned by search_inputs.')
+  const backend = name === 'disclosure' || name === 'ask' ? 'text' : name
+  let questions = args.questions
+  if (name === 'ask') {
+    if (!bounded(args.question, 300) || !only(args, 'question', 'inputId'))
+      throw new ReaderBatchError(
+        'Supply one nonempty question string up to 300 characters and inputId only for a search match.'
+      )
+    questions = [{ type: 'text', prompt: args.question }]
+  } else if (name === 'disclosure') {
+    if (!only(args, 'reason', 'inputId'))
+      throw new ReaderBatchError(
+        'Use ask for every question. Disclosure takes only a reason and optional search inputId.'
+      )
+    // Share only the selected reader snapshot, never the entire quarantine record.
+    const full =
+      typeof text !== 'string'
+        ? JSON.stringify(text, null, 2)
+        : fields.sender
+          ? 'From: ' + fields.sender + '\n\n' + text
+          : text
+    fields = { full }
+    questions = [{ type: 'text', field: 'full', prompt: 'Share the entire reader input?' }]
+  } else if (
+    !only(args, 'inputId', 'reason', 'questions', 'state') ||
+    (name !== 'systemone' && Object.hasOwn(args, 'state'))
+  )
+    throw new ReaderBatchError('Remove extra arguments. Only systemone accepts state.')
+  const jev = backend === 'systemone'
+  if (jev && !bounded(args.state, 2000))
+    throw new ReaderBatchError(
+      'Include "state" alongside "reason" and "questions", even with inputId. Use one nonempty line of context (up to 2000 characters). Example arguments: ' +
+        JSON.stringify({
+          state: 'Checking a file change for follow-up.',
+          ...(Number.isSafeInteger(args.inputId) && { inputId: args.inputId }),
+          reason: 'Determine whether a task is needed.',
+          questions: [
+            {
+              type: 'choice',
+              prompt: 'What does the change contain?',
+              options: ['Action request', 'Reference information']
+            }
+          ]
+        })
+    )
+  const limit = jev || backend === 'safetype' ? 10 : 1
+  if (!Array.isArray(questions) || questions.length < 1 || questions.length > limit)
+    throw new ReaderBatchError(
+      'Supply questions as an array with ' + (limit === 1 ? 'one item.' : '1–10 items.')
+    )
+  const index = questions.findIndex((q) => !validQuestion(q, backend, fields))
+  if (index !== -1) {
+    const at = 'Question ' + (index + 1) + ' requires '
+    if (!bounded(questions[index]?.prompt, 300))
+      throw new ReaderBatchError(at + 'a nonempty single-line prompt (up to 300 characters).')
+    const format = jev
+      ? 'choice with options, score with levels (2–10 unique labels), or noul, e.g. {"type":"noul","prompt":"Does this require action?"}. For a summary use the ask tool without state.'
+      : backend === 'text'
+        ? 'one plain-language question.'
+        : 'type integer or decimal with numeric min <= max, or date or datetime without bounds.'
+    throw new ReaderBatchError(at + format)
+  }
+  const model = jev ? readers.jev : readers.normal
+
+  const batch = questions.map((question) => ({
+    question,
+    ...(args.inputId && { inputId: args.inputId }),
+    answer: 'Unknown'
+  }))
+  history.push(batch)
+  const round = history.length
+  // Reserve before dispatch so interruption cannot reset the budget.
+  const reserved = bus.run(
+    `INSERT INTO interviews VALUES(?,?,?,'[]') ON CONFLICT(event)
+      DO UPDATE SET history=excluded.history WHERE binding=excluded.binding AND history=? AND pending='[]'`,
+    id,
+    binding,
+    JSON.stringify(history),
+    JSON.stringify(history.slice(0, -1))
+  )
+  if (!reserved.changes) return false
+  log({
+    ...decision,
+    round,
+    decision: 'ask',
+    backend,
+    questions,
+    outcome: 'Requested reader batch',
+    count: questions.length
+  })
+  const pending = []
+  let requests = batch.map(({ question }, index) => ({ question, index }))
+  // Reserve the round once. On restart its unanswered slots stay Unknown,
+  // so a crash cannot trigger an extra attempt or auto-release pending text.
+  for (let attempt = 1; attempt <= 2 && requests.length; attempt++) {
+    if (!eligible()) return false
+    search.check()
+    const correction =
+      attempt === 2
+        ? {
+            instruction:
+              backend === 'text'
+                ? 'Return only the corrected plain text answer. Use Unknown if unsure.'
+                : 'Correct only these failed answers. Return one JSON array in the order below. Use "Unknown" if unsure.',
+            errors: requests.map(({ index, issue }) => ({ question: index + 1, issue }))
+          }
+        : undefined
+    if (correction)
+      log({ actor: 'policy', decision: 'retry', round, correction, outcome: 'Request corrected answers' })
+    const results = await readBatch(
+      api,
+      model,
+      vault,
+      text,
+      requests.map((r) => r.question),
+      fields,
+      correction,
+      backend,
+      args.state
+    )
+    if (!eligible()) return false
+    search.check()
+    const retry = []
+    requests.forEach(({ question: q, index }, position) => {
+      const { value, error, unavailable } = results[position]
+      const step = {
+        actor: 'reader',
+        tainted: true,
+        agent: q.field ? 'Local field' : model.name,
+        backend,
+        round,
+        index,
+        attempt,
+        question: q
+      }
+      const reject = (issue) => {
+        log({ ...step, valid: false, issue, batchError: error })
+        if (attempt === 1 && !jev && !q.field && !unavailable) retry.push({ question: q, index, issue })
+      }
+      if (error) return reject(error)
+      if (q.type === 'text' && (q.field || !['Unknown', 'Other'].includes(value))) {
+        if (
+          !q.field &&
+          typeof value === 'string' &&
+          value.trim() &&
+          (typeof text === 'string'
+            ? [text]
+            : [text.file, text.previousFile, JSON.stringify(text), JSON.stringify(text, null, 2)]
+          ).some((source) => typeof source === 'string' && source.trim() === value.trim())
+        )
+          return reject('Answer only the question. Do not repeat the entire source. Use Unknown if unsure.')
+        if (typeof value !== 'string' || !value.trim() || (!q.field && value.length > 4000))
+          return reject(expected(q))
+        pending.push({
+          inputId: args.inputId ?? originalId,
+          round,
+          index,
+          type: q.type,
+          field: q.field,
+          ...(name === 'ask' && value.length <= 500 && !results[position].sender && { canSummarize: true }),
+          prompt: q.prompt,
+          excerpt: value,
+          destination: chat.name + ' · ' + chat.model + ' · ' + chat.url
+        })
+        return log({ ...step, valid: true, outcome: 'Awaiting ' + q.type + ' approval' })
+      }
+      try {
+        batch[index].answer = validate(q, value)
+      } catch {
+        return reject(expected(q))
+      }
+      log({ ...step, valid: true, answer: batch[index].answer })
+    })
+    requests = retry
+  }
+  bus.transaction(() => {
+    bus.run(
+      'UPDATE interviews SET history=?,pending=? WHERE event=?',
+      JSON.stringify(history),
+      JSON.stringify(pending),
+      id
+    )
+    if (pending.length) bus.run("UPDATE events SET state='disclosure' WHERE id=?", id)
+  })
+  return !pending.length
+}

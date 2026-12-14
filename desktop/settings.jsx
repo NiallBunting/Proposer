@@ -1,5 +1,6 @@
 import { activeModels } from '../src/models.js'
-import React, { useState } from 'react'
+import { prompts, readerTools, inspections, actionTools, proposerTools, inputIntro } from '../src/prompts.js'
+import React, { useEffect, useState } from 'react'
 import {
   Settings2,
   Brain,
@@ -10,7 +11,9 @@ import {
   CalendarDays,
   FolderOpen,
   Clock3,
+  Moon,
   HardDrive,
+  ScrollText,
   Box,
   Check,
   ExternalLink,
@@ -32,19 +35,19 @@ export const types = {
     icon: FolderOpen,
     outputs: { 'files.create': 'Create text file', 'folders.create': 'Create folder' },
     schema:
-      'Added, changed or removed · Item identity is hashed. Direct children only. The reader receives names, never file contents.'
+      'Added, changed or removed up to four levels deep · Item identity is hashed. The reader receives the path, diff and full UTF-8 text up to 256 KiB. A native folder watch accelerates detection; polling remains the baseline. Detected changes wait a configurable quiet period before processing.'
   },
   calendar: {
     name: 'Calendar',
     icon: CalendarDays,
     outputs: { 'calendar.create': 'Create event' },
-    schema: 'CalDAV additions, changes and removals. Calendar text stays in quarantine.'
+    schema: 'CalDAV or iCal feed additions, changes and removals. Calendar text stays in quarantine.'
   },
   model: { name: 'Model', icon: Brain, outputs: {} }
 }
 const defaults = {
   mail: { host: '', port: 993, user: '', mailbox: 'INBOX', smtp: '', smtpPort: 465, from: '' },
-  calendar: { url: '', user: '' },
+  calendar: { kind: 'caldav', url: '', user: '' },
   watcher: { path: '' },
   model: { provider: 'regular', url: 'http://127.0.0.1:11434/v1', model: '' }
 }
@@ -53,7 +56,6 @@ function blank(type) {
     type,
     name: types[type].name,
     description: '',
-    interval: type === 'watcher' ? 10 : 60,
     enabled: false,
     project: '',
     ...defaults[type],
@@ -74,6 +76,23 @@ function Switch({ label, on, change }) {
     </button>
   )
 }
+// Counts the watcher quiet period down locally; the host pushes a fresh
+// snapshot when the wait ends, a newer change restarts it and ingestion starts.
+export function Waiting({ deadline, note }) {
+  const left = () => Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+  const [secs, set] = useState(left)
+  useEffect(() => {
+    set(left())
+    const timer = setInterval(() => set(left()), 1000)
+    return () => clearInterval(timer)
+  }, [deadline])
+  return (
+    <span>
+      Waiting · {secs} second{secs === 1 ? '' : 's'} left
+      {note ? ' · ' + note : ''}
+    </span>
+  )
+}
 function Row({ title, desc, children }) {
   return (
     <div className="row pref">
@@ -89,79 +108,20 @@ function Policy({ label, value, change }) {
   return (
     <select aria-label={label} value={value} onChange={(e) => change(e.target.value)}>
       <option value="ask">Ask</option>
-      <option value="allow">Allow</option>
+      {label !== 'memory.note' && <option value="allow">Allow</option>}
       <option value="off">Off</option>
     </select>
   )
 }
-function Tabs({ tab, set }) {
+function Tabs({ tab, set, pages = ['General', 'Inputs'] }) {
   return (
     <div className="tabs">
-      {['General', 'Inputs', 'Outputs'].map((t) => (
+      {pages.map((t) => (
         <button type="button" className={tab === t ? 'active' : ''} key={t} onClick={() => set(t)}>
           {t}
         </button>
       ))}
     </div>
-  )
-}
-export function Output({ c, tool, run, notify }) {
-  const [busy, set] = useState(false)
-  const field = (key, label, type = 'text') => (
-    <label>
-      {label}
-      <input name={key} required type={type} maxLength={200} />
-    </label>
-  )
-  const submit = async (e) => {
-    e.preventDefault()
-    const form = e.currentTarget,
-      call = { tool, ...Object.fromEntries(new FormData(form)) }
-    if (c.type === 'calendar')
-      for (const key of ['start', 'end']) call[key] = new Date(call[key]).toISOString()
-    set(true)
-    await run('output', { id: c.id, call }, (state) => {
-      notify(
-        state === 'pending'
-          ? 'Submitted to Approvals'
-          : state === 'executed'
-            ? 'Output completed'
-            : state === 'uncertain'
-              ? 'Delivery uncertain. Check the destination before trying again.'
-              : state
-      )
-      if (['pending', 'executed'].includes(state)) form.reset()
-    })
-    set(false)
-  }
-  return (
-    <form className="stack toolform" onSubmit={submit}>
-      {c.type === 'calendar' ? (
-        <>
-          {field('title', 'Event title')}
-          <div className="pair">
-            {field('start', 'Starts · local time', 'datetime-local')}
-            {field('end', 'Ends · local time', 'datetime-local')}
-          </div>
-        </>
-      ) : c.type === 'mail' ? (
-        <>
-          {field('to', 'Recipient', 'email')}
-          {field('title', 'Subject')}
-        </>
-      ) : (
-        field('name', tool === 'files.create' ? 'New file name (.md, .txt or .csv)' : 'New folder name')
-      )}
-      {['files.create', 'email.send'].includes(tool) && (
-        <label>
-          Content
-          <textarea required name="body" maxLength={65536} />
-        </label>
-      )}
-      <button disabled={busy} className="secondary">
-        {busy ? 'Working…' : c[tool] === 'ask' ? 'Submit for approval' : types[c.type].outputs[tool] + ' now'}
-      </button>
-    </form>
   )
 }
 function Connection({ original, app, choose }) {
@@ -173,7 +133,9 @@ function Connection({ original, app, choose }) {
   const { type, id } = draft,
     spec = types[type],
     model = type === 'model',
-    jev = draft.provider === 'jev'
+    feed = type === 'calendar' && draft.kind === 'ical',
+    reader = ['reader', 'reader-jev'].includes(draft.provider),
+    jev = ['jev', 'reader-jev'].includes(draft.provider)
   const changed = !!password || !id || JSON.stringify(draft) !== JSON.stringify(original)
   const update = (name, value) => set((prev) => ({ ...prev, [name]: value }))
   const field = (name, label, placeholder = '', kind = 'text') => (
@@ -224,16 +186,20 @@ function Connection({ original, app, choose }) {
       {app.sample && (
         <p className="result">Sample workspace · enabled connections and outputs still use real services.</p>
       )}
-      {!model && <Tabs tab={tab} set={page} />}
+      {!model && (
+        <Tabs tab={tab} set={page} pages={feed ? ['General', 'Inputs'] : ['General', 'Inputs', 'Outputs']} />
+      )}
       {tab === 'General' && (
         <section className="panel">
           {toggle(
             'enabled',
             model ? 'Enable model' : 'Enable live input',
             model
-              ? jev
-                ? 'Review proposed tasks with Jev. PA chat stays on the regular model.'
-                : 'Use for PA chat and, when Jev is paused or absent, Proposer review.'
+              ? reader
+                ? 'Use this existing reader connection for raw input.'
+                : jev
+                  ? 'Use Jev for choices, scores, probabilities and task review.'
+                  : 'Use separate chats for the reader, proposer and PA.'
               : 'Start with a baseline, then process new changes while this workspace is active.'
           )}
           <div className="toolform stack">
@@ -291,8 +257,34 @@ function Connection({ original, app, choose }) {
             )}
             {type === 'calendar' && (
               <>
-                {field('url', 'CalDAV calendar collection URL', 'https://example.com/calendars/me/work/')}
-                {field('user', 'Username')}
+                <label>
+                  Calendar type
+                  <select
+                    value={draft.kind ?? 'caldav'}
+                    onChange={(e) => {
+                      update('kind', e.target.value)
+                      // Feeds have no Outputs tab; never leave the view stranded on it.
+                      if (e.target.value === 'ical' && tab === 'Outputs') page('General')
+                    }}
+                  >
+                    <option value="caldav">CalDAV · read and create</option>
+                    <option value="ical">iCal feed · read-only</option>
+                  </select>
+                </label>
+                {feed ? (
+                  <>
+                    {field('url', 'Feed link', 'https://example.com/calendar.ics')}
+                    <p>
+                      Feed links are polled for changes and need no account. They cannot create events; update
+                      the link to follow a different calendar.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    {field('url', 'CalDAV calendar collection URL', 'https://example.com/calendars/me/work/')}
+                    {field('user', 'Username')}
+                  </>
+                )}
               </>
             )}
             {model && (
@@ -305,7 +297,7 @@ function Connection({ original, app, choose }) {
                 {field('model', 'Model ID')}
               </>
             )}
-            {type !== 'watcher' && (
+            {type !== 'watcher' && !feed && (
               <label>
                 {model ? 'API key (optional)' : 'App password'}
                 <input
@@ -321,27 +313,27 @@ function Connection({ original, app, choose }) {
             )}
           </div>
           {model && (
-            <>
-              <p>
-                Review shares source context, change type, project ID and a fixed task candidate. Raw input
-                stays local.
-              </p>
+            <p>
+              Reader chats receive raw inputs, including watched text and diffs. Only use a provider you
+              trust.
               {!jev &&
-                toggle(
-                  'workspace',
-                  'PA workspace and tools',
-                  'Share recent turns, project IDs, text file names, listed tools and requested text or memory files. Model drafts always require approval.'
-                )}
-            </>
+                !reader &&
+                ' PA chat has workspace and tool access. Model writes still require approval.'}
+            </p>
           )}
         </section>
       )}
       {tab === 'Inputs' && (
         <section className="panel">
           <p>{spec.schema}</p>
-          {toggle('enabled', 'Live input', 'Read-only polling. The first check records the current state.')}
+          {toggle(
+            'enabled',
+            'Live input',
+            type === 'mail'
+              ? 'Read-only IMAP. IDLE pushes arrivals between polls.'
+              : 'Check this connection for changes. The first check records the current state.'
+          )}
           <div className="stack toolform">
-            {field('interval', 'Poll every (seconds)', '60', 'number')}
             <label>
               Route review tasks to
               <select value={draft.project} onChange={(e) => update('project', e.target.value)}>
@@ -366,25 +358,30 @@ function Connection({ original, app, choose }) {
           </div>
         </section>
       )}
-      {tab === 'Outputs' && (
+      {tab === 'Outputs' && !feed && (
         <section className="panel">
-          <p>Ask sends the exact action to Approvals. Allow runs it immediately. Off removes the action.</p>
-          {Object.entries(spec.outputs).map(([tool, title]) => (
-            <React.Fragment key={tool}>
-              <Row title={title} desc={tool}>
-                <Policy label={tool} value={draft[tool]} change={(v) => update(tool, v)} />
-              </Row>
-              {!changed && draft[tool] !== 'off' && (
-                <Output c={draft} tool={tool} run={run} notify={notify} />
-              )}
-            </React.Fragment>
-          ))}
-          {changed && <p>Save the connection before using its outputs.</p>}
+          <p>
+            These run as agent tool calls, never as manual forms. Ask creates an approval request, Allow runs
+            the call straight away and Off removes the tool from the agent.
+          </p>
+          <div className="stack toolform">
+            {Object.entries(spec.outputs).map(([tool, label]) => (
+              <label key={tool}>
+                {label}
+                <select value={draft[tool] || 'ask'} onChange={(e) => update(tool, e.target.value)}>
+                  <option value="ask">Ask</option>
+                  <option value="allow">Allow</option>
+                  <option value="off">Off</option>
+                </select>
+              </label>
+            ))}
+          </div>
         </section>
       )}
       {last?.checked > 0 && (
         <p className="result">
-          {last.status} · {new Date(last.checked).toLocaleString()}
+          {last.deadline ? <Waiting deadline={last.deadline} note={last.note} /> : last.status} ·{' '}
+          {new Date(last.checked).toLocaleString()}
         </p>
       )}
       <footer className="controls">
@@ -406,8 +403,116 @@ function Connection({ original, app, choose }) {
     </div>
   )
 }
+function NumberSetting({ value, save, title, desc, label, unit, min, max }) {
+  const [draft, edit] = useState(String(value))
+  const [saving, setSaving] = useState(false)
+  return (
+    <Row title={title} desc={desc}>
+      <form
+        className="inline pollInterval"
+        onSubmit={async (e) => {
+          e.preventDefault()
+          setSaving(true)
+          await save(Number(draft))
+          setSaving(false)
+        }}
+      >
+        <label className="inline">
+          <input
+            aria-label={label}
+            type="number"
+            min={min}
+            max={max}
+            step="1"
+            required
+            value={draft}
+            onChange={(e) => edit(e.target.value)}
+          />
+          {unit}
+        </label>
+        <button className="secondary" disabled={saving || Number(draft) === value}>
+          Save
+        </button>
+      </form>
+    </Row>
+  )
+}
+
+function Contacts({ app: { contacts, roleUsernames, run } }) {
+  const [query, search] = useState('')
+  const [value, edit] = useState('')
+  const results = contacts.filter((entry) => entry.toLowerCase().includes(query.trim().toLowerCase()))
+  return (
+    <section className="panel">
+      <header>
+        <h2>
+          Allowed contacts <b>{contacts.length}</b>
+        </h2>
+      </header>
+      <p>
+        Share an exact address or just a domain with Proposer across all mailboxes. Add both separately to
+        share the domain for other senders, or add *@domain to admit every username there. Role usernames such
+        as no-reply@ or support@ are always visible; Proposer sees them as username@domain code until you
+        allow their domain here. This never verifies a sender or permits replies.
+      </p>
+      {/* Read-only: these role usernames are always admitted and cannot be edited here. */}
+      <p className="muted">Always visible usernames, domain masked: {roleUsernames.join(', ')}</p>
+      <form
+        className="contactControls row"
+        onSubmit={(e) => {
+          e.preventDefault()
+          run('contact', { action: 'add', value }, () => edit(''))
+        }}
+      >
+        <input
+          className="grow"
+          aria-label="Email address or domain"
+          placeholder="name@example.com, example.com or *@example.com"
+          value={value}
+          onChange={(e) => edit(e.target.value)}
+        />
+        <button className="secondary" disabled={!value.trim()}>
+          Add contact
+        </button>
+      </form>
+      <div className="row">
+        <input
+          type="search"
+          aria-label="Search allowed contacts"
+          placeholder="Search allowed contacts"
+          value={query}
+          onChange={(e) => search(e.target.value)}
+        />
+      </div>
+      {results.map((entry) => (
+        <Row
+          key={entry}
+          title={entry}
+          desc={
+            entry.startsWith('*@')
+              ? 'All usernames at this domain'
+              : entry.includes('@')
+                ? 'Email address'
+                : 'Domain only'
+          }
+        >
+          <button
+            className="secondary"
+            aria-label={'Remove ' + entry}
+            onClick={() => run('contact', { action: 'remove', value: entry })}
+          >
+            Remove
+          </button>
+        </Row>
+      ))}
+      {!results.length && <p>{contacts.length ? 'No matching contacts.' : 'No allowed contacts yet.'}</p>}
+    </section>
+  )
+}
+
 export default function Settings({ app }) {
-  const { connections, options: o, config, run, go, storage } = app
+  const { connections, options: o, config, run, go, storage, open } = app
+  const latestDream = app.events.find((e) => e.topic === 'dream.run')
   const [current, choose] = useState(app.project === 'Dreamer' ? 'Dreamer' : 'General'),
     [expanded, expand] = useState(''),
     [tab, page] = useState('General')
@@ -465,12 +570,7 @@ export default function Settings({ app }) {
           <div className="spacer" />
           {expanded === type ? <ChevronDown /> : <ChevronRight />}
         </button>
-        {expanded === type && (
-          <>
-            {list.map((c) => nav(c.id, c.name, null, true))}
-            {nav('+' + type, 'Add ' + (type === 'mail' ? 'mailbox' : 'connection'), Plus, true)}
-          </>
-        )}
+        {expanded === type && list.map((c) => nav(c.id, c.name, null, true))}
       </div>
     )
   }
@@ -492,8 +592,8 @@ export default function Settings({ app }) {
       </header>
       {type === 'model' && (
         <p>
-          A regular model handles PA chat and Proposer review. Enable Jev to take over review. The reader
-          stays offline.
+          Use a regular model with function calling for separate reader, proposer and PA chats. Jev can answer
+          reader questions and review tasks. Reader chats receive raw inputs.
         </p>
       )}
       <section className="panel">
@@ -506,7 +606,13 @@ export default function Settings({ app }) {
                 <sub>
                   {type === 'model'
                     ? [
-                        c.provider === 'jev' ? 'Jev' : 'Regular',
+                        c.provider === 'reader-jev'
+                          ? 'Jev reader'
+                          : c.provider === 'reader'
+                            ? 'Regular reader'
+                            : c.provider === 'jev'
+                              ? 'Jev'
+                              : 'Regular',
                         c.model,
                         active.chat === c && 'PA chat',
                         active.review === c && 'Proposer review'
@@ -522,10 +628,39 @@ export default function Settings({ app }) {
           ))}
         {!connections.some((c) => c.type === type) && <p>No connections yet.</p>}
       </section>
-      {type === 'mail' && (
+      {type === 'mail' && <Contacts app={app} />}
+      {type !== 'model' && (
         <section className="panel">
-          {toggle('email', 'Email input', 'Applies to test messages and all mailboxes.')}
-          {toggle('sender', 'Sender pseudonyms', 'Expose domain-scoped HMACs on future messages.')}
+          {type === 'mail' && (
+            <>
+              {toggle('email', 'Email input', 'Applies to test messages and all mailboxes.')}
+              {toggle('sender', 'Sender pseudonyms', 'Expose domain-scoped HMACs on future messages.')}
+            </>
+          )}
+          <NumberSetting
+            title="Polling interval"
+            desc="Applies to every enabled connection for this tool. Choose 5 to 86,400 seconds."
+            label="Poll every (seconds)"
+            unit="seconds"
+            min={5}
+            max={86400}
+            key={type + o[type + 'Interval']}
+            value={o[type + 'Interval']}
+            save={(seconds) => change(type + 'Interval', seconds)}
+          />
+          {type === 'watcher' && (
+            <NumberSetting
+              title="Wait after a change"
+              desc="Detected changes wait this long before processing, so bursts settle into one batch. A newer change restarts the countdown. Applies to every file watcher. Choose 0 to 86,400 seconds; 0 processes changes as soon as they are detected."
+              label="Wait after a change (seconds)"
+              unit="seconds"
+              min={0}
+              max={86400}
+              key={type + o.watcherDelay}
+              value={o.watcherDelay}
+              save={(seconds) => change('watcherDelay', seconds)}
+            />
+          )}
         </section>
       )}
     </div>
@@ -536,13 +671,15 @@ export default function Settings({ app }) {
       <nav className="settingsNav">
         {nav('General', 'General', Settings2)}
         {nav('model', 'Models', Brain)}
-        {nav('Dreamer', 'Dreamer', Clock3)}
+        {nav('Dreamer', 'Dreamer', Moon)}
         <small>Active tools</small>
         {['mail', 'watcher', 'calendar'].map(group)}
         {nav('Proposer', 'Proposer', Box)}
+        {nav('Workspace', 'Workspace', FolderOpen)}
         <small>System</small>
         {nav('Events', 'Events', Clock3)}
         {nav('Storage', 'Storage', HardDrive)}
+        {nav('Prompts', 'Prompts', ScrollText)}
       </nav>
       <div className="stack settingsContent">
         {selected ? (
@@ -551,7 +688,83 @@ export default function Settings({ app }) {
           list(current)
         ) : (
           <>
-            <h2>{current}</h2>
+            <h2>
+              {current === 'Dreamer' && <Moon />}
+              {current}
+            </h2>
+            {current === 'Workspace' && (
+              <>
+                <section className="panel workspaceControls">
+                  <Row
+                    title="Sandbox"
+                    desc={
+                      o.sandbox
+                        ? 'Keep tools inside eligible workspaces and granted files.'
+                        : 'Off. Tools run with your account’s access to local files and the network.'
+                    }
+                  >
+                    <Switch
+                      label="Sandbox"
+                      on={o.sandbox}
+                      change={(enabled) => {
+                        if (
+                          enabled ||
+                          window.confirm(
+                            'Turn off isolation for this workspace? Allowed tools can access files outside the workspace. Bash can run commands with your account permissions, including network access, during automatic input reviews.'
+                          )
+                        )
+                          run('sandbox', { enabled })
+                      }}
+                    />
+                  </Row>
+                  {[
+                    ...Object.entries(inspections).map(([name, spec]) => [name, spec.key, spec.description]),
+                    ['edit', 'workspace.edit', 'Replace an exact text match.'],
+                    ['write', 'workspace.write', 'Create or replace a text file.']
+                  ].map(([name, key, description]) => (
+                    <Row
+                      key={name}
+                      title={name}
+                      desc={
+                        name === 'bash'
+                          ? o.sandbox
+                            ? 'macOS only. ' + description
+                            : 'Run commands directly on this Mac, including file changes and network requests.'
+                          : name === 'ls'
+                            ? 'List files and folders in a directory.'
+                            : description
+                      }
+                    >
+                      <select
+                        aria-label={'workspace.' + name}
+                        value={o.workspaceTools ? o[key] : 'off'}
+                        disabled={name === 'bash' && o.sandbox && !app.bashAvailable}
+                        onChange={(e) => change(key, e.target.value)}
+                      >
+                        <option value="off">Deny</option>
+                        <option value="ask">Ask</option>
+                        <option value="allow">Allow</option>
+                      </select>
+                    </Row>
+                  ))}
+                </section>
+                <section className="panel">
+                  <Row
+                    title="Additional files"
+                    desc="Selected text files are readable by Proposer across inputs as @extra. Choose only files you want to share with the model. Replacing a file requires granting access again."
+                  >
+                    <button className="secondary" onClick={() => run('grantFile')}>
+                      <Plus /> Add files
+                    </button>
+                  </Row>
+                  {app.extraFiles.map((g) => (
+                    <Row key={g.path} title={g.path} desc="Read only">
+                      <button onClick={() => run('revokeFile', { path: g.path })}>Remove access</button>
+                    </Row>
+                  ))}
+                </section>
+              </>
+            )}
             {current === 'General' && (
               <section className="panel">
                 {toggle(
@@ -580,9 +793,20 @@ export default function Settings({ app }) {
                     ))}
                   </select>
                 </Row>
+                <NumberSetting
+                  key={o.modelTimeoutMinutes}
+                  title="Model timeout"
+                  desc="Time to wait for each model request. Defaults to 20 minutes. Changes apply to new requests."
+                  label="Model timeout (minutes)"
+                  unit="minutes"
+                  min={1}
+                  max={1440}
+                  value={o.modelTimeoutMinutes}
+                  save={(minutes) => change('modelTimeoutMinutes', minutes)}
+                />
                 <Row
                   title="Input reader"
-                  desc="Always on for enabled inputs. No tools, network or file access."
+                  desc="Automatic with a regular model. The reader gets raw inputs, while the proposer gets validated answers and text you approve."
                 />
                 <Row
                   title="Active workspace"
@@ -598,21 +822,63 @@ export default function Settings({ app }) {
               <section className="panel">
                 <Row
                   title="Local memory maintenance"
-                  desc="No remote model calls or external actions. The worker only proposes changes to PROFILE.md."
+                  desc="Dreamer reads all four memory files in full. Your own edits can exceed the limits. Each run starts a new chat for all its jobs."
                 />
+                <Row title="Conversation" desc="Inspect Dreamer runs, tool calls and follow-up commands.">
+                  <button
+                    disabled={!latestDream}
+                    onClick={() => open({ type: 'trace', id: latestDream.id, chat: true })}
+                  >
+                    See last chat
+                  </button>
+                </Row>
+                <Row
+                  title="Workspace"
+                  desc="The dreamer's hidden workspace opens as its own page, like a project. Its persona file leads its prompts; it is never listed with projects."
+                >
+                  <button onClick={() => go('Dreamer')}>Open workspace</button>
+                </Row>
                 {toggle(
                   'dreamChats',
                   'Review PA conversations',
-                  'Scan explicit Fact:, Preference: and Correction: old => new declarations across chats, including archived threads. No raw inputs or model replies.'
+                  'Share recent owner messages, PA replies (including archived chats) and checked Proposer answers with the Dreamer model. Local declaration review also uses this setting.'
                 )}
-                <Row title="Maintain memory" desc="Applies to assimilation, reflection and consolidation.">
+                <NumberSetting
+                  key={'memory' + o.dreamMemoryLimit}
+                  title="MEMORY.md limit"
+                  label="MEMORY.md limit"
+                  unit="characters"
+                  min={1}
+                  max={65536}
+                  value={o.dreamMemoryLimit}
+                  save={(n) => change('dreamMemoryLimit', n)}
+                  desc="Applies separately to MEMORY.md, AGENT.md and SOUL.md after a Dreamer edit."
+                />
+                <NumberSetting
+                  key={'user' + o.dreamUserLimit}
+                  title="USER.md limit"
+                  label="USER.md limit"
+                  unit="characters"
+                  min={1}
+                  max={65536}
+                  value={o.dreamUserLimit}
+                  save={(n) => change('dreamUserLimit', n)}
+                  desc="Maximum length after a Dreamer edit. Reads and your own edits can be longer."
+                />
+                <Row
+                  title="Maintain memory"
+                  desc="Allow lets Dreamer update MEMORY.md and USER.md without approval, including model edits. Private Dreamer notes save automatically when workspace tools are enabled."
+                >
                   <Policy
                     label="memory.maintain"
                     value={o['memory.maintain']}
                     change={(v) => change('memory.maintain', v)}
                   />
                 </Row>
-                <Row title="Jobs and reports" desc="Set times, select weekdays and inspect past runs.">
+                <Row
+                  title="Jobs and reports"
+                  desc="Choose which Dreamer jobs to run and inspect their latest events."
+                >
                   <button className="secondary" onClick={() => go('Scheduled')}>
                     Scheduled <ChevronRight />
                   </button>
@@ -673,9 +939,73 @@ export default function Settings({ app }) {
                 />
               </section>
             )}
+            {current === 'Prompts' && (
+              <section className="panel">
+                <p>
+                  The proposer gets USER.md, SOUL.md, AGENT.md and MEMORY.md, plus PROJECT.md, TASKS.md and
+                  SUMMARY.md for eligible projects. The reader gets the original in a separate chat. Only
+                  checked answers and text you approve reach the proposer.
+                </p>
+                {[
+                  [
+                    'Proposer triage',
+                    'The regular model needs function calling. The final turn follows the limit in Proposer → General.',
+                    prompts.triage
+                  ],
+                  [
+                    'Example input',
+                    'The host adds workspace context, arrival time, hint, available fields and remaining rounds.',
+                    inputIntro('email', '00:02 UTC', 'invoice')
+                  ],
+                  ['Reader · Topic hint', 'The first response must be one English word.', prompts.hint],
+                  ['Reader · SafeTypes', 'Specific numbers and calendar facts.', prompts.safe],
+                  ['Reader · Ask', 'You decide which answers to share.', prompts.text]
+                ].map(([title, desc, body]) => (
+                  <div className="promptBlock" key={title}>
+                    <strong>{title}</strong>
+                    <sub>{desc}</sub>
+                    <pre className="promptView">{body}</pre>
+                  </div>
+                ))}
+                <h3>Proposer tools</h3>
+                <p>
+                  Example for an email. Source restrictions, permissions and remaining rounds determine the
+                  tools offered.{' '}
+                  {!o['reader.systemone']
+                    ? 'Jev questions are off in Proposer → Inputs.'
+                    : active.readers.jev
+                      ? 'Jev receives proposer context with the original appended as untrusted data.'
+                      : 'Enable a Jev model to offer systemone.'}
+                </p>
+                {proposerTools({
+                  options: o,
+                  jev: !!active.readers.jev,
+                  projects: app.projects.map((p) => p.id),
+                  roundsLeft: 3,
+                  memory: o['memory.note'] !== 'off',
+                  task: o['projects.create_task'] !== 'off'
+                })
+                  .concat(
+                    actionTools({
+                      projects: app.projects.map((p) => p.id),
+                      options: o,
+                      connections: app.proposerOutputs,
+                      extras: app.extraFiles,
+                      bash: app.bashAvailable
+                    })
+                  )
+                  .map(({ function: fn }) => (
+                    <details className="promptBlock" key={fn.name}>
+                      <summary>{fn.name}</summary>
+                      <p>{fn.description}</p>
+                      <pre className="promptView">{JSON.stringify(fn.parameters, null, 2)}</pre>
+                    </details>
+                  ))}
+              </section>
+            )}
             {current === 'Events' && (
               <section className="panel">
-                <Row title="Scheduled work" desc="Manage dreamer and project reviews.">
+                <Row title="Scheduled work" desc="Manage Dreamer and scheduled tasks.">
                   <button onClick={() => go('Scheduled')}>
                     Scheduled <ChevronRight />
                   </button>
@@ -685,28 +1015,33 @@ export default function Settings({ app }) {
                     Inputs <ChevronRight />
                   </button>
                 </Row>
-                {connections
-                  .filter((c) => c.type !== 'model')
-                  .map((c) => (
-                    <Row
-                      title={c.name}
-                      key={c.id}
-                      desc={c.enabled ? 'Every ' + c.interval + ' seconds' : 'Paused'}
-                    >
-                      <button onClick={() => choose(c.id)}>Configure</button>
-                    </Row>
-                  ))}
               </section>
             )}
             {builtin && (
               <>
-                <Tabs tab={tab} set={page} />
+                <Tabs tab={tab} set={page} pages={['General', 'Inputs', 'Outputs']} />
                 <section className="panel">
                   {tab === 'General' ? (
                     <>
                       <Row
+                        title="Maximum proposals per input"
+                        desc="The assistant chooses which actions to propose together. Review each separately. Reader questions have their own limit."
+                      >
+                        <select
+                          aria-label="Maximum proposals per input"
+                          value={o.proposalLimit}
+                          onChange={(e) => change('proposalLimit', Number(e.target.value))}
+                        >
+                          {Array.from({ length: 10 }, (_, index) => index + 1).map((n) => (
+                            <option key={n} value={n}>
+                              {n === 2 ? '2 (default)' : n}
+                            </option>
+                          ))}
+                        </select>
+                      </Row>
+                      <Row
                         title="Project workspaces"
-                        desc="The proposer asks about relevance and intent before matching a project. Ties use the default."
+                        desc="The proposer uses project briefs, summaries and tasks to choose an eligible project."
                       >
                         <button onClick={() => app.open({ type: 'new', kind: 'Project' })}>
                           New project
@@ -742,6 +1077,13 @@ export default function Settings({ app }) {
                         'Mail inputs',
                         'Allow incoming mail and local email examples. Manage individual sources under Active tools.'
                       )}
+                      <h3>Reader tools</h3>
+                      <p>These switches control new questions. The initial one-word hint stays on.</p>
+                      {Object.entries(readerTools).map(([name, { title, description }]) => (
+                        <React.Fragment key={name}>
+                          {toggle('reader.' + name, title, description)}
+                        </React.Fragment>
+                      ))}
                       <Row
                         title="Project selection"
                         desc="Set a fixed destination in a connection or use automatic matching."
@@ -754,15 +1096,19 @@ export default function Settings({ app }) {
                   ) : (
                     [
                       ['projects.add_task', 'Add task from chat or schedule'],
-                      ['schedules.create', 'Create a recurring task schedule from chat'],
+                      ['schedules.create', 'Create a schedule'],
                       ['projects.complete_task', 'Complete task'],
                       ['projects.add_note', 'Add project note'],
                       ['memory.add', 'Add personal memory'],
                       ['projects.create_task', 'Create a review task'],
-                      ['projects.summarise', 'Write a summary']
+                      ['memory.note', 'Save an approval-gated memory note from a source']
                     ].map(([key, title]) => (
                       <Row title={title} key={key} desc={key}>
-                        <Policy label={key} value={o[key]} change={(v) => change(key, v)} />
+                        <Policy
+                          label={key}
+                          value={key === 'memory.note' && o[key] === 'allow' ? 'ask' : o[key]}
+                          change={(v) => change(key, v)}
+                        />
                       </Row>
                     ))
                   )}

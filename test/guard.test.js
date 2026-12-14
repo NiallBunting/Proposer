@@ -6,6 +6,8 @@ import { metadata, propose } from '../src/mail.js'
 
 for (const [type, good, bad] of [
   ['hint', 'flight', ['Flight', 'flight ', 'flight\n', 'Other', 'Unknown', 'flіght', 'flight now']],
+  ['score', 1.5, [true, '1', -1, 2.01, Infinity]],
+  ['noul', 0.75, [false, '0.75', -0.1, 1.1, NaN]],
   ['boolean', true, ['true', 1, null, {}]],
   ['enum', 'a', [['a'], 'A', 'c']],
   ['choice', 'b', [{ choice: 'a' }, 'b\n']],
@@ -20,7 +22,7 @@ for (const [type, good, bad] of [
   ]
 ]) {
   test('strict ' + type, () => {
-    const q = { type, options: ['a', 'b', 'd'], min: 0, max: 2 }
+    const q = { type, levels: ['low', 'medium', 'high'], options: ['a', 'b', 'd'], min: 0, max: 2 }
     assert.deepEqual(validate(q, good), good)
     for (const value of bad) assert.throws(() => validate(q, value))
     if (type !== 'hint') for (const v of ['Unknown', 'Other']) assert.equal(validate(q, v), v)
@@ -48,10 +50,11 @@ test('reader cannot mutate the candidate and abstention is explicit', () => {
       (q) => {
         if (q.candidates) q.candidates.review.title = 'changed'
         return JSON.stringify(
-          { topic: 'flight', related: true, kind: 'confirmation', select: selection }[q.id]
+          { topic: 'flight', related: true, kind: 'confirmation', memorable: false, select: selection }[q.id]
         )
       },
-      () => {}
+      () => {},
+      5
     )
     assert.deepEqual(
       propose({}, { topic: 'flight', outputs: [call.tool], project }, ask),
@@ -90,4 +93,11 @@ test('a schema-valid answer must also be in the original policy domain', () => {
     () => {}
   )
   assert.throws(() => ask(q), /invalid reader response/)
+})
+
+test('single-word hints include English topics beyond the offline classifier', () => {
+  for (const word of ['renovation', 'groceries', 'photography'])
+    assert.equal(validate({ type: 'hint' }, word), word)
+  for (const word of ['the invoice', 'invoice.', 'zzzzzxqv', 'a1', 'order\n', '📦', ['invoice']])
+    assert.throws(() => validate({ type: 'hint' }, word))
 })

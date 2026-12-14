@@ -1,4 +1,7 @@
-// Only host-authored questions. An adapter returns a single JSON value as bytes.
+import { readFileSync } from 'node:fs'
+import wordList from 'word-list'
+
+// The fixed WASM classifier uses bit positions in this smaller vocabulary.
 export const vocabulary = Object.freeze([
   'flight',
   'invoice',
@@ -23,6 +26,13 @@ export const vocabulary = Object.freeze([
   'file',
   'message'
 ])
+let dictionary
+export function englishWord(value) {
+  if (typeof value !== 'string' || !/^[a-z]+$/.test(value)) return false
+  if (vocabulary.includes(value)) return true
+  dictionary ??= new Set(readFileSync(wordList, 'utf8').split(/\r?\n/))
+  return dictionary.has(value)
+}
 const invalid = () => {
   throw new Error('invalid reader response')
 }
@@ -40,9 +50,20 @@ function datetime(s) {
 }
 
 export function validate(q, value) {
-  if (q.type === 'hint') return vocabulary.includes(value) ? value : invalid()
+  if (q.type === 'hint') return englishWord(value) ? value : invalid()
   const member = (v) => typeof v === 'string' && Array.isArray(q.options) && q.options.includes(v)
   switch (q.type) {
+    case 'excerpt':
+    case 'summary':
+    case 'text':
+      break
+    case 'noul':
+      if (Number.isFinite(value) && value >= 0 && value <= 1) return value
+      break
+    case 'score':
+      if (Array.isArray(q.levels) && Number.isFinite(value) && value >= 0 && value <= q.levels.length - 1)
+        return value
+      break
     case 'boolean':
       if (typeof value === 'boolean') return value
       break

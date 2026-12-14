@@ -1,127 +1,249 @@
 # Proposer
 
-A desktop assistant built around projects, files and approval decisions. [Documentation](docs/README.md) · [Current spec review](docs/SPEC-REVIEW.md) · [Original brief](SPEC.md) · [Pine review and architecture](ARCHITECTURE.md)
-
-![Proposer desktop in the sample workspace](docs/overview.png)
+A local, event-driven personal assistant. Projects, memory and settings live in files.
+Sources emit events; raw input is quarantined before anything else sees it; workers propose;
+host code validates and executes; external effects wait for owner approval. The journal records
+work and decisions, so a fresh worker can resume from durable state without a conversation.
 
 ## Open the desktop app
 
-Open `dist/Proposer.app` on this Mac. It is a local ad-hoc signed build for Apple Silicon, without Apple notarisation. For development, run `npm ci` and `npm start` with Node 24.20 or later. Use `npm run mac` on macOS with Xcode command line tools to rebuild the bundle.
-
-New installations open **Sample workspace**. Switch to **My workspace** at the bottom left before configuring your accounts. The workspace switch changes the active journal, connections and settings. **Live connections in either workspace perform real operations.** Only the active workspace is polled. New personal workspaces start with an Inbox project.
+`npm ci` then `npm start` with Node 24.20 or later, or run `npm run mac` on macOS with Xcode
+command line tools to rebuild `dist/Proposer.app` and open it. Development uses temporary storage
+and synthetic data: **live connections in either workspace perform real operations.** Only the
+active workspace is polled. New personal workspaces start with Memory as the default space:
+USER.md, SOUL.md, AGENT.md and MEMORY.md are seeded, sent to model prompts by default, and Memory
+itself works like a project page. New installations open the **Sample workspace**; switch to
+**My workspace** at the bottom left before configuring your accounts.
 
 ## Connect a tool
 
-1. Under **Settings → Active tools**, expand Email, File / Folder Watcher or Calendar. Add a connection and give it a distinct display name and description. Add another instance for each mailbox, calendar or path.
-2. In **General**, enter the endpoint and enable live input when ready. In **Inputs**, choose the polling interval and optionally pin the source to a project. Save, then use **Test connection** and **Check now**. The initial check records a baseline. It does not replay the entire source. Later additions and changes appear in **Inputs**.
-3. In **Outputs**, choose Ask, Allow or Off. Save before using the form. Ask creates an exact request in Approvals. Allow performs the requested action immediately. Off blocks it. Pausing input polling does not disable outputs. After an uncertain delivery check the remote destination before retrying.
-4. **Settings → Proposer → Outputs** controls review tasks, summaries, PA actions and recurring tasks. The offline reader runs for every enabled source. A source pin takes precedence. After relevance and intent checks the proposer compares the validated topic, specific intent and owner-authored source context with each project's ID and PROJECT.md. Ties and missing matches go to **Settings → General → Default project**, initially Inbox. Inputs records the reason. An attached proposer model can also evaluate the description.
+1. Under **Settings → Active tools**, expand Email, File / Folder Watcher or Calendar. Add a
+   connection and give it a distinct display name and description, which the proposer sees. Pin a
+   connection to a project to override routing. Set **Polling interval** on the tool's main page
+   to change how often all its enabled connections are checked. The defaults are 60 seconds for
+   Email and Calendar and 10 for File / Folder Watcher. Existing connections with different
+   intervals share the longest one until you save a new value.
+2. Enter the endpoint and enable live input when ready. **Test connection** verifies credentials;
+   **Check now** polls once. The first check baselines the source without replaying history.
+3. **Settings → Proposer → Outputs** chooses Ask, Allow or Off for internal review tasks and
+   summaries: Ask creates an exact request in Approvals, Allow performs explicit calls
+   immediately, Off hides the form and fails execution. Each connection has its own Outputs tab
+   with the same three modes for its agent tools (email.send, files.create, folders.create,
+   calendar.create): Ask waits in Approvals, Allow runs the validated call straight away and Off
+   removes the tool from the agent. Proposer requests from guarded inputs always require
+   approval for external outputs, even on Allow connections. Connection outputs exist
+   only as agent tool calls. **Settings → System → Prompts** shows the model-backed prompts
+   and tool schemas. The fixed WebAssembly reader has no prompt.
+4. Mail reads IMAP read-only with an IDLE stream pushing arrivals between interval polls, and
+   sends through SMTP. The watcher follows paths under the workspace root to four levels deep; a
+   native folder watch accelerates detection and polling remains the baseline, and a scan finding
+   more than 25 changes at once is recorded as the baseline instead of queueing approvals. Calendar
+   connections are either a CalDAV collection, polled with a REPORT and the only kind that creates
+   items, or a read-only iCal feed link, polled with a GET and needing no account.
 
-### Email
+## Memory
 
-Use an IMAP TLS host, port (normally 993), username, folder and app password. The IMAP connection is read-only. Optionally configure an SMTP server, port 465 for implicit TLS or 587 for STARTTLS, and sender address. SMTP shares the account credentials. Test connection checks incoming mail only. OAuth-only accounts are not supported. Changing an endpoint or account requires entering the credential again.
-
-**Inputs → Read latest message once** checks one existing message without moving the normal cursor. A new task candidate from this check requires approval even under Allow. Rechecking a known UID does not duplicate it. Incoming mail is limited to 20 messages per check and the first 512 KiB per message. Only the parsed subject and text (up to 65,536 characters) and sender are retained. **Email → Sender pseudonyms** controls future disclosure. SMTP output supports one plain-text recipient per request.
-
-### File / Folder Watcher
-
-Choose an existing file or directory outside Proposer storage. Folder checks compare the immediate children by name, size, modification time and file identity, with a 5,000-entry limit. This is polling. Rapid intermediate changes can be missed. The owner can inspect item names, not file contents. A folder connection can create a new directory or a new .txt, .md or .csv file. Paths cannot traverse into subdirectories or replace existing files. An output within a watched folder can later appear as an input.
-
-### Calendar
-
-Enter the full CalDAV **calendar collection URL** with a trailing slash, plus username and app password for HTTP Basic authentication. This is the target calendar, not a discovery endpoint, account page or public ICS link. The server must support calendar-query REPORT and create-only PUT. Reads use entity tags, with an 8 MiB response limit. To create an event, enter its title and local start and end times. The approval shows UTC times. The client generates a unique event ID and sends If-None-Match to prevent replacement. No recurring event editor, auto-discovery or OAuth yet.
-
-### Models
-
-Open **Settings → Models** in the workspace you use for chat. You can run both connections together.
-
-1. Choose **Add regular model** for PA chat. Enter the OpenAI-compatible chat completions base URL (often ending in `/v1`), model ID and any API key. Turn on **Enable model** and **PA chat**. Leave **Proposer review** off if Jev will handle it.
-2. Choose **Add Jev model** for Proposer review. The defaults are `https://api.typesafe.ai/v1` and `jev-latest`. Enter your TypeSafe API key or configure a compatible System One server. Turn on **Enable model** and **Proposer review**.
-3. **Save** each connection and use **Test connection**. Tests send synthetic data and can incur provider charges. Use HTTPS or HTTP on loopback. Redirects are rejected.
-
-In **Chat**, check for the regular model's name and try “Hello”. Commands such as `tasks` always run locally. If you see **Local commands**, check both switches in step 1 on the existing model. By default only the current message is sent. **PA workspace and tools** adds conversation history and tool requests and requires [structured JSON replies](#pa-conversations).
-
-Only one enabled model can hold each role. To use regular reasoning for review, pause Jev and turn on **Proposer review** on the regular model. Either provider receives the same limited candidate, project ID, change type, source type and owner-authored context. The offline reader keeps raw inputs local. Inspect the choice under **Inputs**. A `review` choice proceeds through policy, `skip` stops the task and an invalid response fails the proposal. There is no automatic retry with a different provider.
-
-## Project workspaces
-
-Open **Projects** and select a workspace. Select a folder before using **New file** or **New folder**. Select the project name at the top of the tree to return to its root. A file name without an extension gets `.md`. Text files up to 500 KB can be edited and versioned in the app. The editor supports Markdown, plain text, CSV, TSV, JSON, YAML, log and Org files. Task, note and summary documents appear as they are created.
-
-Use **Open in Finder** to add supporting materials and refresh the app. Finder edits bypass app versioning. Keep secrets outside project folders. A workspace-enabled PA model can see supported text file names and request their contents. Linked files, dotfiles and binary attachments are excluded from the PA document list by path, type and size checks. File extensions alone cannot guarantee the contents are safe.
-
-![Project file tree and editor](docs/workspace.png)
+Memory is the default space: unrouted review tasks, PA defaults and schedules land there. The
+Memory page works like a project page — file tree, editor, versions, new files and folders.
+Four key files are seeded and appended to model prompts by default, cached by content:
+USER.md about you, SOUL.md for the assistant's manner, AGENT.md for standing agent instructions
+and MEMORY.md for core facts. [Dreamer limits](#scheduled-and-dreamer) apply when Dreamer edits them.
+If adding declarations would exceed the MEMORY.md limit, Dreamer records the issue
+and asks a connected model to condense the proposed file before applying the maintenance policy. Older PROFILE.md entries stay editable ordinary files. Memory has its own
+menu entry and is not repeated among project cards; a project page's cog deletes an old project
+once no jobs or approvals target it, keeping journal history. Source inputs can add notes too:
+when the reader flags a message as worth remembering, a note is proposed for approval and saved
+under `memory/<source folder>/<sender or connection>/<timestamp>.md`.
 
 ## PA conversations
 
-In the main sidebar, **Chat → New chat** creates a persistent thread. The first message supplies a title. Rename, archive or restore threads in Chat. The project selector sets a preferred destination, while the PA can read across projects. Commands work locally without a model.
+Expand an activity row in Chat to inspect a document read, tool request or policy decision.
+Review a pending change inline or use **Details** for the full review. After a decision,
+open the input number to see the [event and resulting file change](docs/references/approvals.md#read-the-processing-history).
+The footer shows the selected project and model access. Task, Note and Schedule insert
+command prefixes into the draft. Shift+Enter adds a line.
 
-| Message | Result |
-| --- | --- |
-| `projects`, `tasks`, `tools`, `approvals` | List projects, open tasks, enabled tools or pending count |
-| `read inbox PROJECT.md`, `read @memory PROFILE.md` | Read a managed text file, including a path such as `Plans/First draft.md` |
-| `task Pack a charger`, `done Pack a charger` | Add a task or complete one unambiguous open task |
-| `note Hotel has a lift`, `remember I prefer a quiet room` | Append a project note or personal memory proposal |
+Each thread keeps its own history and preferred project. With a regular model enabled for chat,
+the PA uses Proposer’s function calls and workspace permissions. It can inspect files,
+propose one action at a time and answer with `reply`. Model writes still require approval.
+Without a model, local commands work:
 
-Use the tool menu above the bottom of the chat to submit connected outputs. Requests appear both inline and in Approvals, backed by the same operation. Approve the exact proposed content, reject it or refresh a stale task proposal. Allow can execute explicit commands and form submissions immediately, including sends. A model-generated PA draft always needs approval. Off removes the capability. Keep risky outputs on Ask.
+| Message                                                   | Result                                                    |
+| --------------------------------------------------------- | --------------------------------------------------------- |
+| `projects`, `tasks`, `tools`, `approvals`                 | List projects, open tasks, enabled tools or pending count |
+| `read @memory MEMORY.md`, `read <project> PROJECT.md`     | Read a managed text file, including nested paths          |
+| `task Pack a charger`, `done Pack a charger`              | Add a task or complete one unambiguous open task          |
+| `note Hotel has a lift`, `remember I prefer a quiet room` | Append a project note or personal memory proposal         |
+| `schedule 09:00 Check invoices`                           | Propose a daily schedule for the thread's project         |
 
-With workspace access enabled, the model can receive the current prompt, up to 16 preceding turns from this thread, project IDs, available tools, connection names, text file names and requested project or memory text. It can request a document in 8,000-character chunks. It has no shell, raw inbox or configuration reader. The PA protocol uses JSON over chat completions. It supports up to five model calls per turn and three write steps per request. A successful operation can resume the model if the same thread remains current with no newer messages and its model settings are unchanged. Review the data you share with a hosted model. Text inside workspace documents can influence its decisions.
+### Search earlier inputs
+
+With a regular model enabled, ask “When does my flight leave?” or give a scheduled
+job the instruction “Look for football matches and report their dates.” The PA,
+Proposer, scheduled jobs and Dreamer can search retained mail, watched file changes
+and calendar updates. Search works locally on keywords. Include likely terms such
+as the airline or team name if a broad search misses something.
+
+For “Who sent me the email about ordering fish?”, the PA can search for “ordering fish”
+and request the captured sender of a matching email. Open **Review disclosure** and
+check the input number and destination before choosing **Share answer**. This shares
+the address for this review and leaves your allowed contacts unchanged.
+
+Open the input history to inspect the query and matching input numbers. The model
+can ask a reader about a match. Dates and other validated answers can come back
+directly. For free text, open **Review disclosure** to check the source number,
+answer and destination. **Share answer** approves the answer for this review.
+**Share as a summary for future searches with these models** also lets other workers
+using the same model configuration see that summary when they find the input.
+Declining leaves the answer unknown. Sharing grants no permission to act.
+
+## Models
+
+**Settings → General → Model timeout** sets the wait per request for all models.
+The default is 20 minutes. Enter 1 to 1,440 whole minutes and click **Save**.
+The next request uses the new value. Proposer can retry a timed-out turn once,
+so two attempts can take up to twice the configured time.
+
+Enable a regular model with OpenAI-compatible function calling under **Settings → Models**. It automatically runs separate
+reader, proposer and PA chats. PA workspace and tools are on, including access to
+memory and listed project documents. PA model writes still require approval.
+Without a regular model, inputs use the local keyword reader and PA commands stay local.
+
+**Choose a provider you trust with raw inputs.** The reader gets watched text and diffs
+or up to 8,000 characters of a mail or calendar input. The provider can see both chats even though
+the app keeps their histories separate. The proposer gets a checked English word, arrival
+time, owner context and relevant workspace Markdown. Email addresses start hidden;
+role usernames such as no-reply@ and support@ stay visible with their domains masked.
+Existing dedicated reader connections take precedence.
+
+Set the [maximum proposals per input](docs/references/approvals.md#proposal-limit)
+in **Settings → Proposer → General**. The assistant chooses the tools for each input.
+
+For an order email, the proposer can suggest saving the reference and delivery date
+and draft a reply if the sender needs an answer. Review each separately in Approvals.
+Approving an email sends it through the configured SMTP connection. Approving the
+memory note only saves the note. Routine confirmations may need no action.
+
+Under **Settings → Proposer → Inputs**, switch [reader tools](docs/references/approvals.md#reader-tools) on or off individually. All four start enabled.
+
+The proposer calls one reader tool per round, for up to three rounds. Each call requests one text item or up to ten structured answers.
+
+- **Jev** (`systemone`) is preferred when enabled. It receives the original and proposer-supplied context for choices, scores and yes probabilities.
+- **SafeTypes** (`safetype`) extracts bounded numbers, dates and timestamps.
+- **Ask** (`ask`) requests a sender, summary, exact excerpt or answer to a specific question about the current input or a search match. You approve each answer.
+- **Disclosure** (`disclosure`) requests the entire reader input for your approval. Proposer is instructed to avoid it for all questions and reserve it for an explicit request for the complete original.
+
+Use **Inputs → View Proposer chat** to [send a follow-up command](docs/references/approvals.md#view-proposer-chat).
+Under **Settings → Workspace**, manage [tool permissions and isolation](docs/references/approvals.md#workspace-tools).
+When enabled, the Proposer can request eligible text documents and selected additional files during
+automatic review or follow-ups. The configured model provider sees the results.
+Sandbox defaults to on. Switching it off lets allowed Bash commands run with your
+account's file and network access, including during automatic reviews.
+
+The proposer can finish with a task, a note, a schedule, a workspace change, an enabled
+connection output or **No action needed**.
+Memory notes always require approval. Each
+round allows one correction per invalid regular reader answer. Corrections are batched
+and do not use another round. Check **Inputs → Review disclosure** to
+[decide what to share](docs/references/approvals.md#share-a-summary-or-excerpt).
+A free-form task title requires a separate approval even under Allow.
+
+### Watched files
+
+Open a file change in **Inputs** for the path and modification time. **See more**
+shows the diff and complete captured text. The reader gets the same information.
+The watcher captures regular UTF-8 files up to 256 KiB, skips symlinks and hidden
+subdirectories, and keeps metadata only for hidden, hard-linked, binary or oversized
+files. Past events without snapshots cannot supply historical text or a diff.
+
+The first poll saves a private baseline. Each active watcher keeps the latest snapshot
+per file in plaintext in the local journal, separate from event history. Removing or
+retargeting the connection clears its baseline. Event expiry clears finished event copies.
+
+During the quiet period, each changed file appears in **Inputs** as **Waiting ·
+N seconds left**, counting down. Open the event to follow its processing history:
+`Waiting`, then `Waited N seconds` once processing starts. Repeated writes to the
+same file keep the same event, the connection status counts the wait down and a
+newer change restarts the countdown. Set the wait under **Settings → File / Folder
+Watcher**; it defaults to 120 seconds and 0 processes changes as soon as they are
+detected.
 
 ## Scheduled and Dreamer
 
-**Scheduled → New job** and **Settings → Proposer → New job** create recurring tasks. Pick the target project, local time and weekdays. The PA command `schedule 09:00 Check outstanding invoices` proposes a daily schedule in the chat’s preferred project. The schedule and each task use separate output policies. If today’s time has passed, the first run can happen on the next check. Editing, pausing or removing a job blocks outstanding task requests for its old configuration.
+Choose **Scheduled → New job**, enter instructions and select a project. Turn off **Repeat task**
+for one date, or choose daily, weekly, monthly or yearly. Weekly runs use the selected weekdays.
+Monthly and yearly runs skip dates that do not exist. **End repeat** includes the chosen day.
+Under **Advanced**, choose a time zone and whether each run starts a new chat.
+The app checks while running and catches up later the same day. A repeated clock hour runs once.
 
-The five local jobs use the timings of the existing Pine dreamer. They are independent presets, with no runtime dependency on Pine. No Pine memories, messages or credentials are imported. Jobs begin paused. Turn on each job, choose days and local wall time, then Save. Run now works independently of the timer. See the latest report from Scheduled or open Inputs for the complete history.
+You can also ask the PA, for example “Schedule a review of my invoices every Monday at 9 am
+London time through June 2027, starting a new chat each time.” Review the proposed schedule
+before approving it. Use **Edit** on the saved schedule to change, pause or remove it.
 
-| Job | Initial local time | Behaviour |
-| --- | --- | --- |
-| Assimilation | Daily 00:00 | Propose explicit `Fact: ...` or `Preference: ...` messages for PROFILE.md with owner message IDs |
-| Consolidation | Daily 00:20 | Merge identical Dreamer entries and retain source IDs |
-| Reflection | Mon, Wed, Fri 00:40 | Apply an explicit `Correction: old => new` to an exact recorded declaration |
-| Anticipation | Daily 01:00 | Report the first open task in each project |
-| Prioritisation | Wed, Sat 01:20 | Flag a long profile or older declarations for manual review |
+After a run, open **View Schedule chat** or **Settings → Dreamer → See last chat** to inspect calls, respond
+to requests and send follow-ups. A regular model gets Proposer’s enabled actions and workspace
+tools without input-reader questions. The model receives up to six recent turns. Each Dreamer run starts a new chat. All jobs in that run share it. Schedules keep separate histories by saved configuration.
+Without a model, a schedule proposes a task under the task policy for single-line instructions
+up to 200 characters. Longer instructions need a model.
 
-Enable **Settings → Dreamer → Review PA conversations** for assimilation and reflection. These jobs inspect owner messages across threads including archived ones, in batches of up to 500 per run. The checkpoint advances when messages are reviewed. Rejected changes are not automatically resubmitted. To revisit a declaration, send it again. Keep secrets out of chat. These are deterministic rules, not open-ended inference. The memory policy defaults to Ask. The separate project summary schedule preserves its existing UTC time.
+At the bottom of **Scheduled**, choose **Dreamer → Show more** to enable jobs and open
+their latest event reports, **Run now** and **Dreamer settings**. Jobs start disabled. The Enabled tag means at least one job is on.
+**Run now** queues every enabled job in the order below, even on repeat clicks. Manual runs
+leave automatic schedules unchanged. Nightly jobs start at the first check after local midnight.
+Each job yields before the next runs. Proposals awaiting approval stay separate.
+
+| Order | Job | Automatic trigger | Behaviour |
+| --- | --- | --- | --- |
+| 1 | Assimilation | Nightly and on eligible incoming declarations | Propose owner `Fact:` and `Preference:` messages with source IDs |
+| 2 | Consolidation | Nightly | Merge duplicate declarations and retain source IDs |
+| 3 | Reflection | Every two local days | Check `Correction: old => new` against an exact recorded declaration |
+| 4 | Anticipation | Nightly | Report the first open task in each of up to ten projects without saving predictions |
+| 5 | Prioritisation | After a committed change to MEMORY.md or USER.md in Proposer | Flag length limits and older declarations for review |
+
+**Dreamer settings** beside Run now opens **Settings → Dreamer**. Dreamer reads
+the four shared files in full, even when your own edits exceed its limits. The USER.md
+limit defaults to 1,375 characters. The MEMORY.md limit defaults to 2,200 characters
+per file for MEMORY.md, AGENT.md and SOUL.md. Dreamer must fit the entire result within
+the limit, including unchanged text. Oversized writes are rejected without clipping.
+
+**Maintain memory** defaults to Allow for MEMORY.md and USER.md only, including model
+edits and condensed drafts. Choose Ask to review each change or Off to stop maintenance.
+Disabled workspace tools stay disabled. AGENT.md, SOUL.md and other files follow the normal Edit and Write
+permissions. Inspect or restore earlier versions in Memory.
+
+Use **Settings → Dreamer → Open workspace** to inspect private notes and the versioned
+record for each job in `dreams/`. These files persist independently of chat retention.
+Dreamer can write private notes without approval, including in new subfolders. Turning off
+workspace tools or the relevant write or edit tool blocks model changes. Proposer reserves
+`dreams/` for session records and `AGENT.md` for the owner-editable persona. Upgrades replace
+only known, unchanged defaults. The workspace stays out of the project list.
+
+**Review PA conversations** is off by default. When enabled, the chat model can review up to
+16 recent PA turns across threads (including archived threads, up to 1,200 characters per side)
+and up to eight checked answers from each of 12 recent Proposer interviews. Model and source
+checks still apply. Free-text answers require permission to reuse them. The feed excludes raw
+inputs and pending disclosures. Treat replies and inferred preferences as unverified.
+One model proposal can be made per job. When the slot is free, the local rules above run,
+including declaration and correction scans of up to 500 owner messages when review is enabled.
+
+## Reviewing actions
+
+Inputs shows every event with its tainted answers, proposer decisions and policy gates. Each
+approval binds one exact plan: file, base hash and proposed contents. Execution rechecks policy,
+permissions and file state; a changed base or connection invalidates older approvals. Approved
+workspace writes keep before/after versions with the event and actor.
 
 ## Events, storage and testing
 
-**Settings → General** can keep the Mac app running after its window closes. Reopen through the Dock. Quit stops polling and schedules. A due job runs at most once per local day while the workspace is active, with no replay of prior days. Settings → Events lists input polling and links to Scheduled.
+`config/policy.json` holds routing defaults, application preferences and internal permissions.
+`config/schedules.json` stores dreamer skips. `config/jobs.json` stores recurring tasks.
+`config/connections.json` holds connection settings and credential references. These are versioned
+on UI save. Use the UI for secret entry; keys and passwords are encrypted with Electron
+safeStorage in `config/credentials.json` and excluded from version history.
 
-Toggle the sidebar RAM estimate in **Settings → General**. It sums process working sets and may count shared pages more than once. In **Settings → Storage**, event and inactive chat deletion both default to Never. For Pine’s periods select 30 and 7 days respectively. Cleanup runs on the next check after a change and then hourly. It removes settled event details, traces and quarantined content and clears whole inactive conversations including archived ones. Unresolved actions protect their thread. Saved file versions, task content, memory, event IDs and duplicate detection keys survive. Cleanup does not securely erase disk blocks.
-
-The app and CLI share `~/.proposer`. Override this root with `PROPOSER_HOME` for isolated tests. First launch copies existing workspaces from the prior Mac app location or the original development checkout if present, leaving originals untouched. Subsequent edits to the old copies do not sync.
-
-- `desktop.json` records the active workspace. Electron's local profile and logs are stored under the same root.
-- `workspace/` and `sample/` keep separate Markdown files, journals and `config/` directories. Personal storage is created when first used.
-- `config/policy.json` holds routing defaults, application preferences and internal permissions. `config/schedules.json` stores Dreamer overrides. `config/jobs.json` stores recurring tasks. `config/connections.json` holds connection settings and credential references. These are versioned on UI save. Use the UI for secret entry. Keys and passwords are encrypted with Electron safeStorage in `config/credentials.json` and are excluded from version history. Old encrypted entries can remain after connection changes.
-- `journal.sqlite` stores plaintext quarantined data, traces, cursors, tasks proposed for approval, file history and the pseudonym key. Keep the entire directory private. See [the spec review](docs/SPEC-REVIEW.md) for limitations and the test matrix.
-
-Run `npm test`, `npm run protocols` (requires OpenSSL and loopback access) and `npm run smoke`. Use `node scripts/smoke.js --packaged` for the Mac bundle. Run `npm run reader` after editing the WebAssembly source.
-
-## Run the CLI experiment
-
-Use Node 24.20 or later. Run npm ci first. Run from this directory.
-
-```sh
-npm test
-node src/cli.js receive examples/flight.json
-node src/cli.js pending
-```
-
-The trace should show four validated answers and a pending task. Inspect the full call, project, base hash and resulting file under `after`. Copy the 64-character token from that entry in place of TOKEN below. To decline, use `reject TOKEN` instead.
-
-```sh
-node src/cli.js approve TOKEN
-node src/cli.js tasks
-node src/cli.js trace 1
-node src/cli.js history
-node src/cli.js tick
-node src/cli.js pending
-```
-
-On a fresh run the email is event 1. Use `inputs` to find other IDs. The first approval creates `~/.proposer/workspace/projects/inbox/TASKS.md`. The global list reads this file directly. The trace links to a project change and history contains both file images. The clock entry point `tick` proposes an open-task count for SUMMARY.md once per UTC day. It requires a separate approval by default. The CLI has no timer. Use the desktop for live outputs and model decisions.
-
-- Use `raw ID` only for deliberate owner inspection. It prints quarantined content as JSON.
-- Use `resume` to drain queued work and finish interrupted writes. Replaying the same message ID returns its original event. For another experiment change the fixture ID or use a fresh directory with `export PROPOSER_HOME="$(mktemp -d)"`.
-- A conflict leaves the file untouched and closes the operation. Review the current file before submitting a fresh fixture. History snapshots can be copied back manually. The desktop editor also supports loading earlier versions.
-- Only the owner should edit `~/.proposer/workspace/config/policy.json`. It starts as `{}`. Each of `projects.create_task`, `projects.add_task` and `projects.summarise` accepts `"ask"`, `"allow"` or `"off"`. Missing settings mean Ask. Off blocks execution even for an older request. Allow affects new proposals. Existing pending requests still need review.
-- Keep the entire data directory private. It contains plaintext inputs, identifiers, the pseudonym key and file history. Tokens identify operations. Anyone with access to the CLI and directory can act as the owner.
+Run `npm test` for the Node suite, `npm run smoke` to drive the real Electron workflow against
+temporary storage, `npm run protocols` to check connectors against loopback servers and
+`npm run reader` after WAT changes. The isolated CLI exercise in
+[docs/dev/testing.md](docs/dev/testing.md) walks one flight fixture from receive to approval.
+Contributor internals live in [docs/dev](docs/dev) and the coverage matrix in
+[docs/SPEC-REVIEW.md](docs/SPEC-REVIEW.md).

@@ -1,12 +1,29 @@
+import { settings } from '../src/settings.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, rmSync, existsSync } from 'node:fs'
+import {
+  realpathSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+  symlinkSync,
+  rmSync,
+  existsSync,
+  unlinkSync
+} from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { createServer } from 'node:http'
+import { complete, mailboxIdle } from '../src/connectors.js'
 import { Desktop } from '../src/desktop.js'
 import { locations } from '../src/storage.js'
+import { grantFile, inspectWorkspace } from '../src/workspace-tools.js'
 import { Live } from '../src/live.js'
 import { mailbox, deliver, endpoint } from '../src/connectors.js'
+import { capabilities } from '../src/assistant.js'
+import { timeline } from '../desktop/timeline.js'
+import { budget } from '../src/agents.js'
 
 const fixture = (t, adapters = {}) => {
   const base = mkdtempSync(join(tmpdir(), 'live-test-')),
@@ -14,6 +31,8 @@ const fixture = (t, adapters = {}) => {
     folder = join(base, 'watch')
   mkdirSync(folder)
   const desk = new Desktop(join(home, 'workspace'))
+  // Process file changes immediately unless a test opts into the quiet period.
+  desk.dispatch('settings', { key: 'watcherDelay', value: 0, base: desk.snapshot().config })
   const live = new Live(
     desk.app,
     home,
@@ -22,9 +41,13 @@ const fixture = (t, adapters = {}) => {
       encryptString: (s) => Buffer.from(s),
       decryptString: (b) => b.toString()
     },
-    adapters
+    {
+      proposerTurn: (c, k, system, state) => adapters.complete(c, k, system, JSON.stringify(state)),
+      ...adapters
+    }
   )
   t.after(() => {
+    live.stop()
     desk.app.bus.db.close()
     rmSync(base, { recursive: true })
   })
@@ -41,15 +64,14 @@ const fixture = (t, adapters = {}) => {
       },
       password
     })
-  const watch = { type: 'watcher', path: folder, 'files.create': 'ask', 'folders.create': 'off' }
+  const watch = { type: 'watcher', path: folder }
   const mail = {
     type: 'mail',
     host: 'example.test',
     port: 993,
     smtpPort: 465,
     user: 'me',
-    mailbox: 'INBOX',
-    'email.send': 'ask'
+    mailbox: 'INBOX'
   }
   return { base, home, folder, live, desk, add, watch, mail }
 }
@@ -68,21 +90,240 @@ test('folder polling baselines, detects changes and does not publish names or co
   assert.match(snapshot.pending[0].call.title, /invoice/)
   assert.match(desk.dispatch('raw', { id: snapshot.events[0].id }).body, /SECRET/)
 })
+test('reader memory question proposes an approval-gated memory note', async (t) => {
+  const { desk, add, live } = fixture(t)
+  add({ type: 'model', provider: 'jev', url: 'https://brain.test/v1', model: 'brain' })
+  desk.dispatch('settings', { key: 'memory.note', value: 'allow', base: desk.snapshot().config })
+  const id = desk.app.receive({
+    id: 'mem-1',
+    from: 'kim@example.test',
+    body: 'Remember the lake cabin code 4417.'
+  })
+  desk.app.drain()
+  assert.doesNotMatch(JSON.stringify(live.b.trace(id)), /4417/)
+  const [op] = desk.app.pending()
+  assert.equal(op.call.tool, 'memory.note')
+  assert.match(op.call.path, /^emailtool\/[0-9a-f]{32}\/source\/[\dT-]+\.md$/)
+  assert.match(op.call.body, /lake cabin code 4417/)
+  assert.equal(await desk.app.review(op.token, true), 'executed')
+  assert.match(readFileSync(join(desk.app.files.root, 'memory', op.call.path), 'utf8'), /4417/)
+})
+test('a memory note and a task have separate approvals and the reviewer sees only the task', async (t) => {
+  const prompts = []
+  const { desk, add, live } = fixture(t, {
+    jevChoice: async (c, k, prompt) => {
+      prompts.push(prompt)
+      return 'review'
+    }
+  })
+  add({ type: 'model', provider: 'jev', url: 'https://brain.test/v1', model: 'brain' })
+  const id = desk.app.receive({
+    id: 'both',
+    from: 'kim@example.test',
+    body: 'Remember the invoice due tomorrow SECRET.'
+  })
+  desk.app.drain()
+  await live.evaluate()
+  assert.equal(live.b.trace(id).event.state, 'done')
+  assert.equal(prompts.length, 1)
+  assert.doesNotMatch(JSON.stringify([prompts, live.b.trace(id)]), /SECRET/)
+  const ops = desk.app.pending()
+  assert.equal(ops.length, 2)
+  desk.app.review(ops.find((op) => op.call.tool === 'projects.create_task').token, false)
+  desk.dispatch('settings', { key: 'eventDays', value: 1, base: desk.snapshot().config })
+  desk.cleanup(new Date(Date.now() + 3 * 86400000))
+  assert.equal(desk.app.pending()[0].call.tool, 'memory.note')
+})
+test('native watch accelerates nested folder changes', async (t) => {
+  const { folder, live, desk, add, watch } = fixture(t)
+  const id = add(watch)
+  await live.sync(id)
+  mkdirSync(join(folder, 'nested'))
+  const until = async (fn) => {
+    for (let i = 0; i < 40 && !(await fn()); i++) await new Promise((r) => setTimeout(r, 100))
+    return fn()
+  }
+  writeFileSync(join(folder, 'nested', 'invoice.txt'), 'x')
+  const invoice = () => desk.app.pending().find((o) => /invoice/.test(o.call.title))
+  let notified = 0
+  live.notify = () => notified++
+  assert.ok(await until(() => invoice()))
+  assert.ok(notified > 0)
+  assert.equal(desk.dispatch('raw', { id: invoice().event }).body, 'nested/invoice.txt')
+})
+test('one content change kicks off once regardless of inode or mtime jitter', async (t) => {
+  const { folder, live, desk, add, watch } = fixture(t)
+  const id = add(watch)
+  await live.sync(id)
+  const until = async (fn) => {
+    for (let i = 0; i < 40 && !(await fn()); i++) await new Promise((r) => setTimeout(r, 100))
+    return fn()
+  }
+  writeFileSync(join(folder, 'note.txt'), 'invoice for september')
+  await live.sync(id)
+  assert.ok(await until(() => desk.app.pending().length === 1))
+  // Same content rewritten through a new inode: no second kickoff.
+  unlinkSync(join(folder, 'note.txt'))
+  writeFileSync(join(folder, 'note.txt'), 'invoice for september')
+  await live.sync(id)
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(desk.app.pending().length, 1)
+  writeFileSync(join(folder, 'note.txt'), 'invoice changed again')
+  await live.sync(id)
+  assert.ok(await until(() => desk.app.pending().length === 2))
+})
+test('watcher bursts beyond the limit are baselined without approvals', async (t) => {
+  const { folder, live, desk, add, watch } = fixture(t)
+  const id = add(watch)
+  await live.sync(id)
+  for (let i = 0; i < 26; i++) writeFileSync(join(folder, `burst-${i}.txt`), 'x')
+  assert.match(await live.sync(id), /as baseline/)
+  assert.equal(desk.app.pending().length, 0)
+  writeFileSync(join(folder, 'quiet.txt'), 'x')
+  assert.match(await live.sync(id), /1 input\(s\) checked/)
+  assert.equal(desk.app.pending().length, 0)
+  assert.match(JSON.stringify(desk.snapshot().events), /No specific topic/)
+})
+test('watcher changes wait a visible quiet period before processing', async (t) => {
+  const { folder, live, desk, add, watch } = fixture(t)
+  desk.dispatch('settings', { key: 'watcherDelay', value: 1, base: desk.snapshot().config })
+  const id = add(watch)
+  await live.sync(id)
+  writeFileSync(join(folder, 'invoice.txt'), 'private')
+  assert.match(await live.sync(id), /Waiting · 1 input\(s\) detected/)
+  const waiting = () => live.snapshot().status.find((s) => s.id === id)
+  assert.ok(waiting().deadline > Date.now())
+  assert.equal(waiting().note, '1 input(s) detected')
+  assert.equal(desk.app.pending().length, 0)
+  const files = () => desk.snapshot().events.filter((e) => e.topic === 'file.changed')
+  const [event] = files()
+  assert.equal(event.state, 'waiting')
+  assert.doesNotMatch(JSON.stringify(event), /invoice.txt|private/)
+  assert.equal(desk.dispatch('trace', { id: event.id }).signals, null)
+  assert.deepEqual(
+    timeline(event).map((row) => row.label),
+    ['Waiting']
+  )
+  const until = async (fn) => {
+    for (let i = 0; i < 40 && !(await fn()); i++) await new Promise((r) => setTimeout(r, 100))
+    return fn()
+  }
+  // The armed timer syncs when the countdown ends and batches the change.
+  assert.ok(await until(() => desk.app.pending().length === 1))
+  assert.equal(waiting().deadline, null)
+  assert.deepEqual(
+    files().map((e) => e.id),
+    [event.id]
+  )
+  assert.equal(desk.app.pending()[0].event, event.id)
+  const watcher = timeline(files()[0]).filter((row) => row.role === 'Watcher')
+  assert.equal(watcher.length, 1)
+  // The commit journals how long the input waited.
+  const waited = desk.dispatch('trace', { id: event.id }).steps.find((s) => s.state === 'waited')
+  assert.ok(Number.isInteger(waited?.secs))
+  assert.match(watcher[0].label, /^Waited \d+ second/)
+})
+test('repeated writes retain the waiting event and a reverted addition closes it', async (t) => {
+  const { folder, live, desk, add, watch } = fixture(t)
+  desk.dispatch('settings', { key: 'watcherDelay', value: 60, base: desk.snapshot().config })
+  const id = add(watch)
+  await live.sync(id)
+  const file = join(folder, 'invoice.txt')
+  writeFileSync(file, 'first')
+  await live.sync(id)
+  const events = () => desk.snapshot().events.filter((e) => e.topic === 'file.changed')
+  const [first] = events()
+  writeFileSync(file, 'second version')
+  await live.sync(id)
+  assert.deepEqual(events(), [first])
+  unlinkSync(file)
+  await live.sync(id)
+  assert.equal(events()[0].state, 'no_action_needed')
+  assert.equal(desk.app.pending().length, 0)
+})
+test('a newer change restarts the watcher countdown', async (t) => {
+  const { folder, live, desk, add, watch } = fixture(t)
+  desk.dispatch('settings', { key: 'watcherDelay', value: 2, base: desk.snapshot().config })
+  const id = add(watch)
+  await live.sync(id)
+  writeFileSync(join(folder, 'invoice-first.txt'), 'invoice one')
+  assert.match(await live.sync(id), /Waiting · 1 input\(s\) detected/)
+  const first = live.snapshot().status.find((s) => s.id === id).deadline
+  await new Promise((r) => setTimeout(r, 60))
+  writeFileSync(join(folder, 'invoice-second.txt'), 'invoice two')
+  assert.match(await live.sync(id), /Waiting · 2 input\(s\) detected/)
+  const second = live.snapshot().status.find((s) => s.id === id).deadline
+  assert.ok(second > first)
+  const until = async (fn) => {
+    for (let i = 0; i < 60 && !(await fn()); i++) await new Promise((r) => setTimeout(r, 100))
+    return fn()
+  }
+  assert.ok(await until(() => desk.app.pending().length === 2))
+})
+test('watcher wait accepts whole seconds from 0 to 86400', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'wait-default-'))
+  const fresh = new Desktop(join(base, 'workspace'))
+  t.after(() => {
+    fresh.app.bus.db.close()
+    rmSync(base, { recursive: true })
+  })
+  assert.equal(fresh.app.options().watcherDelay, 120)
+  const { desk } = fixture(t)
+  const set = (value) =>
+    desk.dispatch('settings', { key: 'watcherDelay', value, base: desk.snapshot().config })
+  assert.throws(() => set(1.5), /Invalid setting watcherDelay/)
+  assert.throws(() => set(-1), /Invalid setting watcherDelay/)
+  assert.throws(() => set(86401), /Invalid setting watcherDelay/)
+  set(0)
+  assert.equal(desk.app.options().watcherDelay, 0)
+  set(86400)
+  assert.equal(desk.app.options().watcherDelay, 86400)
+})
+test('an obsolete per-connection wait key cannot override the tool setting', async (t) => {
+  const { folder, live, desk, add, watch } = fixture(t, {
+    complete: async (c, k, system, prompt) => {
+      if (system.includes('dictionary word')) return 'invoice'
+      if (c.provider === 'reader') return '4417'
+      const state = JSON.parse(prompt)
+      return state.history.length ? finish() : askBatch([{ type: 'text', prompt: 'Reference?' }], 'text')
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  add({ type: 'model', url: 'https://reader.test/v1', model: 'reader', provider: 'reader' })
+  const id = add(watch)
+  // The fixture waits 0 seconds; a key saved by the old per-connection form is ignored.
+  const file = live.app.files.path('connections.json', '@config')
+  const old = JSON.parse(readFileSync(file, 'utf8')).map((c) => ({ ...c, delay: 5 }))
+  writeFileSync(file, JSON.stringify(old))
+  await live.sync(id)
+  writeFileSync(join(folder, 'invoice.txt'), 'invoice for september')
+  assert.match(await live.sync(id), /1 input\(s\) checked/)
+  await live.evaluate()
+  const event = desk.app.bus.one("SELECT id,state FROM events WHERE topic='file.changed'")
+  assert.equal(event.state, 'disclosure')
+  assert.equal(desk.dispatch('trace', { id: event.id }).disclosures.length, 1)
+})
 test('approval covers destination and settings, file writes never replace or escape', async (t) => {
   const { folder, home, live, desk, add, watch } = fixture(t)
   const id = add(watch)
   const call = { tool: 'files.create', name: 'hello.md', body: 'approved' }
   await assert.rejects(live.proposeOutput(id, { ...call, name: '../escape.txt' }))
-  await assert.rejects(live.proposeOutput(id, { tool: 'folders.create', name: 'test' }))
+  add({ ...live.find(id), enabled: false })
+  await assert.rejects(live.proposeOutput(id, call))
+  add({ ...live.find(id), enabled: true })
   assert.equal(await live.proposeOutput(id, call), 'pending')
   assert.ok(!existsSync(join(folder, call.name)))
   const token = desk.app.pending()[0].token
-  add({ ...live.find(id), 'files.create': 'off' })
-  assert.equal(await live.review(token, true), 'blocked')
-  add({ ...live.find(id), 'files.create': 'allow' })
-  assert.equal(await live.proposeOutput(id, call), 'executed')
-  assert.equal(await live.proposeOutput(id, { ...call, body: 'overwrite' }), 'failed')
+  assert.equal(await live.review(token, true), 'executed')
+  assert.equal(await live.proposeOutput(id, { ...call, body: 'overwrite' }), 'pending')
+  const second = desk.app.pending().find((o) => o.token !== token).token
+  assert.equal(await live.review(second, true), 'failed')
   assert.equal(readFileSync(join(folder, call.name), 'utf8'), 'approved')
+  add({ ...live.find(id), 'files.create': 'allow' })
+  assert.equal(await live.proposeOutput(id, { ...call, name: 'auto.md' }), 'executed')
+  assert.equal(readFileSync(join(folder, 'auto.md'), 'utf8'), 'approved')
+  add({ ...live.find(id), 'files.create': 'off' })
+  await assert.rejects(live.proposeOutput(id, { ...call, name: 'never.md' }), /off/)
   const link = join(folder, 'linked')
   symlinkSync(home, link)
   await assert.rejects(deliver({ ...watch, path: link }, '', home, call, '1'))
@@ -142,11 +383,350 @@ test('MIME and UID handling use read only access and skip previous messages', as
   assert.match(records[0].body, /Receipt\nThanks/)
   assert.equal(cursor.last, 11)
 })
+const agentSetup = (t, adapters, provider = 'reader') => {
+  const f = fixture(t, {
+    ...adapters,
+    complete: async (c, k, system, prompt) => {
+      if (system.includes('dictionary word')) return 'invoice'
+      return adapters.complete(c, k, system, prompt)
+    }
+  })
+  f.add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  f.add({ type: 'model', url: 'https://reader.test/v1', model: 'reader', provider })
+  const id = f.desk.app.receive({
+    id: 'guard',
+    from: 'private@example.test',
+    body: 'Invoice SECRET 4417 due Tuesday at noon.'
+  })
+  f.desk.app.drain()
+  return { ...f, id }
+}
+const askBatch = (questions, name = 'safetype') => {
+  if (name === 'text') {
+    const [q] = questions
+    if (questions.length !== 1 || !['text', 'summary', 'excerpt'].includes(q.type))
+      return { name: 'ask', args: { questions } }
+    if (q.field === 'note')
+      return { name: 'disclosure', args: { reason: 'Owner requested the entire input.' } }
+    return { name: 'ask', args: { question: q.prompt } }
+  }
+  return {
+    name,
+    args: {
+      reason: 'Find the next action.',
+      questions,
+      ...(name === 'systemone' ? { state: 'Accounts context' } : {})
+    }
+  }
+}
+const finish = () => ({ name: 'no_action_needed', args: { reason: 'Nothing actionable.' } })
+const proposeInvoice = {
+  name: 'create_task',
+  args: { reason: 'Payment requested.', project: '@memory', title: 'Review invoice request' }
+}
+
+test('Jev batches choice, noul and score without sharing the source with the proposer or reviewer', async (t) => {
+  const prompts = [],
+    batches = []
+  const { live, desk, id } = agentSetup(
+    t,
+    {
+      complete: async (c, k, system, prompt) => {
+        prompts.push(prompt)
+        if (!system.includes('triage')) return 'review'
+        return prompts.length === 1
+          ? askBatch(
+              [
+                { type: 'noul', prompt: 'Is payment due?' },
+                { type: 'choice', prompt: 'Currency?', options: ['USD', 'GBP'] },
+                { type: 'score', prompt: 'Urgency?', levels: ['low', 'medium', 'high'] }
+              ],
+              'systemone'
+            )
+          : proposeInvoice
+      },
+      jevBatch: async (c, k, state, specs) => {
+        batches.push({ c, state, specs })
+        return { q0: { noul: 0.8 }, q1: { choice: 'GBP', explanation: 'SECRET' }, q2: { score: 1.5 } }
+      }
+    },
+    'reader-jev'
+  )
+  await live.evaluate()
+  assert.equal(batches.length, 1)
+  assert.equal(batches[0].c.provider, 'reader-jev')
+  assert.match(batches[0].state.untrusted, /SECRET/)
+  assert.deepEqual(Object.keys(batches[0].specs), ['q0', 'q1', 'q2'])
+  assert.equal(batches[0].state.context, 'Accounts context')
+  assert.deepEqual(batches[0].specs.q2.criteria, ['low', 'medium', 'high'])
+  assert.equal(JSON.parse(prompts[0]).hint, 'invoice')
+  assert.deepEqual(
+    JSON.parse(prompts[1]).history[0].map((x) => x.answer),
+    [0.8, 'GBP', 1.5]
+  )
+  assert.doesNotMatch(JSON.stringify([prompts, live.b.trace(id)]), /SECRET|private@/)
+  assert.equal(desk.app.pending().length, 1)
+})
+
+test('typed values cross only after validation and Ask answers require independent owner decisions', async (t) => {
+  const prompts = []
+  const questions = [
+    { type: 'decimal', min: 0, max: 500 },
+    { type: 'integer', min: 1, max: 3 },
+    { type: 'datetime' },
+    { type: 'date' },
+    { type: 'excerpt' },
+    { type: 'excerpt' }
+  ].map((q, i) => ({ ...q, prompt: 'Field ' + i }))
+  const { live, desk, id } = agentSetup(t, {
+    complete: async (c, k, system, prompt) => {
+      if (c.provider === 'reader') {
+        const { question, questions, correction } = JSON.parse(prompt)
+        if (question) {
+          if (question === 'Field 5') return '4417'
+          return correction && !correction.instruction.includes('JSON') ? 'Tuesday at noon' : '   '
+        }
+        if (correction) return JSON.stringify(questions.map(() => 'invented'))
+        return JSON.stringify([245.5, 99, '2027-06-14T08:30:00+01:00', '2026-02-30'])
+      }
+      prompts.push(prompt)
+      return prompts.length === 1
+        ? askBatch(questions.slice(0, 4))
+        : prompts.length <= 3
+          ? askBatch([questions[prompts.length + 2]], 'text')
+          : finish()
+    }
+  })
+  await live.evaluate()
+  const requests = desk.dispatch('trace', { id }).disclosures
+  assert.equal(requests.length, 1)
+  assert.doesNotMatch(
+    JSON.stringify([desk.snapshot(), live.b.trace(id), prompts]),
+    /SECRET|Tuesday at noon|4417|invented/
+  )
+  const decision = { id, token: requests[0].token, approve: true }
+  assert.throws(() => desk.dispatch('disclose', { ...decision, token: 'wrong' }))
+  desk.dispatch('disclose', decision)
+  assert.throws(() => desk.dispatch('disclose', decision))
+  await live.evaluate()
+  assert.equal(prompts.length, 3)
+  const [second] = desk.dispatch('trace', { id }).disclosures
+  desk.dispatch('disclose', { id, token: second.token, approve: false })
+  await live.evaluate()
+  assert.deepEqual(
+    JSON.parse(prompts[3])
+      .history.flat()
+      .map((x) => x.answer),
+    [245.5, 'Unknown', '2027-06-14T08:30:00+01:00', 'Unknown', 'Tuesday at noon', 'Unknown']
+  )
+  assert.doesNotMatch(JSON.stringify(prompts), /SECRET|4417|invented/)
+  assert.equal(desk.app.pending().length, 0)
+})
+
+test('reopening a paused interview preserves decisions and budget until event expiry', async (t) => {
+  const rounds = []
+  const { live, desk, id } = agentSetup(t, {
+    complete: async (c, k, system, prompt) => {
+      if (c.provider === 'reader') return '4417'
+      rounds.push(JSON.parse(prompt).roundsLeft)
+      return !JSON.parse(prompt).roundsLeft
+        ? finish()
+        : askBatch([{ type: 'text', prompt: 'Reference?' }], 'text')
+    }
+  })
+  await live.evaluate()
+  const reopened = new Desktop(desk.app.files.root)
+  const fresh = new Live(reopened.app, live.home, null, live.api)
+  try {
+    for (let i = 0; i < 3; i++) {
+      const [item] = reopened.dispatch('trace', { id }).disclosures
+      reopened.dispatch('disclose', { id, token: item.token, approve: false })
+      await fresh.evaluate()
+    }
+    assert.deepEqual(rounds, [3, 2, 1, 0])
+    assert.equal(fresh.b.trace(id).event.state, 'no_action_needed')
+    reopened.dispatch('settings', { key: 'eventDays', value: 1, base: reopened.snapshot().config })
+    reopened.cleanup(new Date(Date.now() + 3 * 86400000))
+    assert.equal(fresh.b.one('SELECT event FROM interviews WHERE event=?', id), undefined)
+  } finally {
+    fresh.stop()
+    reopened.app.bus.db.close()
+  }
+})
+
+test('decline all declines held text with the sender request and review resumes without it', async (t) => {
+  const { live, desk, id } = agentSetup(t, {
+    complete: async (c, k, system, prompt) => {
+      if (c.provider === 'reader') return 'HELD-REFERENCE-4417'
+      const state = JSON.parse(prompt)
+      return state.history.length ? finish() : askBatch([{ type: 'text', prompt: 'Reference?' }], 'text')
+    }
+  })
+  await live.evaluate()
+  assert.equal(desk.app.bus.one('SELECT state FROM events WHERE id=?', id).state, 'disclosure')
+  assert.deepEqual(
+    desk.dispatch('trace', { id }).disclosures.map((item) => item.excerpt),
+    ['HELD-REFERENCE-4417']
+  )
+  // The tray-facing snapshot sees the held input and never the held answers.
+  assert.ok(desk.snapshot().events.some((e) => e.id === id && e.state === 'disclosure'))
+  assert.doesNotMatch(JSON.stringify(desk.snapshot()), /SECRET|HELD-REFERENCE-4417/)
+  // Sender request plus the held text, counted together.
+  assert.equal(desk.app.declineAll(), 2)
+  assert.equal(desk.app.bus.one('SELECT state FROM events WHERE id=?', id).state, 'agent')
+  assert.equal(desk.app.bus.one('SELECT pending FROM interviews WHERE event=?', id).pending, '[]')
+  assert.deepEqual(desk.snapshot().contactRequests, [])
+  assert.deepEqual(desk.app.pending(), [])
+  assert.ok(desk.app.bus.trace(id).steps.some((s) => s.outcome === 'Disclosures declined'))
+  await live.evaluate()
+  assert.equal(desk.app.bus.trace(id).event.state, 'no_action_needed')
+})
+
+test('ten questions per batch and three rounds even on malformed reader responses', async (t) => {
+  for (const n of [10, 11]) {
+    const prompts = [],
+      calls = []
+    const { live, id } = agentSetup(t, {
+      complete: async (c, k, system, prompt) => {
+        if (c.provider === 'reader') {
+          calls.push(prompt)
+          return 'SECRET'
+        }
+        prompts.push(prompt)
+        return !JSON.parse(prompt).roundsLeft
+          ? finish()
+          : askBatch(Array(n).fill({ type: 'date', prompt: 'Payment date?' }))
+      }
+    })
+    await live.evaluate()
+    assert.equal(calls.length, n === 10 ? budget * 2 : 0)
+    assert.equal(prompts.length, n === 10 ? 4 : 2)
+    assert.doesNotMatch(JSON.stringify([prompts, live.b.trace(id)]), /SECRET/)
+    assert.equal(live.b.trace(id).event.state, n === 10 ? 'no_action_needed' : 'failed')
+  }
+})
+
+test('changing the proposer invalidates pending disclosure and disabling review stops reader dispatch', async (t) => {
+  for (const revoke of [true, false]) {
+    const prompts = []
+    const { live, desk, id, add } = agentSetup(t, {
+      complete: async (c, k, system, prompt) => {
+        if (c.provider === 'reader') return 'SECRET'
+        prompts.push(prompt)
+        if (revoke) desk.dispatch('settings', { key: 'email', value: false, base: desk.snapshot().config })
+        return !JSON.parse(prompt).roundsLeft
+          ? finish()
+          : askBatch([{ type: 'text', prompt: 'Reference?' }], 'text')
+      }
+    })
+    await live.evaluate()
+    const [request] = desk.dispatch('trace', { id }).disclosures
+    if (revoke) assert.equal(request, undefined)
+    else {
+      const brain = live.list().find((c) => c.provider === 'regular')
+      add({ ...brain, url: 'https://other.test/v1' })
+      desk.dispatch('disclose', { id, token: request.token, approve: true })
+      await live.evaluate()
+    }
+    assert.equal(prompts.length, 1)
+    assert.doesNotMatch(prompts[0], /SECRET/)
+  }
+})
+
+test('reader roles can share a model but cannot gain workspace access', (t) => {
+  const { add } = fixture(t)
+  const model = { type: 'model', url: 'https://brain.test/v1', model: 'one' }
+  add(model)
+  add({ ...model, provider: 'reader' })
+  assert.throws(() => add({ ...model, provider: 'reader', workspace: true }), /workspace/)
+})
+
+test('after three rounds a final proposal is allowed and a fourth reader call is not', async (t) => {
+  const remaining = []
+  const { live, desk } = agentSetup(t, {
+    complete: async (c, key, system, prompt) => {
+      if (c.provider === 'reader')
+        return JSON.stringify(JSON.parse(prompt).questions.map((q) => (q.type === 'integer' ? 1 : true)))
+      if (!system.includes('triage')) return 'review'
+      const state = JSON.parse(prompt)
+      remaining.push(state.roundsLeft)
+      if (state.roundsLeft === 0) return proposeInvoice
+      return askBatch([{ type: 'integer', min: 0, max: 10, prompt: 'How many invoices?' }])
+    }
+  })
+  await live.evaluate()
+  assert.deepEqual(remaining, [3, 2, 1, 0])
+  assert.equal(desk.app.pending().length, 1)
+})
+
+test('without a regular model inputs keep the fixed reader path', async (t) => {
+  const { live, add, desk, mail } = fixture(t, {
+    poll: async () => ({
+      cursor: { last: 1 },
+      records: [
+        {
+          key: '1/1',
+          from: 'a@example.test',
+          body: 'Please confirm your flight booking.',
+          change: 'received'
+        }
+      ]
+    })
+  })
+  const id = add(mail, 'pw')
+  await live.sync(id, 'latest')
+  assert.equal(desk.app.pending().length, 1)
+})
+test('dreamer turns post a tainted model reply and keep the local proposal path', async (t) => {
+  const { live, add, desk } = fixture(t, {
+    complete: async (c, key, system) => {
+      assert.ok(system.startsWith('# Dreamer'))
+      assert.ok(system.includes('Operational rules'))
+      return { name: 'reply', args: { reason: 'Reviewed', message: 'Dreamer note: profile looks tidy.' } }
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  desk.dispatch('dream', { name: 'anticipation' })
+  assert.equal(live.b.one("SELECT state FROM events WHERE topic='dream.run'").state, 'agent')
+  await live.evaluate()
+  const event = live.b.one("SELECT id FROM events WHERE topic='dream.run'")
+  const steps = live.b.trace(event.id).steps
+  assert.ok(steps.some((s) => s.reply === 'Dreamer note: profile looks tidy.' && s.tainted))
+  assert.ok(steps.some((s) => s.actor === 'dream' && s.outcome))
+  assert.equal(live.b.one('SELECT state FROM events WHERE id=?', event.id).state, 'done')
+})
+test('over-cap memory updates error visibly and force a read-and-condense turn', async (t) => {
+  const long = Array.from({ length: 80 }, (_, i) => `- existing fact ${i} <!-- owner chat 1 -->`).join('\n')
+  const { live, add, desk, mail } = fixture(t, {
+    complete: async (c, key, system) =>
+      system.includes('Return ONLY') ? 'condensed facts' : 'Dreamer note.',
+    jevChoice: async () => 'review'
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  const id = add(mail, 'pw')
+  desk.dispatch('settings', { key: 'dreamChats', value: true, base: desk.snapshot().config })
+  writeFileSync(join(live.app.files.root, 'memory', 'MEMORY.md'), long + '\n')
+  desk.dispatch('chat', { text: 'Fact: new thing' })
+  desk.dispatch('dream', { name: 'assimilation' })
+  await live.evaluate()
+  const event = live.b.one("SELECT id FROM events WHERE topic='dream.run'")
+  const steps = live.b.trace(event.id).steps
+  assert.ok(steps.some((s) => s.outcome?.includes('exceeds the 2200-character MEMORY.md cap')))
+  assert.equal(desk.app.pending().length, 0)
+  assert.equal(live.app.files.read('MEMORY.md', '@memory'), 'condensed facts')
+})
+function syntheticReview(system) {
+  if (system.includes('dictionary word')) return 'invoice'
+  if (system.includes('triage')) return proposeInvoice
+  if (system.includes('one JSON array')) return '[true,"request"]'
+}
 test('model sees bounded context only, invalid decisions cannot execute', async (t) => {
   let response = 'review',
     prompt
   const { live, add, desk, folder, watch } = fixture(t, {
     complete: async (c, key, system, text) => {
+      const reply = syntheticReview(system)
+      if (reply) return reply
       prompt = text
       return response
     }
@@ -199,17 +779,14 @@ test('migration preserves originals and never overwrites the new workspace', (t)
 test('PA reads workspace files, separates thread history, requests approval and continues on the result', async (t) => {
   const prompts = []
   const responses = [
-    { read: { project: 'other', file: 'NOTES.md' } },
-    {
-      reply: 'I can add the task.',
-      call: { tool: 'projects.add_task', project: 'other', title: 'Review the draft' }
-    },
-    { reply: 'Task added.' }
+    { name: 'read', args: { project: 'other', path: 'NOTES.md', reason: 'Check draft' } },
+    { name: 'create_task', args: { project: 'other', title: 'Review the draft', reason: 'Requested' } },
+    { name: 'reply', args: { message: 'Task added.', reason: 'Done' } }
   ]
   const { desk, live, add } = fixture(t, {
-    complete: async (c, key, system, prompt) => {
-      prompts.push(JSON.parse(prompt))
-      return JSON.stringify(responses.shift())
+    proposerTurn: async (c, key, system, state) => {
+      prompts.push(structuredClone(state))
+      return responses.shift()
     }
   })
   desk.dispatch('create', { title: 'Other' })
@@ -219,29 +796,31 @@ test('PA reads workspace files, separates thread history, requests approval and 
   add({ type: 'model', model: 'chat', url: 'https://example.test/v1', workspace: true })
   await live.chat('Check the draft and create a task', thread)
   assert.doesNotMatch(JSON.stringify(prompts), /Separate thread/)
-  assert.equal(prompts[1].readResults[0].text, 'Workspace evidence')
+  assert.equal(prompts[1].workspaceResults[0].result, 'Workspace evidence')
   assert.equal(desk.app.files.tasks().length, 0)
   const [op] = desk.app.pending()
   assert.equal(await live.decision(op.token, true), 'executed')
-  assert.equal(prompts[2].history.at(-1).result, 'executed')
+  assert.equal(prompts[2].previousActivity.at(-1).result, 'executed')
   assert.equal(desk.snapshot().events[0].steps.find((s) => s.reply).reply, 'Task added.')
   assert.equal(desk.app.files.tasks('other').length, 1)
 })
-test('PA connected outputs share approvals, cannot bypass Off or read credentials', async (t) => {
+test('PA connected outputs wait for approval and cannot read credentials', async (t) => {
   let output
-  const { desk, live, add, watch, folder } = fixture(t, { complete: async () => JSON.stringify(output) })
+  const { desk, live, add, watch, folder } = fixture(t, { proposerTurn: async () => output })
   const id = add(watch)
   add({ type: 'model', model: 'chat', url: 'https://example.test/v1', workspace: true })
-  output = { read: { project: '@config', file: 'connections.json' } }
+  output = { name: 'read', args: { project: '@config', path: 'connections.json', reason: 'Check settings' } }
   await live.chat('Read the settings')
   assert.equal(desk.app.pending().length, 0)
-  output = { reply: 'Create folder', connection: id, call: { tool: 'folders.create', name: 'dir' } }
+  output = { name: 'folders_create', args: { reason: 'Create folder', connection: id, name: 'dir' } }
   await live.chat('Create a folder')
-  assert.equal(desk.app.pending().length, 0)
+  const [folderOp] = desk.app.pending()
+  assert.equal(folderOp.call.tool, 'folders.create')
+  assert.equal(await live.decision(folderOp.token, false), 'rejected')
+  assert.ok(!existsSync(join(folder, 'dir')))
   output = {
-    reply: 'Create file',
-    connection: id,
-    call: { tool: 'files.create', name: 'file.md', body: 'content' }
+    name: 'files_create',
+    args: { reason: 'Create file', connection: id, name: 'file.md', body: 'content' }
   }
   await live.chat('Write a file')
   const [op] = desk.app.pending()
@@ -249,18 +828,17 @@ test('PA connected outputs share approvals, cannot bypass Off or read credential
   assert.equal(desk.snapshot().events[0].id, op.event)
   assert.equal(await live.decision(op.token, false), 'rejected')
   assert.ok(!existsSync(join(folder, 'file.md')))
-  await live.chatOutput('main', id, output.call)
+  await live.chat('Write a file')
   await live.decision(desk.app.pending()[0].token, true)
   assert.equal(readFileSync(join(folder, 'file.md'), 'utf8'), 'content')
 })
 
 test('revoking PA workspace access blocks a previously proposed write', async (t) => {
   const { desk, live, add } = fixture(t, {
-    complete: async () =>
-      JSON.stringify({
-        reply: 'Add it',
-        call: { tool: 'projects.add_task', project: 'inbox', title: 'Example' }
-      })
+    proposerTurn: async () => ({
+      name: 'create_task',
+      args: { reason: 'Add it', project: '@memory', title: 'Example' }
+    })
   })
   const model = add({
     type: 'model',
@@ -270,7 +848,7 @@ test('revoking PA workspace access blocks a previously proposed write', async (t
   })
   await live.chat('Add example')
   const [op] = desk.app.pending()
-  add({ ...live.find(model), workspace: false })
+  add({ ...live.find(model), enabled: false })
   assert.equal(await live.decision(op.token, true), 'blocked')
   assert.equal(desk.app.files.tasks().length, 0)
 })
@@ -280,6 +858,8 @@ test('review model only sees permitted options and cannot inject JSON or bypass 
     wire = 'review'
   const { desk, live, add } = fixture(t, {
     complete: async (c, k, system, prompt) => {
+      const reply = syntheticReview(system)
+      if (reply) return reply
       calls++
       assert.deepEqual(JSON.parse(prompt).options, ['review', 'skip'])
       if (wire === 'review') set('off')
@@ -294,7 +874,7 @@ test('review model only sees permitted options and cannot inject JSON or bypass 
   set('off')
   await live.evaluate()
   assert.equal(calls, 0)
-  assert.equal(desk.app.bus.one('SELECT state FROM operations WHERE event=?', first).state, 'blocked')
+  assert.equal(desk.app.bus.one('SELECT state FROM operations WHERE event=?', first), undefined)
   set('allow')
   for (wire of ['{"choice":"review","call":{}}', 'review ', 'review']) {
     const id = receive()
@@ -309,16 +889,13 @@ test('review model only sees permitted options and cannot inject JSON or bypass 
 test('PA cannot add a newly enabled option mid-turn or execute arbitrary model text under Allow', async (t) => {
   let calls = 0
   const { desk, live, add } = fixture(t, {
-    complete: async () => {
+    proposerTurn: async () => {
       if (!calls++) set('allow')
-      return JSON.stringify({
-        reply: 'Draft',
-        call: { tool: 'projects.add_task', title: 'Check terms', project: 'inbox' }
-      })
+      return { name: 'create_task', args: { reason: 'Draft', title: 'Check terms', project: '@memory' } }
     }
   })
   const set = (value) =>
-    desk.dispatch('settings', { key: 'projects.add_task', value, base: desk.snapshot().config })
+    desk.dispatch('settings', { key: 'projects.create_task', value, base: desk.snapshot().config })
   add({ type: 'model', model: 'test', url: 'https://example.test/v1', workspace: true })
   set('off')
   await live.chat('Add a task to check terms')
@@ -332,19 +909,18 @@ test('a model can only draft an external output, including when connection mode 
   let response,
     deliveries = 0
   const { desk, live, watch, add } = fixture(t, {
-    complete: async () => response,
+    proposerTurn: async () => response,
     deliver: async () => {
       deliveries++
     }
   })
-  const connection = add({ ...watch, 'files.create': 'allow' })
+  const connection = add(watch)
   add({ type: 'model', model: 'test', url: 'https://example.test/v1', workspace: true })
-  const payload = JSON.stringify({
-    reply: 'Draft',
-    connection,
-    call: { tool: 'files.create', name: 'draft.md', body: 'text' }
-  })
-  response = payload.replace('"reply":', '"reply":"duplicate","reply":')
+  const payload = {
+    name: 'files_create',
+    args: { reason: 'Draft', connection, name: 'draft.md', body: 'text' }
+  }
+  response = { ...payload, name: 'files.create' }
   await live.chat('Write a file')
   assert.equal(desk.app.pending().length, 0)
   response = payload
@@ -357,9 +933,12 @@ test('regular PA and Jev review keep prompts, roles and credentials separate', a
   const calls = []
   let choice = 'review'
   const { live, add, desk, watch, folder } = fixture(t, {
-    complete: async (c, key, system, text) => {
-      calls.push([c.model, key, text])
-      return 'Hello back'
+    complete: async (c, key, system) => syntheticReview(system),
+    proposerTurn: async (c, key, system, state, tools) => {
+      if (state.worker !== 'chat.received') return syntheticReview(system)
+      assert.ok(tools.some((t) => t.function.name === 'reply'))
+      calls.push([c.model, key, state.input])
+      return { name: 'reply', args: { message: 'Hello back', reason: 'Greeting' } }
     },
     jevChoice: async (c, key, state) => {
       calls.push([c.model, key, state])
@@ -404,4 +983,1883 @@ test('chat reports model errors without exposing the response body', async (t) =
   add({ type: 'model', url: 'https://example.test/v1', model: 'ordinary' })
   const turn = await live.chat('Hello')
   assert.match(live.b.trace(turn).steps.at(-1).reply, /model ID/)
+})
+test('mail idle stream pushes exists updates and stops cleanly on abort', async (t) => {
+  let client,
+    updates = 0
+  class FakeClient {
+    constructor() {
+      client = this
+      this.handlers = {}
+    }
+    on(name, cb) {
+      ;(this.handlers[name] ||= []).push(cb)
+    }
+    off(name, cb) {
+      this.handlers[name] = (this.handlers[name] || []).filter((x) => x !== cb)
+    }
+    emit(name) {
+      for (const cb of this.handlers[name] || []) cb()
+    }
+    async connect() {}
+    async mailboxOpen() {
+      return {}
+    }
+    async idle() {
+      return new Promise((resolve) => {
+        this.resolveIdle = resolve
+      })
+    }
+    async logout() {
+      this.resolveIdle?.()
+    }
+    get usable() {
+      return true
+    }
+  }
+  const controller = new AbortController()
+  const done = mailboxIdle(
+    { host: 'h', port: 993, user: 'u', mailbox: 'INBOX' },
+    '',
+    () => updates++,
+    controller.signal,
+    FakeClient
+  )
+  await new Promise((r) => setTimeout(r, 50))
+  client.emit('exists')
+  assert.equal(updates, 1)
+  controller.abort()
+  await done
+  assert.equal(updates, 1)
+})
+test('streaming complete reports timing and usage', async (t) => {
+  const server = createServer((req, res) => {
+    req.resume()
+    req.on('end', async () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const chunk = (o) => `data: ${JSON.stringify(o)}\n\n`
+      res.write(chunk({ choices: [{ delta: { content: 'Hel' } }] }))
+      await new Promise((r) => setTimeout(r, 30))
+      res.write(chunk({ choices: [{ delta: { content: 'lo' }, finish_reason: 'stop' }] }))
+      await new Promise((r) => setTimeout(r, 30))
+      res.write(chunk({ usage: { prompt_tokens: 12, completion_tokens: 2 } }))
+      res.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const stats = {}
+  try {
+    const reply = await complete(
+      { type: 'model', url: `http://127.0.0.1:${server.address().port}/v1`, model: 'm' },
+      '',
+      'sys',
+      'prompt',
+      stats
+    )
+    assert.equal(reply, 'Hello')
+    assert.ok(stats.ms > 0 && stats.ttftMs > 0 && stats.ttftMs <= stats.ms)
+    assert.equal(stats.usage.completion_tokens, 2)
+  } finally {
+    server.close()
+  }
+})
+test('PA replies carry model timing into the trace', async (t) => {
+  const { desk, live, add } = fixture(t, {
+    proposerTurn: async (c, key, system, state, tools, stats) => {
+      stats.ms = 1200
+      stats.ttftMs = 400
+      stats.usage = { prompt_tokens: 80, completion_tokens: 24 }
+      return { name: 'reply', args: { message: 'Done.', reason: 'Done' } }
+    }
+  })
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1', workspace: true })
+  const turn = await live.chat('hello')
+  const step = live.b.trace(turn).steps.find((s) => s.reply)
+  assert.equal(step.ms, 1200)
+  assert.equal(step.ttft, 400)
+  assert.equal(step.in, 80)
+  assert.equal(step.out, 24)
+})
+
+test('one regular model uses isolated chats, batches questions and waits for a file summary decision', async (t) => {
+  for (const approve of [true, false]) {
+    const proposer = [],
+      reader = []
+    const summary = 'The renewal needs a price check by Friday.'
+    const { desk, live, add, folder, watch } = fixture(t, {
+      complete: async (c, k, system, prompt) => {
+        const state = JSON.parse(prompt)
+        if (system.includes('dictionary word')) {
+          reader.push(state)
+          return 'file'
+        }
+        if (state.question) {
+          reader.push(state)
+          return summary
+        }
+        proposer.push(state)
+        if (!state.history.length) return askBatch([{ type: 'summary', prompt: 'What changed?' }], 'text')
+        if (state.history[0].some((x) => x.answer === summary))
+          return {
+            name: 'create_task',
+            args: { reason: 'Check prices', title: 'Compare renewal prices by Friday', project: '@memory' }
+          }
+        return finish()
+      }
+    })
+    const model = add({ type: 'model', url: 'https://shared.test/v1', model: 'one' })
+    assert.ok(live.find(model).workspace)
+    desk.dispatch('settings', { key: 'projects.create_task', value: 'allow', base: desk.snapshot().config })
+    const source = add(watch)
+    const path = join(realpathSync(folder), 'Inbox.md')
+    const context = 'PRIVATE-HEADER\n1\n2\n3\n4\n'
+    writeFileSync(path, context + 'old line\n')
+    await live.sync(source)
+    const content = context + 'new private line\n'
+    writeFileSync(path, content)
+    await live.sync(source)
+    await live.evaluate()
+    const event = desk.snapshot().events.find((e) => e.topic === 'file.changed')
+    const raw = desk.dispatch('raw', { id: event.id })
+    assert.equal(raw.path, path)
+    assert.ok(Date.parse(raw.modified))
+    assert.match(raw.diff, /-old line\n\+new private line/)
+    assert.equal(raw.content, content)
+    assert.equal(reader.length, 2)
+    for (const request of reader) {
+      const input = request.text
+      assert.equal(input.file, content)
+      assert.equal(input.diff, raw.diff)
+      assert.equal(request.history, undefined)
+      assert.equal(request.tools, undefined)
+    }
+    assert.equal(reader[1].question, 'What changed?')
+    assert.equal(proposer.length, 1)
+    const requestContext = event.steps.find((s) => s.proposerRequest).inputContext
+    assert.equal(requestContext.source, 'file change')
+    assert.equal(requestContext.description, proposer[0].description)
+    assert.deepEqual(requestContext.documents, Object.keys(proposer[0].markdown))
+    assert.match(raw.key, /^[0-9a-f]{64}$/)
+    assert.ok(!JSON.stringify([proposer, event]).includes(raw.key))
+    assert.equal(event.state, 'disclosure')
+    assert.doesNotMatch(
+      JSON.stringify([desk.snapshot(), proposer, live.b.trace(event.id)]),
+      /PRIVATE-HEADER|Inbox.md|new private line|price check/
+    )
+    const [request] = desk.dispatch('trace', { id: event.id }).disclosures
+    assert.equal(request.type, 'text')
+    assert.equal(request.excerpt, summary)
+    desk.dispatch('disclose', { id: event.id, token: request.token, approve })
+    await live.evaluate()
+    assert.equal(reader.length, 2)
+    assert.equal(proposer.length, 2)
+    assert.doesNotMatch(JSON.stringify(proposer), /Inbox.md|PRIVATE-HEADER|new private line/)
+    assert.equal(proposer[1].history[0][0].answer, approve ? summary : 'Unknown')
+    assert.equal(desk.app.files.tasks().length, 0)
+    assert.equal(desk.app.pending().length, Number(approve))
+    if (approve) {
+      const [task] = desk.app.pending()
+      assert.equal(task.call.title, 'Compare renewal prices by Friday')
+      assert.equal(desk.app.review(task.token, true), 'executed')
+    }
+    assert.doesNotMatch(
+      live.b.one('SELECT cursor FROM sources WHERE id=?', source).cursor,
+      /Inbox.md|PRIVATE/
+    )
+  }
+})
+
+test('text baselines survive a restart and removed files keep their last version', async (t) => {
+  const { desk, live, add, folder, watch } = fixture(t)
+  const source = add(watch)
+  const path = join(realpathSync(folder), 'Notebook.md')
+  writeFileSync(path, 'old private line')
+  await live.sync(source)
+  const reopened = new Desktop(desk.app.files.root)
+  const fresh = new Live(reopened.app, live.home, null)
+  try {
+    writeFileSync(path, 'replacement text')
+    await fresh.sync(source)
+    const last = () =>
+      reopened.dispatch('raw', { id: reopened.snapshot().events.find((e) => e.topic === 'file.changed').id })
+    assert.match(last().diff, /-old private line/)
+    rmSync(path)
+    await fresh.sync(source)
+    assert.equal(last().change, 'removed')
+    assert.equal(last().path, path)
+    assert.match(last().diff, /-replacement text/)
+    assert.equal(fresh.b.one('SELECT * FROM file_baseline WHERE source=?', source), undefined)
+  } finally {
+    fresh.stop()
+    reopened.app.bus.db.close()
+  }
+})
+
+test('watch does not follow links or snapshot binary, hidden or oversized files', async (t) => {
+  const { desk, live, add, folder, watch, base } = fixture(t)
+  const source = add(watch)
+  await live.sync(source)
+  const target = join(base, 'outside')
+  writeFileSync(target, 'PRIVATE')
+  symlinkSync(target, join(folder, 'link'))
+  writeFileSync(join(folder, 'blob'), Buffer.from('PRIVATE\0data'))
+  writeFileSync(join(folder, '.hidden'), 'PRIVATE')
+  writeFileSync(join(folder, 'big'), 'PRIVATE'.repeat(40000))
+  await live.sync(source)
+  const inputs = desk.snapshot().events.filter((e) => e.topic === 'file.changed')
+  assert.equal(inputs.length, 3)
+  for (const { id } of inputs) {
+    const raw = desk.dispatch('raw', { id })
+    assert.ok(raw.unavailable)
+    assert.doesNotMatch(JSON.stringify(raw), /PRIVATE/)
+  }
+})
+
+test('each round repairs only failed slots once and keeps validated answers', async (t) => {
+  const turns = [],
+    requests = []
+  const { live, desk, id } = agentSetup(t, {
+    complete: async (c, k, system, prompt) => {
+      const state = JSON.parse(prompt)
+      if (state.questions) {
+        requests.push(state)
+        if (state.correction) return '["2026-12-14",99]'
+        return '[1,245.00,"PRIVATE INVALID",42,"Unknown","Other"]'
+      }
+      turns.push(state)
+      if (!state.roundsLeft) return finish()
+      return askBatch(
+        [
+          { type: 'integer', min: 0, max: 10 },
+          { type: 'decimal', min: 0, max: 500 },
+          { type: 'date' },
+          { type: 'integer', min: 0, max: 10 },
+          { type: 'date' },
+          { type: 'date' }
+        ].map((q, i) => ({ ...q, prompt: 'Field ' + i }))
+      )
+    }
+  })
+  await live.evaluate()
+  assert.equal(requests.length, 6)
+  assert.deepEqual(
+    turns.map((x) => x.roundsLeft),
+    [3, 2, 1, 0]
+  )
+  for (const request of requests.filter((r) => r.correction)) {
+    assert.deepEqual(
+      request.questions.map((q) => q.prompt),
+      ['Field 2', 'Field 3']
+    )
+    assert.match(request.correction.errors[0].issue, /YYYY-MM-DD/)
+    assert.match(request.correction.errors[1].issue, /0 and 10/)
+  }
+  for (const batch of turns.at(-1).history)
+    assert.deepEqual(
+      batch.map((x) => x.answer),
+      [1, 245, '2026-12-14', 'Unknown', 'Unknown', 'Other']
+    )
+  const trace = desk.dispatch('trace', { id })
+  assert.doesNotMatch(JSON.stringify([trace, turns, requests]), /PRIVATE INVALID/)
+  const rows = timeline(trace)
+  assert.equal(rows.filter((x) => x.label === 'Correction attempt').length, 3)
+  assert.deepEqual(
+    rows.filter((x) => x.replies?.length === 2)[0].replies.map((x) => x.index),
+    [2, 3]
+  )
+})
+
+test('each disabled reader tool is omitted and rejected before dispatch', async (t) => {
+  const calls = [
+    askBatch([{ type: 'text', prompt: 'Reference?' }], 'text'),
+    askBatch([{ type: 'text', field: 'note', prompt: 'Whole note?' }], 'text'),
+    askBatch([{ type: 'date', prompt: 'When?' }]),
+    askBatch([{ type: 'noul', prompt: 'Due?' }], 'systemone')
+  ]
+  for (const call of calls) {
+    let offered,
+      requests = 0
+    const { live, desk, id } = agentSetup(
+      t,
+      {
+        proposerTurn: async (c, k, system, state, tools) => {
+          offered = tools.map((t) => t.function.name)
+          return call
+        },
+        complete: async () => {
+          requests++
+        },
+        jevBatch: async () => {
+          requests++
+        }
+      },
+      'reader-jev'
+    )
+    const key = 'reader.' + call.name
+    const set = (value) => desk.dispatch('settings', { key, value, base: desk.snapshot().config })
+    assert.equal(desk.app.options()[key], true)
+    assert.throws(() => set('off'), /Invalid setting/)
+    set(false)
+    await live.evaluate()
+    for (const { name } of calls) assert.equal(offered.includes(name), name !== call.name)
+    assert.equal(requests, 0)
+    assert.equal(live.b.trace(id).event.state, 'failed')
+    assert.equal(desk.dispatch('trace', { id }).disclosures.length, 0)
+  }
+})
+
+test('Ask inherits the old Text switch until explicitly changed', () => {
+  assert.equal(settings({ 'reader.text': false }, [])['reader.ask'], false)
+  assert.equal(settings({ 'reader.text': false, 'reader.ask': true }, [])['reader.ask'], true)
+})
+
+test('Ask rejects a whole-source echo and retries only for a focused answer', async (t) => {
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async () => ({ name: 'ask', args: { question: 'Invoice number?' } }),
+    complete: async (c, k, system, prompt) => {
+      const { correction, text } = JSON.parse(prompt)
+      return correction ? '4417' : text
+    }
+  })
+  await live.evaluate()
+  assert.equal(desk.dispatch('trace', { id }).disclosures[0].excerpt, '4417')
+  assert.doesNotMatch(JSON.stringify(live.b.trace(id)), /SECRET/)
+})
+
+test('Ask forwards every question literally, including former shortcuts', async (t) => {
+  const questions = ['sender', 'summary: What happened?', 'excerpt: Quote the deadline.']
+  const seen = []
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => ({
+      name: 'ask',
+      args: { question: questions[state.history.length] }
+    }),
+    complete: async (c, k, system, prompt) => {
+      const request = JSON.parse(prompt)
+      seen.push(request.question)
+      return 'Reader answer'
+    }
+  })
+  for (const question of questions) {
+    await live.evaluate()
+    const [item] = desk.dispatch('trace', { id }).disclosures
+    assert.equal(item.prompt, question)
+    assert.equal(item.excerpt, 'Reader answer')
+    desk.dispatch('disclose', { id, token: item.token, approve: false })
+  }
+  assert.deepEqual(seen, questions)
+})
+
+test('ask accepts only a question and never resolves a note field', async (t) => {
+  const calls = []
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state, tools) => {
+      const schema = tools.find((t) => t.function.name === 'ask').function.parameters
+      assert.deepEqual(Object.keys(schema.properties), ['question'])
+      assert.deepEqual(schema.required, ['question'])
+      assert.equal(schema.properties.question.type, 'string')
+      assert.equal(schema.additionalProperties, false)
+      const question = 'What is the invoice number?'
+      return { name: 'ask', args: state.readerValidationError ? { question } : { question, field: 'note' } }
+    },
+    complete: async (c, k, system, prompt) => {
+      calls.push(JSON.parse(prompt))
+      return '4417'
+    }
+  })
+  await live.evaluate()
+  assert.match(calls[0].sender, /@sender\.invalid$/)
+  assert.deepEqual(calls, [
+    {
+      sender: calls[0].sender,
+      question: 'What is the invoice number?',
+      text: 'Invoice SECRET 4417 due Tuesday at noon.'
+    }
+  ])
+  assert.equal(desk.dispatch('trace', { id }).disclosures[0].excerpt, '4417')
+})
+
+test('ask handles sender and questions while disclosure alone supplies the whole input', async (t) => {
+  const turns = [],
+    requests = []
+  const { live, id, desk } = agentSetup(t, {
+    complete: async (c, k, system, prompt) => {
+      const state = JSON.parse(prompt)
+      if (state.question) {
+        requests.push(state)
+        if (state.question === 'Who sent it?') return state.sender
+        return state.correction ? answer : '   '
+      }
+      turns.push(state)
+      const question = items[state.history.length]
+      return question ? askBatch([question], 'text') : finish()
+    }
+  })
+  const answer = '["callback"]\nPlease call "today".'
+  const items = [
+    { type: 'text', field: 'sender', prompt: 'Who sent it?' },
+    { type: 'text', field: 'note', prompt: 'Give me the whole note.' },
+    { type: 'text', prompt: 'What does the customer want?' }
+  ]
+  for (const expected of [
+    'private@example.test',
+    'From: private@example.test\n\nInvoice SECRET 4417 due Tuesday at noon.',
+    answer
+  ]) {
+    await live.evaluate()
+    const trace = desk.dispatch('trace', { id })
+    assert.equal(trace.disclosures.length, 1)
+    const [{ token, field, excerpt }] = trace.disclosures
+    assert.equal(excerpt, expected)
+    assert.equal(
+      timeline(trace).find((x) => x.role === 'Proposer').reason,
+      'Ask the reader for a specific answer.'
+    )
+    assert.doesNotMatch(JSON.stringify([desk.snapshot(), turns, live.b.trace(id)]), /SECRET|callback/)
+    desk.dispatch('disclose', { id, token, approve: field !== 'full' })
+  }
+  await live.evaluate()
+  assert.equal(requests.length, 3)
+  assert.equal(requests[0].question, 'Who sent it?')
+  assert.ok(
+    requests
+      .slice(1)
+      .every((x) => x.question === items[2].prompt && !x.questions && x.text.includes('SECRET'))
+  )
+  assert.doesNotMatch(JSON.stringify(requests), /private@example/)
+  assert.deepEqual(
+    turns
+      .at(-1)
+      .history.flat()
+      .map((x) => x.answer),
+    ['private@example.test', 'Unknown', answer]
+  )
+  assert.doesNotMatch(JSON.stringify(turns), /SECRET/)
+})
+
+test('Jev rejects unknown labels without a conversational retry', async (t) => {
+  let calls = 0
+  const { live, id } = agentSetup(
+    t,
+    {
+      complete: async (c, k, system, prompt) =>
+        JSON.parse(prompt).history.length
+          ? finish()
+          : askBatch(
+              [
+                { type: 'choice', options: ['yes', 'no'], prompt: 'Action?' },
+                { type: 'noul', prompt: 'Confirmation?' }
+              ],
+              'systemone'
+            ),
+      jevBatch: async () => {
+        calls++
+        return { q0: { choice: 'invalid' }, q1: { noul: 0.4 } }
+      }
+    },
+    'reader-jev'
+  )
+  await live.evaluate()
+  assert.equal(calls, 1)
+  assert.equal(live.b.trace(id).steps.filter((s) => s.decision === 'retry').length, 0)
+})
+
+test('disclosure shares the reader snapshot without exposing truncated content', async (t) => {
+  const hints = [],
+    turns = []
+  const { desk, live, add } = fixture(t, {
+    complete: async (c, k, system, prompt) => {
+      const state = JSON.parse(prompt)
+      if (system.includes('dictionary word')) {
+        hints.push(state)
+        return state.correction ? 'renewal' : 'REJECTED HINT'
+      }
+      turns.push(state)
+      return state.history.length
+        ? finish()
+        : askBatch([{ type: 'text', field: 'note', prompt: 'Show the entire note.' }], 'text')
+    }
+  })
+  add({ type: 'model', model: 'regular', url: 'https://test.example/v1' })
+  const body = 'Long note ' + 'x'.repeat(8100) + ' PRIVATE END'
+  const id = desk.app.receive({ id: 'long', from: 'me@example.test', body })
+  desk.app.drain()
+  await live.evaluate()
+  const [req] = desk.dispatch('trace', { id }).disclosures
+  const snapshot = 'From: me@example.test\n\n' + body.slice(0, 8000)
+  assert.equal(req.excerpt, snapshot)
+  assert.equal(turns.length, 1)
+  assert.doesNotMatch(JSON.stringify([turns, live.b.trace(id), hints]), /REJECTED HINT|PRIVATE END/)
+  desk.dispatch('disclose', { id, token: req.token, approve: true })
+  await live.evaluate()
+  assert.equal(hints.length, 2)
+  assert.deepEqual(
+    turns.map((x) => x.hint),
+    ['renewal', 'renewal']
+  )
+  assert.equal(turns[1].history[0][0].answer, snapshot)
+})
+
+test('proposer sees workspace and a hidden email, and may finish immediately', async (t) => {
+  const turns = []
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, key, system, state, tools) => {
+      turns.push({ system, state, tools: tools.map((t) => t.function.name) })
+      return finish()
+    }
+  })
+  const before = desk.app.files.read('USER.md', '@memory')
+  desk.app.save('@memory', 'USER.md', before, 'Prefers morning meetings.')
+  desk.dispatch('create', { title: 'Proposer' })
+  desk.app.save('proposer', 'PROJECT.md', '# Proposer\n', 'Develop the assistant app.')
+  await live.evaluate()
+  assert.equal(turns.length, 1)
+  const { markdown } = turns[0].state
+  assert.equal(markdown['Project · proposer/PROJECT.md'], 'Develop the assistant app.')
+  assert.ok('Personal memory and general tasks (default) · @memory/PROJECT.md' in markdown)
+  assert.doesNotMatch(JSON.stringify(live.b.trace(id)), /Develop the assistant app/)
+  assert.deepEqual(turns[0].tools, [
+    'safetype',
+    'ask',
+    'disclosure',
+    'search_inputs',
+    'memory_note',
+    'create_task',
+    'no_action_needed',
+    'read',
+    'ls',
+    'find',
+    'grep',
+    ...(process.platform === 'darwin' ? ['bash'] : []),
+    'edit',
+    'write',
+    'add_note',
+    'complete_task',
+    'schedule'
+  ])
+  const trace = live.b.trace(id)
+  const request = trace.steps.find((s) => s.proposerRequest)
+  assert.equal(request.inputMessage, turns[0].state.input)
+  assert.equal(request.inputContext.sender, 'hidden@hidden')
+  assert.deepEqual(request.inputContext.fields, turns[0].state.fields)
+  assert.equal(request.system, turns[0].system)
+  assert.deepEqual(request.tools, turns[0].tools)
+  assert.doesNotMatch(JSON.stringify(request), /morning meetings|SECRET|private@example/)
+  assert.equal(
+    timeline(trace).some((r) => r.data?.proposerRequest),
+    false
+  )
+  assert.equal(
+    timeline(trace, { chat: true }).some((r) => r.data?.proposerRequest),
+    true
+  )
+  assert.match(turns[0].state.input, /email from "hidden@hidden".*UTC.*invoice/)
+  assert.match(turns[0].state.markdown['USER.md'], /morning meetings/)
+  assert.doesNotMatch(JSON.stringify(turns), /SECRET|private@example/)
+  assert.equal(live.b.trace(id).event.state, 'no_action_needed')
+  assert.equal(desk.app.pending().length, 0)
+})
+
+test('the project guide follows a configured default while keeping personal memory distinct', async (t) => {
+  let guide
+  const { live, desk } = agentSetup(t, {
+    proposerTurn: async (c, key, system, state) => {
+      guide = state.markdown
+      return finish()
+    }
+  })
+  desk.dispatch('create', { title: 'Main' })
+  desk.dispatch('settings', { key: 'fallback', value: 'main', base: desk.snapshot().config })
+  await live.evaluate()
+  assert.equal(guide['Project (default) · main/PROJECT.md'], '# Main\n')
+  assert.ok('Personal memory and general tasks · @memory/PROJECT.md' in guide)
+})
+
+test('memory-only proposer uses the host path and a separate approval even under Allow', async (t) => {
+  let names
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, key, system, state, tools) => {
+      names = tools.map((t) => t.function.name)
+      return {
+        name: 'memory_note',
+        args: { reason: 'Lasting preference.', body: 'Prefer quarterly invoices.' }
+      }
+    }
+  })
+  for (const [key, value] of [
+    ['projects.create_task', 'off'],
+    ['memory.note', 'allow']
+  ])
+    desk.dispatch('settings', { key, value, base: desk.snapshot().config })
+  await live.evaluate()
+  assert.ok(!names.includes('create_task'))
+  const [op] = desk.app.pending()
+  assert.equal(op.call.tool, 'memory.note')
+  assert.match(op.call.body, /Prefer quarterly invoices/)
+  assert.doesNotMatch(JSON.stringify([live.b.trace(id), op.call]), /SECRET|private@example/)
+  assert.equal(desk.app.review(op.token, true), 'executed')
+})
+
+test('mixed methods, unavailable tools and extra arguments fail before dispatch', async (t) => {
+  const date = { type: 'date', prompt: 'When?' }
+  for (const call of [
+    askBatch([date, { type: 'text', prompt: 'Who?' }]),
+    { name: 'disclosure', args: { reason: 'Find detail', question: 'Who?' } },
+    {
+      name: 'disclosure',
+      args: { reason: 'Old request', questions: [{ type: 'summary', prompt: 'What?' }] }
+    },
+    askBatch([date], 'text'),
+    askBatch(
+      [
+        { type: 'text', prompt: 'Who?' },
+        { type: 'summary', prompt: 'What?' }
+      ],
+      'text'
+    ),
+    askBatch([{ type: 'enum', options: ['a', 'b'], prompt: 'Which?' }]),
+    askBatch([{ type: 'boolean', prompt: 'Ready?' }]),
+    askBatch([{ type: 'noul', prompt: 'Ready?' }], 'systemone'),
+    { name: 'no_action_needed', args: { reason: 'Done', body: 'extra' } }
+  ]) {
+    let reads = 0
+    const { live, desk, id } = agentSetup(t, {
+      proposerTurn: async () => call,
+      complete: async () => {
+        reads++
+        return '[]'
+      }
+    })
+    await live.evaluate()
+    assert.equal(live.b.trace(id).event.state, 'failed')
+    assert.equal(reads, 0)
+    assert.equal(desk.app.pending().length, 0)
+  }
+})
+
+test('24-hour disclosure deadline survives restart and resumes with only shared answers', async (t) => {
+  const turns = []
+  const { live, desk, id } = agentSetup(t, {
+    complete: async (c, k, system, prompt) => {
+      if (c.provider === 'reader') return turns.length === 1 ? 'shared' : 'withheld'
+      if (!system.includes('triage')) return 'review'
+      turns.push(JSON.parse(prompt))
+      return turns.length <= 2
+        ? askBatch([{ type: 'text', prompt: turns.length === 1 ? 'First?' : 'Second?' }], 'text')
+        : proposeInvoice
+    }
+  })
+  await live.evaluate()
+  const [first] = desk.dispatch('trace', { id }).disclosures
+  desk.dispatch('disclose', { id, token: first.token, approve: true })
+  await live.evaluate()
+  const [second] = desk.dispatch('trace', { id }).disclosures
+  const b = live.b
+  const { expires } = b.one('SELECT expires FROM approval_deadlines WHERE event=?', id)
+  assert.equal(b.expireApprovals(expires * 1000 - 1), false)
+  const reopened = new Desktop(desk.app.files.root)
+  try {
+    assert.equal(reopened.app.bus.expireApprovals(expires * 1000), true)
+  } finally {
+    reopened.app.bus.db.close()
+  }
+  assert.throws(() => desk.dispatch('disclose', { id, token: second.token, approve: true }))
+  await live.evaluate()
+  assert.deepEqual(
+    turns[2].history.flat().map((x) => x.answer),
+    ['shared', 'Unknown']
+  )
+  assert.ok(!JSON.stringify(turns[2]).includes('withheld'))
+  const [op] = desk.app.pending()
+  b.run('UPDATE approval_deadlines SET expires=unixepoch() WHERE event=?', id)
+  assert.throws(() => desk.app.review(op.token, true))
+  assert.equal(b.one('SELECT state FROM operations WHERE event=?', id).state, 'rejected')
+  assert.equal(b.one('SELECT * FROM versions WHERE event=?', id), undefined)
+})
+
+test('a timed out proposer turn retries once with the approved answer and unchanged budget', async (t) => {
+  const turns = []
+  const { live, desk, id } = agentSetup(t, {
+    complete: async (c, k, system, prompt) => {
+      if (c.provider === 'reader') return '4417'
+      if (!system.includes('triage')) return 'review'
+      turns.push(JSON.parse(prompt))
+      if (turns.length === 1) return askBatch([{ type: 'text', prompt: 'Reference?' }], 'text')
+      if (turns.length === 2) throw new DOMException('private detail', 'TimeoutError')
+      return proposeInvoice
+    }
+  })
+  await live.evaluate()
+  const [item] = desk.dispatch('trace', { id }).disclosures
+  desk.dispatch('disclose', { id, token: item.token, approve: true })
+  await live.evaluate()
+  assert.equal(turns.length, 3)
+  assert.equal(turns[1].history[0][0].answer, '4417')
+  assert.deepEqual(turns[2], turns[1])
+  assert.equal(desk.app.pending().length, 1)
+  assert.ok(!JSON.stringify(live.b.trace(id)).includes('private detail'))
+})
+
+test('proposer commands stay on one input, inspect scoped files and await versioned approval', async (t) => {
+  const turns = []
+  const { live, id, desk } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (!state.ownerCommand) return finish()
+      const common = { project: '@memory', path: 'demo.md', reason: 'Review the document.' }
+      if (state.ownerCommand === 'create') return { name: 'write', args: { ...common, after: 'Hello' } }
+      if (!state.workspaceResults.length) return { name: 'read', args: common }
+      return { name: 'edit', args: { ...common, before: 'Hello', after: 'Updated' } }
+    }
+  })
+  await live.evaluate()
+  const first = live.command(id, 'create')
+  await live.evaluate()
+  const a = desk.app.pending()[0]
+  assert.equal(a.event, first)
+  assert.equal(desk.app.files.exists('demo.md', '@memory'), false)
+  assert.equal(await live.decision(a.token, true), 'executed')
+  const second = live.command(id, 'revise')
+  await live.evaluate()
+  assert.equal(turns.at(-1).workspaceResults[0].result, 'Hello')
+  assert.equal(turns.at(-1).previousActivity.at(-1).result, 'executed')
+  assert.doesNotMatch(JSON.stringify(turns), /SECRET|private@example/)
+  const trace = desk.dispatch('trace', { id })
+  assert.deepEqual(
+    trace.commands.map((c) => c.event.id),
+    [first, second]
+  )
+  assert.equal(trace.commands[0].version.after, 'Hello')
+  assert.throws(() => live.command(first, 'nested'))
+  desk.dispatch('settings', { key: 'workspaceTools', value: false, base: desk.snapshot().config })
+  assert.equal(await live.decision(desk.app.pending()[0].token, true), 'blocked')
+  assert.equal(desk.app.files.read('demo.md', '@memory'), 'Hello')
+})
+
+test('workspace reads enforce scope, link checks, extra file identity and revocation', async (t) => {
+  const { desk, home, folder } = fixture(t)
+  const app = desk.app
+  const inspect = (name, args) =>
+    inspectWorkspace(app, home, ['@memory', '@extra'], name, { reason: 'check', project: '@memory', ...args })
+  const path = join(folder, 'extra.txt')
+  writeFileSync(path, 'demo extra text')
+  assert.throws(() => grantFile(app.files.path('USER.md', '@memory'), home))
+  const file = grantFile(path, home)
+  app.bus.run('INSERT INTO file_grants VALUES(?,?,?)', file.path, file.dev, file.ino)
+  const extra = { project: '@extra', path: '1-extra.txt' }
+  assert.equal(await inspect('read', extra), 'demo extra text')
+  assert.match(await inspect('ls', { path: '.' }), /USER.md/)
+  assert.match(await inspect('grep', { query: 'assistant' }), /USER.md/)
+  assert.equal(await inspect('find', { query: 'user' }), 'USER.md')
+  await assert.rejects(inspect('read', { project: '@config', path: 'policy.json' }))
+  await assert.rejects(inspect('read', { path: '../config/policy.json' }))
+  symlinkSync(folder, app.files.path('link', '@memory'))
+  assert.throws(() =>
+    app.files.plan(
+      { tool: 'workspace.write', project: '@memory', path: 'link/extra.txt', after: 'changed' },
+      1
+    )
+  )
+  unlinkSync(path)
+  symlinkSync(app.files.path('USER.md', '@memory'), path)
+  await assert.rejects(inspect('read', extra))
+  app.bus.run('DELETE FROM file_grants')
+  await assert.rejects(inspect('read', extra))
+})
+
+test(
+  'sandboxed Bash reads staged files and cannot read or overwrite host data',
+  { skip: process.platform !== 'darwin' },
+  async (t) => {
+    const { desk, home, folder } = fixture(t)
+    const secret = join(folder, 'outside.txt')
+    writeFileSync(secret, 'OUTSIDE')
+    const run = (command) =>
+      inspectWorkspace(desk.app, home, ['@memory'], 'bash', { reason: 'check', project: '@memory', command })
+    const result = await run('cat USER.md | head -1')
+    assert.match(result.output, /assistant/, JSON.stringify(result))
+    assert.equal(result.code, 0)
+    const blocked = await run('cat "' + secret + '"; echo bad > "' + secret + '"; echo bad > USER.md')
+    const server = createServer()
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+    t.after(() => server.close())
+    const network = await run('echo test > /dev/tcp/127.0.0.1/' + server.address().port)
+    assert.notEqual(network.code, 0)
+    assert.doesNotMatch(blocked.output, /OUTSIDE/)
+    assert.notEqual(blocked.code, 0)
+    assert.equal(readFileSync(secret, 'utf8'), 'OUTSIDE')
+    assert.match(desk.app.files.read('USER.md', '@memory'), /assistant/)
+  }
+)
+
+test('an expired external approval cannot dispatch even before the next sweep', async (t) => {
+  const { desk, live, add, watch, folder } = fixture(t, {
+    proposerTurn: async () => ({
+      name: 'folders_create',
+      args: { reason: 'Create folder', connection: id, name: 'expired' }
+    })
+  })
+  const id = add(watch)
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1', workspace: true })
+  await live.chat('Create a folder')
+  const [op] = desk.app.pending()
+  live.b.run('UPDATE approval_deadlines SET expires=unixepoch() WHERE event=?', op.event)
+  await assert.rejects(live.decision(op.token, true), /Invalid approval/)
+  assert.equal(live.b.one('SELECT state FROM operations WHERE event=?', op.event).state, 'rejected')
+  assert.ok(!existsSync(join(folder, 'expired')))
+})
+
+test('repeated proposer timeouts stop with a safe diagnostic', async (t) => {
+  let attempts = 0
+  const { live, id } = agentSetup(t, {
+    proposerTurn: async () => {
+      attempts++
+      throw new DOMException('private detail', 'TimeoutError')
+    }
+  })
+  await live.evaluate()
+  await live.evaluate()
+  assert.equal(attempts, 2)
+  const trace = live.b.trace(id)
+  assert.equal(trace.event.state, 'failed')
+  assert.match(trace.steps.at(-1).outcome, /timed out/)
+  assert.doesNotMatch(JSON.stringify(trace), /private detail/)
+})
+
+test('command answers remember only the matching input and never copy a held disclosure', async (t) => {
+  const seen = []
+  const { live, desk, id } = agentSetup(t, {
+    complete: async () => 'Held private answer',
+    proposerTurn: async (c, k, system, state) => {
+      if (!state.ownerCommand) return askBatch([{ type: 'text', prompt: 'What happened?' }], 'text')
+      seen.push(structuredClone(state))
+      return {
+        name: 'reply',
+        args: { message: 'The source is awaiting review.', reason: 'Answer the question.' }
+      }
+    }
+  })
+  await live.evaluate()
+  assert.equal(desk.dispatch('trace', { id }).disclosures[0].excerpt, 'Held private answer')
+  const command = live.command(id, 'What is pending?')
+  await live.evaluate()
+  assert.equal(live.b.trace(command).steps.at(-1).reply, 'The source is awaiting review.')
+  assert.doesNotMatch(JSON.stringify(seen), /Held private answer|SECRET|private@example/)
+  assert.equal(live.b.trace(id).event.state, 'disclosure')
+  assert.equal(desk.app.pending().length, 0)
+})
+
+test('Proposer output drafts require a decision even on Allow and recheck the destination', async (t) => {
+  let destination
+  const { live, desk, id, add, watch, folder } = agentSetup(t, {
+    proposerTurn: async () => ({
+      name: 'files_create',
+      args: { connection: destination, name: 'draft.txt', body: 'draft', reason: 'Save the draft.' }
+    })
+  })
+  destination = add({ ...watch, 'files.create': 'allow' })
+  await live.evaluate()
+  const [request] = desk.app.pending()
+  assert.equal(request.event, id)
+  assert.equal(existsSync(join(folder, 'draft.txt')), false)
+  add({ ...live.find(destination), 'files.create': 'off' })
+  assert.equal(await live.decision(request.token, true), 'blocked')
+  assert.equal(existsSync(join(folder, 'draft.txt')), false)
+})
+
+test('workspace tool switches exclude unavailable calls and reject fabricated writes', async (t) => {
+  for (const name of ['write', 'edit', 'bash', 'read', 'grep', 'ls', 'find']) {
+    const { live, desk, id } = agentSetup(t, {
+      proposerTurn: async (c, k, s, state, tools) => {
+        return {
+          name,
+          args: { project: '@memory', path: 'demo.md', after: 'forged', reason: 'Disabled tool' }
+        }
+      }
+    })
+    desk.dispatch('settings', { key: 'workspaceTools', value: false, base: desk.snapshot().config })
+    await live.evaluate()
+    const trace = live.b.trace(id)
+    assert.ok(!trace.steps.find((s) => s.proposerRequest).tools.includes(name))
+    assert.equal(trace.event.state, 'failed')
+    assert.equal(desk.app.pending().length, 0)
+  }
+})
+
+test('workspace inspection permissions control both model offers and host dispatch independently', async (t) => {
+  const { desk, live, home, id } = agentSetup(t, { proposerTurn: async () => finish() })
+  const set = (key, value) => desk.dispatch('settings', { key, value, base: desk.snapshot().config })
+  const checks = [
+    ['read', 'workspaceRead', { path: 'USER.md' }],
+    ['ls', 'workspaceLs', { path: '.' }],
+    ['find', 'workspaceFind', { query: 'USER' }],
+    ['grep', 'workspaceGrep', { query: 'assistant' }],
+    ['bash', 'workspaceBash', { command: 'echo allowed' }]
+  ]
+  await live.evaluate()
+  for (const [name, key, args] of checks) {
+    set(key, 'off')
+    const command = live.command(id, 'Check tools')
+    await live.evaluate()
+    const tools = live.b.trace(command).steps.find((s) => s.proposerRequest).tools
+    for (const [other] of checks)
+      assert.equal(
+        tools.includes(other),
+        other !== name && (other !== 'bash' || process.platform === 'darwin')
+      )
+    assert.ok(tools.includes('edit') && tools.includes('write'))
+    await assert.rejects(
+      inspectWorkspace(desk.app, home, ['@memory'], name, { ...args, project: '@memory', reason: 'check' })
+    )
+    set(key, true)
+  }
+})
+
+test('shared polling uses the longest legacy interval until saved and applies to new sources', async (t) => {
+  const { desk, live, add, watch } = fixture(t)
+  const set = (value) =>
+    desk.dispatch('settings', { key: 'watcherInterval', value, base: desk.snapshot().config })
+  const a = add(watch)
+  const b = add(watch)
+  const config = desk.app.files.read('connections.json', '@config')
+  const legacy = JSON.parse(config).map((c, i) => ({ ...c, interval: i === 0 ? 15 : 90 }))
+  desk.app.save('@config', 'connections.json', config, JSON.stringify(legacy))
+  assert.equal(desk.app.options().watcherInterval, 90)
+  const calls = []
+  live.sync = async (id) => calls.push(id)
+  const age = (id) =>
+    live.b.run("INSERT OR REPLACE INTO sources VALUES(?, '', 'null', ?, '')", id, Date.now() - 40000)
+  age(a)
+  age(b)
+  await live.background()
+  assert.deepEqual(calls, [])
+  for (const value of [4, 5.5, 86401, '60']) assert.throws(() => set(value), /Invalid setting/)
+  set(30)
+  assert.equal(desk.app.files.read('connections.json', '@config'), JSON.stringify(legacy))
+  const c = add({ ...watch, interval: 86400 })
+  assert.equal(live.find(c).interval, undefined)
+  age(c)
+  const calendar = add({ type: 'calendar', url: 'https://test.example/calendar/' })
+  age(calendar)
+  await live.background()
+  assert.deepEqual(calls, [a, b, c])
+  assert.equal(desk.app.options().calendarInterval, 60)
+  assert.equal(desk.app.options().mailInterval, 60)
+})
+
+test('iCal feed connections are read-only, credential-free and offer no outputs', async (t) => {
+  const kinds = []
+  const { live, desk, add } = fixture(t, {
+    poll: async (c) => {
+      kinds.push(c.kind)
+      return { records: [], cursor: {} }
+    }
+  })
+  const id = add({
+    type: 'calendar',
+    kind: 'ical',
+    name: 'Team feed',
+    description: '',
+    url: 'webcal://example.test/team.ics',
+    user: 'ignored'
+  })
+  const c = live.find(id)
+  assert.equal(c.url, 'https://example.test/team.ics')
+  assert.equal(c.user, '')
+  assert.equal(c['calendar.create'], 'off')
+  assert.equal(c.credential, undefined)
+  assert.ok(!capabilities(desk.app).some((tool) => tool.connection === id))
+  await assert.rejects(
+    live.proposeOutput(
+      id,
+      {
+        tool: 'calendar.create',
+        title: 'Meeting',
+        start: '2027-01-02T13:00:00.000Z',
+        end: '2027-01-02T14:00:00.000Z'
+      },
+      null,
+      true
+    ),
+    /Output is off for this connection/
+  )
+  await live.sync(id)
+  assert.deepEqual(kinds, ['ical'])
+  // CalDAV stays the default and keeps its create output.
+  const dav = add({ type: 'calendar', url: 'https://example.test/calendars/me/' })
+  assert.equal(live.find(dav).kind, 'caldav')
+  assert.equal(live.find(dav)['calendar.create'], 'ask')
+  assert.ok(capabilities(desk.app).some((tool) => tool.connection === dav && tool.tool === 'calendar.create'))
+})
+
+test('model timeout applies on the next request without invalidating a paused interview', async (t) => {
+  const minutes = []
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (model, key, system, state) => {
+      minutes.push(model.modelTimeoutMinutes)
+      return state.history.length
+        ? finish()
+        : askBatch([{ type: 'text', field: 'note', prompt: 'Full note?' }], 'text')
+    }
+  })
+  const set = (value) =>
+    desk.dispatch('settings', { key: 'modelTimeoutMinutes', value, base: desk.snapshot().config })
+  await live.evaluate()
+  const [item] = desk.dispatch('trace', { id }).disclosures
+  for (const invalid of [0, -1, 1.5, 1441, '20']) assert.throws(() => set(invalid), /Invalid setting/)
+  set(35)
+  desk.dispatch('disclose', { id, token: item.token, approve: false })
+  await live.evaluate()
+  assert.deepEqual(minutes, [20, 35])
+  assert.equal(live.b.trace(id).event.state, 'no_action_needed')
+  assert.ok(live.list().every((c) => !Object.hasOwn(c, 'modelTimeoutMinutes')))
+})
+
+test('Workspace shows the approved Bash command and its captured output', async (t) => {
+  const command = 'echo file1; echo file2 >&2; exit 3'
+  const { desk, live, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) =>
+      state.workspaceResults.length
+        ? finish()
+        : { name: 'bash', args: { project: '@memory', command, reason: 'Check' } }
+  })
+  desk.dispatch('sandbox', { enabled: false })
+  desk.dispatch('settings', { key: 'workspaceBash', value: 'ask', base: desk.snapshot().config })
+  await live.evaluate()
+  const workspace = () => timeline(live.b.trace(id)).filter((row) => row.role === 'Workspace')
+  assert.deepEqual(workspace(), [])
+  await live.decision(desk.snapshot().pending[0].token, true)
+  const row = workspace().at(-1)
+  assert.equal(row.label, command + ' · Bash exit 3')
+  assert.equal(row.data.bash.command, command)
+  assert.deepEqual(row.data.bash.output.trim().split('\n').sort(), ['file1', 'file2'])
+})
+
+test('Ask pauses a read and resumes exactly once with the approved result', async (t) => {
+  const seen = []
+  const { desk, live, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      seen.push(state.workspaceResults[0]?.result)
+      return state.workspaceResults.length
+        ? finish()
+        : { name: 'read', args: { project: '@memory', path: 'USER.md', reason: 'Check' } }
+    }
+  })
+  desk.dispatch('settings', { key: 'workspaceRead', value: 'ask', base: desk.snapshot().config })
+  await live.evaluate()
+  const [op] = desk.snapshot().pending
+  assert.deepEqual(seen, [undefined])
+  assert.equal(op.call.tool, 'read')
+  await live.decision(op.token, true)
+  assert.match(seen[1], /assistant/)
+  assert.equal(live.b.trace(id).event.state, 'no_action_needed')
+  await assert.rejects(live.decision(op.token, true), /invalid approval/i)
+  live.command(id, 'Read again')
+  await live.evaluate()
+  const [next] = desk.snapshot().pending
+  desk.dispatch('settings', { key: 'workspaceRead', value: 'off', base: desk.snapshot().config })
+  await live.decision(next.token, true)
+  assert.equal(seen.length, 3)
+})
+test('Sandbox off permits direct file access and host Bash without overriding tool modes', async (t) => {
+  const { home, folder, desk } = fixture(t)
+  const path = join(folder, 'outside.txt')
+  const inspect = (name, args) =>
+    inspectWorkspace(desk.app, home, ['@memory'], name, { project: '@memory', reason: 'check', ...args })
+  writeFileSync(path, 'original')
+  assert.equal(desk.app.options().sandbox, true)
+  await assert.rejects(inspect('read', { path }))
+  desk.dispatch('sandbox', { enabled: false })
+  assert.equal(await inspect('read', { path }), 'original')
+  assert.match(await inspect('ls', { path: folder }), /outside.txt/)
+  assert.match(await inspect('grep', { path: folder, query: 'original' }), /outside.txt/)
+  assert.match(await inspect('find', { path: folder, query: 'outside' }), /outside.txt/)
+  const command = "printf changed > '" + path + "'"
+  assert.equal((await inspect('bash', { command })).code, 0)
+  assert.equal(readFileSync(path, 'utf8'), 'changed')
+  desk.dispatch('settings', { key: 'workspaceBash', value: 'off', base: desk.snapshot().config })
+  await assert.rejects(inspect('bash', { command }))
+  desk.dispatch('sandbox', { enabled: true })
+  await assert.rejects(inspect('read', { path }))
+})
+test('Host writes respect Ask, isolation changes and explicit Allow', async (t) => {
+  let path
+  const { desk, live, folder, id } = agentSetup(t, {
+    proposerTurn: async () => ({
+      name: 'write',
+      args: { project: '@memory', path, after: 'written', reason: 'test' }
+    })
+  })
+  path = join(folder, 'new.txt')
+  desk.dispatch('sandbox', { enabled: false })
+  await live.evaluate()
+  const [op] = desk.snapshot().pending
+  assert.equal(existsSync(path), false)
+  desk.dispatch('sandbox', { enabled: true })
+  assert.equal(await live.decision(op.token, true), 'blocked')
+  assert.equal(existsSync(path), false)
+  desk.dispatch('sandbox', { enabled: false })
+  desk.dispatch('settings', { key: 'workspace.write', value: 'allow', base: desk.snapshot().config })
+  live.command(id, 'Write file')
+  await live.evaluate()
+  assert.equal(readFileSync(path, 'utf8'), 'written')
+})
+
+test('Dreamer queues all five model turns in order and carries each reply into the next', async (t) => {
+  const turns = []
+  const { live, desk, add } = fixture(t, {
+    complete: async (c, key, system, input) => {
+      turns.push(JSON.parse(input))
+      return { name: 'reply', args: { reason: 'Reviewed', message: 'reply ' + turns.length } }
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  desk.dispatch('settings', { key: 'dreamUserLimit', value: 4, base: desk.snapshot().config })
+  const jobs = desk.snapshot().schedules
+  for (const job of jobs)
+    desk.dispatch('schedule', { name: job.name, enabled: true, base: desk.snapshot().scheduleBase })
+  desk.dispatch('dreams')
+  assert.equal(desk.snapshot().events.filter((e) => e.topic === 'dream.run' && e.state === 'agent').length, 5)
+  await live.evaluate()
+  assert.deepEqual(
+    turns.map((turn) => turn.description),
+    jobs.map((job) => job.description)
+  )
+  assert.deepEqual(
+    turns.map((turn) => turn.previousActivity.at(-1)?.reply || ''),
+    ['', 'reply 1', 'reply 2', 'reply 3', 'reply 4']
+  )
+  assert.equal(turns[0].markdown['USER.md'], desk.app.files.read('USER.md', '@memory'))
+  desk.dispatch('dreams')
+  await live.evaluate()
+  assert.deepEqual(turns[5].previousActivity, [])
+  const last = desk.snapshot().events.find((e) => e.topic === 'dream.run')
+  const chat = desk.dispatch('trace', { id: last.id, chat: true })
+  assert.equal(chat.earlier.length, 4)
+  const first = chat.earlier[0].event.id
+  assert.ok(desk.dispatch('trace', { id: first, chat: true }).earlier.some((t) => t.event.id === last.id))
+  assert.ok(chat.earlier.every((t) => JSON.parse(t.event.metadata).runId === last.metadata.runId))
+})
+
+test('owner can retry a failed review once without feeding rejected arguments back', async (t) => {
+  let turns = 0
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, s, state) => {
+      assert.doesNotMatch(JSON.stringify(state), /private draft/)
+      if (++turns === 1) return { name: 'no_action_needed', args: { reason: 'Done', body: 'private draft' } }
+      return finish()
+    }
+  })
+  await live.evaluate()
+  const trace = () => desk.dispatch('trace', { id })
+  const retry = () => desk.dispatch('retryReview', { id })
+  assert.equal(trace().canRetry, true)
+  assert.equal(trace().failures[0].message, 'Unexpected arguments')
+  assert.equal(trace().failures[0].calls[0].name, 'no_action_needed')
+  assert.match(trace().failures[0].calls[0].args, /private draft/)
+  assert.doesNotMatch(JSON.stringify(live.b.trace(id)), /private draft/)
+  retry()
+  assert.throws(retry, /cannot be retried/)
+  await live.evaluate()
+  assert.equal(trace().event.state, 'no_action_needed')
+  assert.equal(trace().failures.length, 1)
+  assert.equal(turns, 2)
+  assert.throws(retry, /cannot be retried/)
+})
+
+test('legacy review failures require retained input and no existing operation', async (t) => {
+  const { live, desk, id } = agentSetup(t, { proposerTurn: async () => finish() })
+  const b = live.b
+  b.run("UPDATE events SET state='failed' WHERE id=?", id)
+  const retry = () => desk.dispatch('retryReview', { id })
+  assert.throws(retry, /cannot be retried/)
+  b.log(id, {
+    actor: 'proposer',
+    outcome: 'Review failed. Check model connectivity and support for function calls.'
+  })
+  assert.equal(desk.dispatch('trace', { id }).canRetry, true)
+  b.run("INSERT INTO operations VALUES('prior',?,'proposer','{}','uncertain',0)", id)
+  assert.throws(retry, /cannot be retried/)
+  b.run('DELETE FROM operations WHERE event=?', id)
+  b.run('DELETE FROM quarantine WHERE event=?', id)
+  assert.throws(retry, /cannot be retried/)
+})
+
+test('proposer sender disclosure follows exact contact and domain grants on every turn', async (t) => {
+  const inputs = []
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, key, system, state) => {
+      inputs.push(state.input)
+      return finish()
+    }
+  })
+  desk.dispatch('contact', { action: 'add', value: 'example.test' })
+  await live.evaluate()
+  assert.equal(live.b.trace(id).steps.find((s) => s.proposerRequest).inputMessage, inputs[0])
+  assert.match(inputs[0], /[a-f0-9]{32}@example\.test/)
+  assert.doesNotMatch(inputs[0], /private/)
+  const receive = async (from) => {
+    desk.dispatch('email', { from, body: 'invoice' })
+    await live.evaluate()
+    return inputs.at(-1)
+  }
+  assert.match(await receive('private@sub.example.test'), /hidden@hidden/)
+  desk.dispatch('contact', { action: 'add', value: 'private@EXAMPLE.TEST' })
+  assert.match(await receive('private@example.test'), /private@example\.test/)
+  desk.dispatch('contact', { action: 'remove', value: 'private@example.test' })
+  assert.doesNotMatch(await receive('private@example.test'), /private/)
+  desk.dispatch('contact', { action: 'remove', value: 'example.test' })
+  assert.match(await receive('private@example.test'), /hidden@hidden/)
+})
+
+test('scheduled chats share checked tools, skip readers and isolate fresh runs', async (t) => {
+  const turns = []
+  const { desk, live, add } = fixture(t, {
+    proposerTurn: async (c, k, system, state, tools) => {
+      turns.push({ state, names: tools.map((t) => t.function.name) })
+      return state.ownerCommand
+        ? { name: 'add_note', args: { project: '@memory', title: 'Check prices', reason: 'Requested' } }
+        : { name: 'reply', args: { message: 'Run complete', reason: 'Checked' } }
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  const save = (job) => desk.dispatch('job', { ...job, base: desk.snapshot().jobBase })
+  save({
+    title: 'Inspect project',
+    time: '09:00',
+    date: '2027-01-01',
+    repeat: 'daily',
+    timeZone: 'UTC',
+    enabled: true,
+    target: '@memory'
+  })
+  const run = async (day) => {
+    desk.schedule(new Date('2027-01-0' + day + 'T09:00:00Z'))
+    await live.evaluate()
+    return desk.snapshot().events.find((e) => e.topic === 'task.due').id
+  }
+  const first = await run(1)
+  assert.equal(turns.length, 1)
+  for (const name of ['read', 'write', 'reply', 'schedule', 'create_task', 'memory_note'])
+    assert.ok(turns[0].names.includes(name), name)
+  for (const name of ['ask', 'disclosure', 'safetype', 'systemone']) assert.ok(!turns[0].names.includes(name))
+  live.command(first, 'Save a note')
+  await live.evaluate()
+  const [op] = desk.app.pending()
+  assert.equal(op.call.tool, 'projects.add_note')
+  const second = await run(2)
+  assert.equal(turns.at(-1).state.previousActivity.length, 2)
+  assert.equal(desk.dispatch('trace', { id: second, chat: true }).earlier[0].commands.length, 1)
+  save({ ...desk.snapshot().jobs[0], newChat: true })
+  assert.equal(await live.decision(op.token, true), 'blocked')
+  await run(3)
+  const fourth = await run(4)
+  assert.deepEqual(turns.at(-1).state.previousActivity, [])
+  assert.deepEqual(desk.dispatch('trace', { id: fourth, chat: true }).earlier, [])
+})
+
+test('PA proposes full schedule options for memory through approval', async (t) => {
+  const job = {
+    title: 'Check notes',
+    target: '@memory',
+    time: '09:00',
+    date: '2027-03-01',
+    repeat: 'weekly',
+    days: [1, 3],
+    endDate: '2027-04-30',
+    timeZone: 'Europe/London',
+    newChat: true
+  }
+  const { desk, live, add } = fixture(t, {
+    proposerTurn: async () => ({ name: 'schedule', args: { reason: 'Please review', ...job } })
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  await live.chat('Schedule a new chat every Monday and Wednesday')
+  const [op] = desk.app.pending()
+  assert.equal(op.call.tool, 'schedules.create')
+  assert.equal(desk.app.review(op.token, true), 'executed')
+  const { id, enabled, ...saved } = desk.snapshot().jobs[0]
+  assert.deepEqual(saved, job)
+})
+
+test('Dreamer inspection resumes through approval, without an input reader', async (t) => {
+  const turns = []
+  const { desk, live, add } = fixture(t, {
+    proposerTurn: async (c, k, system, state, tools) => {
+      turns.push(tools.map((t) => t.function.name))
+      if (state.ownerCommand)
+        return { name: 'write', args: { project: '@memory', path: 'USER.md', after: 'Tea', reason: 'test' } }
+      if (!state.workspaceResults.length)
+        return { name: 'read', args: { project: '@memory', path: 'SOUL.md', reason: 'Check voice' } }
+      return { name: 'reply', args: { message: 'Checked', reason: 'Done' } }
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  desk.dispatch('settings', { key: 'workspaceRead', value: 'ask', base: desk.snapshot().config })
+  desk.dispatch('dream', { name: 'anticipation' })
+  await live.evaluate()
+  const [op] = desk.app.pending()
+  assert.equal(op.call.tool, 'read')
+  assert.ok(!turns[0].includes('safetype'))
+  await live.decision(op.token, true)
+  assert.equal(turns.length, 2)
+  const steps = live.b.trace(op.event).steps
+  assert.ok(steps.some((s) => s.toolCall?.name === 'read'))
+  assert.ok(steps.some((s) => s.reply === 'Checked'))
+  const id = live.command(op.event, 'Update the profile')
+  await live.evaluate()
+  assert.equal(live.b.trace(id).event.state, 'done')
+  assert.equal(desk.app.files.read('USER.md', '@memory'), 'Tea')
+  assert.equal(desk.app.pending().length, 0)
+})
+
+test('PA input search returns IDs and checked flight times, never raw mail or guessed inputs', async (t) => {
+  const time = '2027-06-14T08:30:00+01:00'
+  const turns = [],
+    reads = []
+  let guess = false
+  const { live, desk, add } = fixture(t, {
+    complete: async (c, k, system, prompt) => {
+      reads.push(JSON.parse(prompt).text)
+      return JSON.stringify([time])
+    },
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (!state.inputSearch.length)
+        return { name: 'search_inputs', args: { query: 'flight', reason: 'Find booking' } }
+      if (!state.history.length)
+        return {
+          name: 'safetype',
+          args: {
+            inputId: guess ? other : flight,
+            reason: 'Departure',
+            questions: [{ type: 'datetime', prompt: 'When?' }]
+          }
+        }
+      return { name: 'reply', args: { message: state.history[0][0].answer, reason: 'Checked' } }
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  add({ type: 'model', provider: 'reader', url: 'https://reader.test/v1', model: 'reader' })
+  const flight = desk.app.receive({ id: 'a', from: 'secret@example.test', body: 'SECRET flight ' + time })
+  const other = desk.app.receive({ id: 'b', from: 'secret@example.test', body: 'SECRET football' })
+  const id = await live.chat('When do I fly?')
+  assert.deepEqual(turns[1].inputSearch[0].matches, [{ id: flight }])
+  assert.equal(live.b.trace(id).steps.at(-1).reply, time)
+  guess = true
+  await live.chat('What about next week?')
+  assert.deepEqual(reads, ['SECRET flight ' + time])
+  assert.doesNotMatch(JSON.stringify(turns), /secret/i)
+})
+
+test('PA input search pauses for text and only reuses summaries with separate consent', async (t) => {
+  for (const reuse of [false, true]) {
+    const turns = []
+    const { live, desk, add } = fixture(t, {
+      complete: async (c) => (c.provider === 'reader' ? 'Cup final on Tuesday' : 'football'),
+      proposerTurn: async (c, k, system, state) => {
+        if (state.worker !== 'chat.received') return finish()
+        turns.push(structuredClone(state))
+        if (!state.inputSearch.length)
+          return { name: 'search_inputs', args: { query: 'related to football', reason: 'Review events' } }
+        if (!state.history.length && state.input === 'Find games')
+          return {
+            name: 'ask',
+            args: { inputId: source, question: 'Summarise the game details.' }
+          }
+        return { name: 'reply', args: { message: 'Done', reason: 'Checked' } }
+      }
+    })
+    add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+    add({ type: 'model', provider: 'reader', url: 'https://reader.test/v1', model: 'reader' })
+    const source = desk.app.receive({ id: 'a', from: 'secret@example.test', body: 'SECRET soccer' })
+    const id = await live.chat('Find games')
+    const [item] = desk.dispatch('trace', { id }).disclosures
+    assert.equal(item.inputId, source)
+    assert.doesNotMatch(JSON.stringify(turns), /Cup final|SECRET/)
+    desk.dispatch('disclose', { id, token: item.token, approve: true, reuse })
+    await live.evaluate()
+    assert.equal(turns.at(-1).history[0][0].answer, 'Cup final on Tuesday')
+    await live.chat('Search again')
+    assert.equal(turns.at(-1).inputSearch[0].matches[0].summary, reuse ? 'Cup final on Tuesday' : undefined)
+    assert.doesNotMatch(JSON.stringify(turns), /SECRET/)
+  }
+})
+
+test('Dreamer and scheduled work search file changes and ask Jev by match ID', async (t) => {
+  const turns = [],
+    reads = []
+  const { desk, live, add, watch } = fixture(t, {
+    complete: async () => 'football',
+    jevBatch: async (c, k, data) => {
+      reads.push(data.untrusted)
+      return { q0: { choice: 'Match' } }
+    },
+    proposerTurn: async (c, k, system, state, tools) => {
+      if (!state.worker) return finish()
+      turns.push(state)
+      if (!state.inputSearch.length)
+        return { name: 'search_inputs', args: { query: 'football', reason: 'Check for matches' } }
+      if (!state.history.length)
+        return {
+          name: 'systemone',
+          args: {
+            inputId: source,
+            state: 'Sport',
+            reason: 'Check event',
+            questions: [{ type: 'choice', prompt: 'What event?', options: ['Match', 'Training'] }]
+          }
+        }
+      return finish()
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  add({ type: 'model', provider: 'reader-jev', url: 'https://reader.test/v1', model: 'reader' })
+  const conn = live.find(add(watch))
+  const source = desk.app.ingest(
+    conn,
+    { path: 'SECRET.md', body: 'SECRET', content: 'Football match', change: 'added' },
+    false
+  )
+  desk.app.drain()
+  desk.dispatch('dream', { name: 'anticipation' })
+  desk.dispatch('job', {
+    title: 'Find games',
+    time: '09:00',
+    date: '2027-01-01',
+    repeat: 'daily',
+    timeZone: 'UTC',
+    enabled: true,
+    target: '@memory',
+    base: desk.snapshot().jobBase
+  })
+  desk.schedule(new Date('2027-01-01T09:00:00Z'))
+  await live.evaluate()
+  assert.deepEqual(
+    new Set(turns.filter((x) => x.history[0]?.[0].answer === 'Match').map((x) => x.worker)),
+    new Set(['dream.run', 'task.due'])
+  )
+  assert.ok(reads.length >= 2 && reads.every((x) => x.path === 'SECRET.md'))
+  assert.doesNotMatch(JSON.stringify(turns), /SECRET/)
+})
+
+test('input search drops disabled and expired calendar sources and rechecks before dispatch', async (t) => {
+  const { inputSearch } = await import('../src/input-search.js')
+  const { desk, live, add } = fixture(t)
+  const cal = add({ type: 'calendar', url: 'https://example.test/calendar/' })
+  const config = live.find(cal)
+  const source = desk.app.ingest(config, { key: 'game', body: 'Football SECRET', change: 'added' }, false)
+  live.b.run("UPDATE events SET state='done' WHERE id=?", source)
+  const start = () => inputSearch(desk.app, desk.app.chat('Check football'), {})
+  const query = { query: 'football', reason: 'Find games' }
+  const first = start()
+  first.search(query)
+  assert.deepEqual(first.results[0].matches, [{ id: source }])
+  add({ ...config, enabled: false })
+  assert.throws(() => first.read(source), /unavailable/)
+  const next = start()
+  next.search(query)
+  assert.deepEqual(next.results[0].matches, [])
+  add(config)
+  assert.equal(first.read(source), 'Football SECRET')
+  desk.dispatch('settings', { key: 'eventDays', value: 1, base: desk.snapshot().config })
+  desk.cleanup(new Date(Date.now() + 3 * 86400000))
+  assert.throws(() => first.read(source), /unavailable/)
+  const last = start()
+  last.search(query)
+  assert.deepEqual(last.results[0].matches, [])
+})
+
+test('a rejected systemone question can be corrected without spending a reader round', async (t) => {
+  const turns = [],
+    batches = []
+  const { live, id } = agentSetup(
+    t,
+    {
+      proposerTurn: async (c, k, system, state) => {
+        turns.push(structuredClone(state))
+        if (turns.length === 1) return askBatch([{ type: 'text', prompt: 'REJECTED' }], 'systemone')
+        if (turns.length === 2) return askBatch([{ type: 'noul', prompt: 'Is payment due?' }], 'systemone')
+        return finish()
+      },
+      jevBatch: async (c, k, state, specs) => {
+        batches.push(specs)
+        return { q0: { noul: 0.9 } }
+      }
+    },
+    'reader-jev'
+  )
+  await live.evaluate()
+  assert.equal(batches.length, 1)
+  assert.equal(turns.length, 3)
+  assert.match(turns[1].readerValidationError, /systemone.*noul.*ask tool/)
+  assert.equal(turns[1].roundsLeft, turns[0].roundsLeft)
+  assert.equal(turns[2].readerValidationError, undefined)
+  assert.equal(turns[2].calls.length, 1)
+  assert.doesNotMatch(JSON.stringify(turns), /REJECTED|SECRET/)
+  assert.equal(live.b.trace(id).event.state, 'no_action_needed')
+})
+
+test('blank ask questions get one correction and repeated invalid calls fail closed', async (t) => {
+  const turns = []
+  const { live, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      return { name: 'ask', args: { question: '   ' } }
+    }
+  })
+  await live.evaluate()
+  assert.equal(turns.length, 2)
+  assert.match(turns[1].readerValidationError, /nonempty.*question/)
+  assert.equal(live.b.trace(id).event.state, 'failed')
+})
+
+test('missing Jev state after an answer gets a usable example without replaying rejected arguments', async (t) => {
+  const turns = []
+  const { live, id } = agentSetup(
+    t,
+    {
+      proposerTurn: async (c, k, system, state) => {
+        turns.push(structuredClone(state))
+        if (turns.length === 1)
+          return askBatch([{ type: 'noul', prompt: 'Is there a request?' }], 'systemone')
+        if (turns.length === 2)
+          return {
+            name: 'systemone',
+            args: {
+              reason: 'REJECTED',
+              questions: [{ type: 'choice', prompt: 'Which?', options: ['A', 'B'] }]
+            }
+          }
+        if (turns.length === 3)
+          return {
+            name: 'systemone',
+            args: JSON.parse(
+              state.readerValidationError
+                .split('Example arguments: ')[1]
+                .split(' Submit one corrected call.')[0]
+            )
+          }
+        return finish()
+      },
+      jevBatch: async (c, k, state, specs) =>
+        specs.q0.type === 'noul' ? { q0: { noul: 0.5 } } : { q0: { choice: 'Action request' } }
+    },
+    'reader-jev'
+  )
+  await live.evaluate()
+  assert.equal(turns[2].history.length, 1)
+  assert.match(turns[2].readerValidationError, /Include "state".*inputId/)
+  assert.doesNotMatch(JSON.stringify(turns), /REJECTED|SECRET/)
+  assert.equal(turns[3].history.length, 2)
+  assert.equal(live.b.trace(id).event.state, 'no_action_needed')
+})
+
+test('chat uses native tools and gates the captured sender for the chosen fish email', async (t) => {
+  for (const approve of [true, false]) {
+    const turns = []
+    const { live, desk, add } = fixture(t, {
+      complete: async (c, k, system, prompt) => JSON.parse(prompt).sender ?? 'fish',
+      proposerTurn: async (c, k, system, state, tools) => {
+        if (state.worker !== 'chat.received') return finish()
+        turns.push({ state: structuredClone(state), names: tools.map((t) => t.function.name) })
+        if (!state.inputSearch.length)
+          return { name: 'search_inputs', args: { query: 'ordering fish', reason: 'Find order' } }
+        if (!state.history.length)
+          return {
+            name: 'ask',
+            args: { inputId: source, question: 'Who sent the message?' }
+          }
+        return { name: 'reply', args: { reason: 'Checked', message: state.history[0][0].answer } }
+      }
+    })
+    add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+    const source = desk.app.receive({
+      id: 'fish',
+      from: 'supplier@example.test',
+      body: 'Ordering fish PRIVATE'
+    })
+    const id = await live.chat('Who sent me the email about ordering fish?')
+    const [item] = desk.dispatch('trace', { id }).disclosures
+    assert.equal(item.excerpt, 'supplier@example.test')
+    assert.equal(item.inputId, source)
+    assert.doesNotMatch(JSON.stringify(turns), /supplier|PRIVATE/)
+    for (const name of ['grep', 'edit', 'write', 'create_task', 'memory_note', 'reply', 'search_inputs'])
+      assert.ok(turns[0].names.includes(name), name)
+    assert.ok(!turns[0].names.includes('ask'))
+    assert.ok(turns[1].names.includes('ask'))
+    desk.dispatch('disclose', { id, token: item.token, approve })
+    await live.evaluate()
+    assert.equal(live.b.trace(id).steps.at(-1).reply, approve ? 'supplier@example.test' : 'Unknown')
+    if (!approve) assert.doesNotMatch(JSON.stringify(turns), /supplier/)
+  }
+})
+
+test('chat corrects one malformed tool response without replaying private output', async (t) => {
+  let attempts = 0
+  const { live, add } = fixture(t, {
+    proposerTurn: async (c, k, system, state) => {
+      attempts++
+      if (!state.readerValidationError)
+        throw Object.assign(Error('Expected one offered proposer tool'), {
+          reviewCalls: [{ args: 'PRIVATE' }]
+        })
+      assert.doesNotMatch(JSON.stringify(state), /PRIVATE/)
+      return { name: 'reply', args: { reason: 'Answer', message: 'Ready' } }
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  const id = await live.chat('Hello')
+  assert.equal(attempts, 2)
+  const steps = live.b.trace(id).steps
+  assert.equal(steps.at(-1).reply, 'Ready')
+  assert.doesNotMatch(JSON.stringify(steps), /PRIVATE/)
+})
+
+test('Dreamer maintenance is limited to two exact profiles and checks the complete result', async (t) => {
+  let action, request
+  const { live, desk, add } = fixture(t, {
+    proposerTurn: async (c, key, system, state) => {
+      request = state
+      return action
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  const change = (key, value) => desk.dispatch('settings', { key, value, base: desk.snapshot().config })
+  change('dreamUserLimit', 4)
+  change('dreamMemoryLimit', 6)
+  const run = async (path, after, before) => {
+    action = {
+      name: before ? 'edit' : 'write',
+      args: { project: '@memory', path, after, ...(before && { before }), reason: 'Consolidate' }
+    }
+    desk.dispatch('dream', { name: 'anticipation' })
+    await live.evaluate()
+    return desk.snapshot().events.find((e) => e.topic === 'dream.run')
+  }
+  const read = (path) => desk.app.files.read(path, '@memory')
+  const first = await run('USER.md', 'abcd')
+  assert.equal(first.action, 'executed')
+  assert.equal(first.steps.find((s) => s.proposerRequest).inputMessage, request.input)
+  assert.equal(request.characterLimits['USER.md'], 4)
+  assert.equal(request.characterLimits['SOUL.md'], 6)
+  assert.equal((await run('USER.md', 'xy', 'a')).state, 'failed')
+  assert.equal(read('USER.md'), 'abcd')
+  assert.equal((await run('USER.md', 'z', 'a')).action, 'executed')
+  assert.equal(read('USER.md'), 'zbcd')
+  assert.equal((await run('MEMORY.md', '123456')).action, 'executed')
+  assert.equal((await run('MEMORY.md', '1234567')).state, 'failed')
+  assert.equal(read('MEMORY.md'), '123456')
+  for (const file of ['SOUL.md', 'AGENT.md']) {
+    assert.equal((await run(file, '1234567')).state, 'failed')
+    assert.equal((await run(file, 'short')).action, 'pending')
+  }
+  const [pending] = desk.app.pending()
+  change('dreamMemoryLimit', 4)
+  await live.decision(pending.token, true)
+  assert.notEqual(read(pending.call.path), 'short')
+  change('workspace.write', 'allow')
+  assert.equal((await run('SOUL.md', 'calm')).action, 'executed')
+  change('memory.maintain', 'ask')
+  assert.equal((await run('USER.md', 'tea')).action, 'pending')
+  change('memory.maintain', 'off')
+  assert.equal((await run('USER.md', 'milk')).state, 'failed')
+  assert.equal(read('USER.md'), 'zbcd')
+})
+
+test('Dreamer avoids recursive prioritisation and preserves concurrent owner edits', async (t) => {
+  let concurrent = false
+  const { live, desk, add } = fixture(t, {
+    proposerTurn: async (c, key, system, state) => {
+      if (concurrent) desk.app.save('@memory', 'USER.md', state.markdown['USER.md'], 'Owner edit')
+      return { name: 'write', args: { project: '@memory', path: 'USER.md', after: 'Tea', reason: 'Profile' } }
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  const schedule = (enabled) =>
+    desk.dispatch('schedule', { name: 'prioritisation', enabled, base: desk.snapshot().scheduleBase })
+  schedule(true)
+  desk.dispatch('dream', { name: 'prioritisation' })
+  await live.evaluate()
+  assert.equal(desk.app.files.read('USER.md', '@memory'), 'Tea')
+  assert.equal(desk.snapshot().events.filter((e) => e.topic === 'dream.run').length, 1)
+  schedule(false)
+  concurrent = true
+  desk.dispatch('dream', { name: 'anticipation' })
+  await live.evaluate()
+  assert.equal(desk.app.files.read('USER.md', '@memory'), 'Owner edit')
+})
+
+test('order reply and memory have independent approvals even with Allow', async (t) => {
+  let connection
+  const { live, desk, add, mail, id } = agentSetup(t, {
+    proposerTurn: async () => [
+      {
+        name: 'email_send',
+        args: {
+          connection,
+          to: 'shop@example.test',
+          title: 'Order status',
+          body: 'Could you confirm delivery?',
+          reason: 'Clarify delivery.'
+        }
+      },
+      { name: 'memory_note', args: { body: 'Order 42 expected Tuesday.', reason: 'Track delivery.' } }
+    ]
+  })
+  connection = add(
+    { ...mail, smtp: 'smtp.example.test', from: 'owner@example.test', 'email.send': 'allow' },
+    'secret'
+  )
+  await live.evaluate()
+  const [draft, note] = desk.app.pending()
+  assert.equal(draft.call.tool, 'email.send')
+  assert.equal(note.call.tool, 'memory.note')
+  assert.equal(live.b.trace(note.event).event.parent, id)
+  await live.review(draft.token, false)
+  assert.equal(desk.app.review(note.token, true), 'executed')
+})
+
+test('invalid proposal pairs leave no pending operations', async (t) => {
+  for (const pair of [
+    [proposeInvoice, proposeInvoice],
+    [proposeInvoice, { name: 'memory_note', args: { body: '', reason: 'Invalid' } }],
+    [{ name: 'memory_note', args: { body: 'Order 42', reason: 'Track' } }, finish()]
+  ]) {
+    const { live, desk } = agentSetup(t, { proposerTurn: async () => pair })
+    await live.evaluate()
+    assert.deepEqual(desk.app.pending(), [])
+  }
+})
+
+test('memory can precede a task without granting task approval', async (t) => {
+  const { live, desk } = agentSetup(t, {
+    proposerTurn: async () => [
+      { name: 'memory_note', args: { body: 'Order 42', reason: 'Keep reference.' } },
+      {
+        name: 'create_task',
+        args: { project: '@memory', title: 'Collect order 42 on Tuesday', reason: 'Collection required.' }
+      }
+    ]
+  })
+  await live.evaluate()
+  const [note, task] = desk.app.pending()
+  assert.equal(task.call.tool, 'projects.create_task')
+  assert.equal(desk.app.review(note.token, true), 'executed')
+  assert.deepEqual(
+    desk.app.pending().map((op) => op.token),
+    [task.token]
+  )
+})
+
+test('proposal limit controls distinct calls without requiring memory or a particular tool mix', async (t) => {
+  for (const limit of [1, 2, 3, 10]) {
+    let observed
+    const { live, desk } = agentSetup(t, {
+      proposerTurn: async (c, k, system, state) => {
+        observed = state.proposalLimit
+        return ['Collect parcel', 'Call courier', 'Check delivery address'].map((title) => ({
+          name: 'create_task',
+          args: { title, project: '@memory', reason: 'Separate work' }
+        }))
+      }
+    })
+    const set = (value) =>
+      desk.dispatch('settings', { key: 'proposalLimit', value, base: desk.snapshot().config })
+    assert.equal(desk.app.options().proposalLimit, 2)
+    for (const invalid of [0, 11, 1.5, '3']) assert.throws(() => set(invalid))
+    set(limit)
+    await live.evaluate()
+    assert.equal(observed, limit)
+    const pending = desk.app.pending()
+    assert.equal(pending.length, limit < 3 ? 0 : 3)
+    if (pending.length) {
+      assert.equal(desk.app.review(pending[1].token, false), 'rejected')
+      assert.equal(desk.app.pending().length, 2)
+    }
+  }
+})
+
+test('an invalid later draft rolls back earlier proposals', async (t) => {
+  let connection
+  const { live, desk, add, mail } = agentSetup(t, {
+    proposerTurn: async () => [
+      proposeInvoice,
+      {
+        name: 'email_send',
+        args: { connection, to: 'invalid', title: 'Order', body: 'Hello', reason: 'Reply' }
+      }
+    ]
+  })
+  connection = add({ ...mail, smtp: 'smtp.example.test', from: 'owner@example.test' }, 'secret')
+  await live.evaluate()
+  assert.deepEqual(desk.app.pending(), [])
+})
+
+test('Dreamer isolates runs, saves versioned private notes and reserves its persona', async (t) => {
+  const turns = []
+  let path = 'working/food.md'
+  const { desk, live, add } = fixture(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      return {
+        name: 'write',
+        args: { project: '@dreamer', path, after: 'Tentative preference', reason: 'Preserve uncertainty' }
+      }
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  const run = async () => {
+    desk.dispatch('dream', { name: 'reflection' })
+    await live.evaluate()
+    return desk.snapshot().events.find((e) => e.topic === 'dream.run')
+  }
+  const first = await run()
+  assert.equal(first.action, 'executed')
+  assert.equal(desk.app.files.read(path, '@dreamer'), 'Tentative preference')
+  assert.ok(desk.app.files.read('dreams/' + first.id + '-reflection.md', '@dreamer').includes(path))
+  assert.equal(desk.app.pending().length, 0)
+  path = 'AGENT.md'
+  const second = await run()
+  assert.equal(second.state, 'failed')
+  assert.deepEqual(turns[1].previousActivity, [])
+  assert.deepEqual(desk.dispatch('trace', { id: second.id, chat: true }).earlier, [])
+  assert.match(desk.app.files.read(path, '@dreamer'), /Proposer/)
+  path = '../memory/USER.md'
+  assert.equal((await run()).state, 'failed')
+  path = 'working/another.md'
+  desk.dispatch('settings', { key: 'workspace.write', value: 'off', base: desk.snapshot().config })
+  await run()
+  assert.equal(desk.app.files.read(path, '@dreamer'), '')
+})
+
+test('Dreamer receives opted-in PA turns and model-bound checked answers without raw input', async (t) => {
+  const turns = []
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, s, state) => {
+      if (state.worker) {
+        turns.push(state)
+        return finish()
+      }
+      if (state.history.length) return finish()
+      return askBatch([{ type: 'integer', prompt: 'How many days?', min: 0, max: 10 }])
+    },
+    complete: async () => '[3]'
+  })
+  await live.evaluate()
+  desk.app.chat('I prefer mint tea')
+  desk.app.drain()
+  const run = async () => {
+    desk.dispatch('dream', { name: 'assimilation' })
+    await live.evaluate()
+    return turns.at(-1).reviewEvidence
+  }
+  assert.equal(await run(), undefined)
+  desk.dispatch('settings', { key: 'dreamChats', value: true, base: desk.snapshot().config })
+  const evidence = await run()
+  assert.equal(evidence.conversations.at(-1).owner, 'I prefer mint tea')
+  assert.ok(evidence.conversations.at(-1).pa)
+  assert.equal(evidence.reviews[0].id, id)
+  assert.equal(evidence.reviews[0].answers[0].answer, 3)
+  assert.doesNotMatch(JSON.stringify(evidence), /4417|SECRET/)
 })

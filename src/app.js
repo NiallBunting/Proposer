@@ -1,14 +1,15 @@
+import { requestContact } from './contacts.js'
 import { activeModels } from './models.js'
 import { taskJobs } from './jobs.js'
 import { route } from './routing.js'
-import { dream } from './dream.js'
+import { dream, dreamLimits, dreamTrigger, recordDream } from './dream.js'
 import { localTurn } from './assistant.js'
 import { randomUUID } from 'node:crypto'
 import { settings, attached } from './settings.js'
 import { join } from 'node:path'
 import { Bus } from './bus.js'
-import { Workspace } from './workspace.js'
-import { metadata, reader, propose } from './mail.js'
+import { Workspace, previousPersonas, defaultPersona } from './workspace.js'
+import { metadata, reader, propose, memoryNote } from './mail.js'
 import { interrogate } from './guard.js'
 import { decide, digest, mode, readerOptions } from './policy.js'
 
@@ -16,10 +17,19 @@ export class App {
   constructor(root) {
     this.files = new Workspace(root)
     this.bus = new Bus(join(root, 'journal.sqlite'))
+    const previousPersona = this.files.read('AGENT.md', '@dreamer')
+    if (previousPersonas.has(digest(previousPersona)))
+      this.save('@dreamer', 'AGENT.md', previousPersona, defaultPersona, 'system')
+  }
+
+  extraFiles() {
+    return this.bus.all('SELECT * FROM file_grants ORDER BY rowid')
   }
 
   options() {
-    return settings(this.files.policy(), this.files.projects())
+    const options = settings(this.files.policy(), this.files.projects(), this.files.connections())
+    options.sandbox = this.bus.one("SELECT value FROM owner_controls WHERE name='sandbox'")?.value !== 0
+    return options
   }
 
   receive(mail) {
@@ -32,25 +42,40 @@ export class App {
       const event = b.publish('email.received', 'mail/' + digest(mail.id), meta)
       if (event.topic === 'expired') return event.id
       const raw = JSON.stringify({ id: mail.id, from: mail.from, body: mail.body })
-      b.run('INSERT OR IGNORE INTO quarantine(event,raw) VALUES(?,?)', event.id, raw)
+      const inserted = b.run('INSERT OR IGNORE INTO quarantine(event,raw) VALUES(?,?)', event.id, raw)
+      if (inserted.changes) requestContact(b, event.id, mail.from)
       if (b.one('SELECT raw FROM quarantine WHERE event=?', event.id).raw !== raw)
         throw Error('message ID reused with different content')
       return event.id
     })
   }
 
-  // The caller commits this input and its source cursor together.
-  ingest(c, record, historical) {
-    const b = this.bus
-    const source = c.type
-    const meta = {
-      source,
+  inputMetadata(c, record, historical) {
+    return {
+      source: c.type,
       connection: c.id,
       name: c.name,
       description: c.description,
       change: record.change,
       historical,
       revision: digest(JSON.stringify(c))
+    }
+  }
+
+  // The caller commits this input and its source cursor together.
+  ingest(c, record, historical, waitingId) {
+    const b = this.bus
+    const source = c.type
+    const meta = this.inputMetadata(c, record, historical)
+    if (waitingId) {
+      const result = b.run(
+        "UPDATE events SET state='queued',metadata=? WHERE id=? AND topic='file.changed' AND state='waiting'",
+        JSON.stringify(meta),
+        waitingId
+      )
+      if (!result.changes) throw Error('File change is no longer waiting')
+      b.run('INSERT INTO quarantine(event,raw) VALUES(?,?)', waitingId, JSON.stringify(record))
+      return waitingId
     }
     if (source === 'mail' && this.options().sender) {
       try {
@@ -72,19 +97,62 @@ export class App {
       source + '/' + origin,
       meta
     )
-    if (event.topic !== 'expired')
-      b.run('INSERT OR IGNORE INTO quarantine(event,raw) VALUES(?,?)', event.id, JSON.stringify(record))
+    if (event.topic !== 'expired') {
+      const inserted = b.run(
+        'INSERT OR IGNORE INTO quarantine(event,raw) VALUES(?,?)',
+        event.id,
+        JSON.stringify(record)
+      )
+      if (inserted.changes && source === 'mail' && !historical) requestContact(b, event.id, record.from)
+    }
     return event.id
   }
 
   modelActive(signature) {
     const { chat } = activeModels(this.files.connections())
-    return !!chat?.workspace && digest(JSON.stringify(chat)) === signature
+    return !!chat && digest(JSON.stringify(chat)) === signature
+  }
+
+  // Only exact profile targets can inherit maintenance permission. Check the
+  // rendered file (including unchanged text) again before installing it.
+  planPolicy(config, actor, plan, permission = decide(config, actor, plan.call, plan.worker)) {
+    const { call } = plan
+    if (permission === 'off' || actor !== 'proposer' || plan.worker !== 'dream.run') return permission
+    if (!call.tool.startsWith('workspace.')) return permission
+    if (call.project === '@dreamer') return permission
+    const target = this.files.hostPath(call.path, call.project).normalize('NFC').toLowerCase()
+    for (const [file, cap] of Object.entries(dreamLimits(config))) {
+      if (target !== this.files.hostPath(file, '@memory').normalize('NFC').toLowerCase()) continue
+      if (plan.after.length > cap) return 'off'
+      if (file !== 'MEMORY.md' && file !== 'USER.md') return permission
+      if (call.project !== '@memory' || call.path !== file) return 'off'
+      return config['memory.maintain']
+    }
+    return permission
   }
 
   inScope(plan, actor) {
-    if (plan.call.tool === 'schedules.create' && !this.files.projects().includes(plan.call.target))
+    if (
+      plan.call.tool === 'schedules.create' &&
+      !this.files.projects().includes(plan.call.target) &&
+      plan.call.target !== '@memory'
+    )
       return false
+    if (plan.call.project === '@dreamer' && plan.sandbox === false) return false
+    if (
+      plan.call.project !== '@dreamer' &&
+      plan.call.tool?.startsWith('workspace.') &&
+      (plan.sandbox ?? true) !== this.options().sandbox
+    )
+      return false
+    if (actor === 'proposer' && plan.proposerModel && !this.modelActive(plan.proposerModel)) return false
+    if (actor === 'proposer' && plan.worker) {
+      if (plan.worker === 'dream.run') return true
+      return (
+        plan.worker === 'task.due' &&
+        taskJobs(this.files).some((job) => job.enabled && digest(JSON.stringify(job)) === plan.jobRevision)
+      )
+    }
     if (actor === 'scheduler')
       return taskJobs(this.files).some(
         (job) =>
@@ -107,7 +175,8 @@ export class App {
       actor === 'proposer' &&
       c?.enabled &&
       (c.type !== 'mail' || config.email) &&
-      (!c.project || c.project === plan.call.project) &&
+      (!c.project ||
+        c.project === (plan.call.tool === 'schedules.create' ? plan.call.target : plan.call.project)) &&
       digest(JSON.stringify(c)) === plan.revision
     )
   }
@@ -153,16 +222,12 @@ export class App {
         round,
         previous
       })
+      if (!round) dreamTrigger(this, e, { text })
       if (model) this.bus.run("UPDATE events SET state='done' WHERE id=?", e.id)
       if (row.title === 'New chat' && text)
         this.bus.run('UPDATE threads SET title=? WHERE id=?', text.trim().split('\n')[0].slice(0, 50), thread)
       return e.id
     })
-  }
-
-  tick(now = new Date(), manual = false) {
-    const day = now.toISOString().slice(0, 10)
-    return this.bus.publish('review.due', manual ? randomUUID() : 'review/' + day, { day, manual }).id
   }
 
   process(event) {
@@ -173,7 +238,6 @@ export class App {
       'calendar.changed': 'projects.create_task',
       'file.changed': 'projects.create_task',
       'email.received': 'projects.create_task',
-      'review.due': 'projects.summarise',
       'chat.received': 'projects.add_task'
     }[event.topic]
     const outputs = mode(config, scope) === 'off' ? [] : [scope]
@@ -182,25 +246,39 @@ export class App {
       const c = this.files.connections().find((x) => x.id === meta.connection)
       actor = 'proposer'
       b.log(event.id, {
-        reader: 'Local keyword reader',
+        reader: 'Input guard',
         actor: 'reader',
         tainted: true,
         context: meta.description
       })
       if (!this.inScope({ ...meta, call: { project: c?.project || config.fallback } }, actor))
         return b.log(event.id, { outcome: 'Input disabled or connection changed' })
+      const models = activeModels(this.files.connections())
+      if (
+        models.chat &&
+        (outputs.length ||
+          config.workspaceTools ||
+          (config['memory.note'] !== 'off' && (!c?.project || c.project === '@memory')))
+      ) {
+        b.run("UPDATE events SET state='agent' WHERE id=?", event.id)
+        return b.log(event.id, { actor, outcome: 'Proposer review queued', agent: models.chat.name })
+      }
       const raw = JSON.parse(b.one('SELECT raw FROM quarantine WHERE event=?', event.id).raw)
       const sourceText =
         event.topic === 'file.changed'
-          ? 'file ' + raw.body
+          ? [raw.body, raw.diff, raw.content].filter(Boolean).join('\n')
           : event.topic === 'calendar.changed'
             ? 'event ' + raw.body
             : raw.body
       let hint
-      const request = interrogate(reader(sourceText), (step, rejected) => {
-        b.log(event.id, { ...step, actor: 'reader', tainted: true, gate: 'answer' })
-        if (!step.valid) b.run('UPDATE quarantine SET rejected=? WHERE event=?', rejected, event.id)
-      })
+      const request = interrogate(
+        reader(sourceText),
+        (step, rejected) => {
+          b.log(event.id, { ...step, actor: 'reader', tainted: true, gate: 'answer' })
+          if (!step.valid) b.run('UPDATE quarantine SET rejected=? WHERE event=?', rejected, event.id)
+        },
+        5
+      )
       const ask = (q) => {
         const allowed = readerOptions(q, hint, this.options())
         b.log(event.id, {
@@ -214,10 +292,14 @@ export class App {
         if (q.id === 'topic') hint = answer
         return answer
       }
+      let requestedNote = false
       call = propose(
         meta,
         {
           outputs,
+          requestNote: () => {
+            requestedNote = true
+          },
           route: (hint, kind) => {
             const choice = route(this.files, c, hint, config.fallback, kind)
             b.log(event.id, {
@@ -230,20 +312,45 @@ export class App {
         },
         ask
       )
+      if (event.topic === 'file.changed' && ['message', 'file', 'document'].includes(hint)) {
+        b.log(event.id, {
+          actor: 'proposer',
+          outcome: 'No specific topic. Enable a regular model for a summary.'
+        })
+        call = undefined
+      }
+      // A journal event can own only one operation. Keep a simultaneous note
+      // independent of the task and construct its private contents only here.
+      if (requestedNote && config['memory.note'] !== 'off') {
+        const note = memoryNote(meta, sourceText)
+        if (call) this.submit(b.publish('memory.requested', 'note/' + event.id, meta, event), actor, note)
+        else call = note
+      }
     } else if (event.topic === 'task.due') {
       actor = 'scheduler'
       call = { tool: 'projects.add_task', project: meta.job.target, title: meta.job.title }
       if (!this.inScope({ call, jobRevision: digest(JSON.stringify(meta.job)) }, actor))
         return b.log(event.id, { outcome: 'Schedule changed' })
-    } else if (event.topic === 'review.due') {
-      actor = 'dream'
-      if (config.dream && outputs.includes(scope))
-        call = { tool: scope, project: config.dream, open: this.files.tasks(config.dream).length }
-    } else if (event.topic === 'chat.received') {
+      if (activeModels(this.files.connections()).chat) {
+        b.run("UPDATE events SET state='agent' WHERE id=?", event.id)
+        return b.log(event.id, { actor, outcome: 'Scheduled turn queued' })
+      }
+      if (call.title.length > 200 || /[\r\n]/.test(call.title))
+        return b.log(event.id, {
+          actor,
+          outcome: 'Enable a regular model for long or multiline instructions.'
+        })
+    } else if (event.topic === 'review.due') return b.log(event.id, { outcome: 'Project summary retired' })
+    else if (event.topic === 'chat.received') {
       actor = 'pa'
       if (config.chat) call = localTurn(this, event, meta)
     } else if (event.topic === 'dream.run') {
       actor = 'dream'
+      const models = activeModels(this.files.connections())
+      if (models.chat) {
+        b.run("UPDATE events SET state='agent' WHERE id=?", event.id)
+        return b.log(event.id, { actor, outcome: 'Dreamer turn queued', agent: models.chat.name })
+      }
       call = dream(this, event, meta.name)
     } else throw Error('unknown topic')
     if (!call) {
@@ -257,19 +364,45 @@ export class App {
     const b = this.bus
     const meta = JSON.parse(event.metadata)
     const config = this.options()
-    const mode = decide(config, actor, call)
+    const permission = decide(config, actor, call, meta.worker)
+    const change =
+      permission === 'off'
+        ? null
+        : this.files.plan(call, event.id, call.project === '@dreamer' || config.sandbox)
+    if (change && actor === 'proposer' && meta.worker)
+      Object.assign(change, { worker: meta.worker, jobRevision: meta.jobRevision })
+    const mode = change ? this.planPolicy(config, actor, change, permission) : 'off'
     const policy = mode === 'allow' && (meta.historical || (actor === 'pa' && meta.model)) ? 'ask' : mode
-    b.log(event.id, { actor, selected: call, policy, gate: 'proposal' })
-    if (policy === 'off') return
-    const change = this.files.plan(call, event.id)
-    if (this.files.read(change.file, call.project) === change.after) {
+    b.log(event.id, {
+      actor,
+      selected: call.tool === 'memory.note' ? { tool: call.tool } : call,
+      policy,
+      gate: 'proposal'
+    })
+    if (policy === 'off') {
+      if (change?.worker === 'dream.run') {
+        b.log(event.id, {
+          actor,
+          outcome: 'Check Dreamer permissions and condense the file to its character limit.'
+        })
+        throw Error('Invalid proposal')
+      }
+      return
+    }
+
+    if (change.base === digest(change.after)) {
       b.log(event.id, { outcome: 'unchanged' })
       return
     }
     if (actor === 'scheduler') change.jobRevision = digest(JSON.stringify(meta.job))
+    if (actor === 'proposer' && meta.proposerModel) change.proposerModel = meta.proposerModel
     if (actor === 'pa' && meta.model) change.paModel = meta.model
     if (meta.connection) Object.assign(change, { connection: meta.connection, revision: meta.revision })
-    const model = actor === 'proposer' && activeModels(this.files.connections()).review
+    const model =
+      actor === 'proposer' &&
+      !call.draft &&
+      call.tool === 'projects.create_task' &&
+      activeModels(this.files.connections()).review
     if (model) change.model = digest(JSON.stringify(model))
     const plan = JSON.stringify(change)
     const token = digest(plan)
@@ -283,18 +416,21 @@ export class App {
       state
     )
     b.log(event.id, { token, state })
+    return token
   }
 
   drain() {
     const b = this.bus
+    let processed
     while (
       b.transaction(() => {
         const event = b.one("SELECT * FROM events WHERE state='queued' ORDER BY id LIMIT 1")
         if (!event) return false
+        processed = event
         b.run('UPDATE events SET attempts=attempts+1 WHERE id=?', event.id)
         try {
           this.process(event)
-          b.run("UPDATE events SET state='done' WHERE id=?", event.id)
+          b.run("UPDATE events SET state='done' WHERE id=? AND state='queued'", event.id)
         } catch (error) {
           // Never retry interrogation after a malformed answer or emit adapter errors.
           const invalid = error.message === 'invalid reader response'
@@ -311,6 +447,7 @@ export class App {
     ) {
       // Finish auto-authorised appends before planning the next event.
       this.flushWrites()
+      if (processed.topic === 'dream.run') recordDream(this, processed)
     }
     this.flushWrites()
   }
@@ -321,69 +458,110 @@ export class App {
       this.execute(token)
   }
 
-  // Only the owner endpoint creates these pre-authorised edits. The plan
+  // Owner edits and host-generated Dreamer records use pre-authorised edits. The plan
   // uses the same durable write journal and base check as agent operations.
-  save(id, file, base, after) {
+  save(id, file, base, after, actor = 'owner', parent) {
     if (typeof after !== 'string' || after.length > 500000) throw Error('File too large')
     const b = this.bus
     const token = b.transaction(() => {
       const before = this.files.read(file, id)
       if (before !== base) throw Error('File changed. Reload before saving.')
       if (before === after && this.files.exists(file, id)) return
-      const event = b.publish('owner.edit', randomUUID(), { project: id, file })
+      const event = b.publish(actor + '.edit', randomUUID(), { project: id, file }, parent)
       b.run("UPDATE events SET state='done' WHERE id=?", event.id)
       const plan = JSON.stringify({
         event: event.id,
-        call: { project: id, tool: 'owner.edit' },
+        call: { project: id, tool: actor + '.edit' },
         file,
         base: digest(before),
         after
       })
       const token = digest(plan)
-      b.run("INSERT INTO operations VALUES(?,?,'owner',?,'authorised',1)", token, event.id, plan)
-      b.log(event.id, { actor: 'owner', state: 'authorised', token })
+      b.run("INSERT INTO operations VALUES(?,?,?,?,'authorised',1)", token, event.id, actor, plan)
+      b.log(event.id, { actor, state: 'authorised', token })
       return token
     })
     if (token && this.execute(token) !== 'executed') throw Error('Edit conflicted with another change')
   }
 
   refreshProposal(token) {
+    this.bus.expireApprovals()
     return this.bus.transaction(() => {
       const row = this.bus.one("SELECT * FROM operations WHERE token=? AND state='pending'", token)
       if (!row || digest(row.plan) !== token || !['proposer', 'pa', 'dream', 'scheduler'].includes(row.actor))
         throw Error('Invalid request')
       const plan = JSON.parse(row.plan)
-      if (!this.inScope(plan, row.actor) || decide(this.options(), row.actor, plan.call) === 'off')
+      if (!this.inScope(plan, row.actor) || this.planPolicy(this.options(), row.actor, plan) === 'off')
         throw Error('Request no longer enabled')
       if (plan.call.tool === 'memory.maintain')
         throw Error('Reject this stale memory proposal and run the job again.')
-      if (row.actor === 'dream') plan.call.open = this.files.tasks(plan.call.project).length
-      const next = JSON.stringify({ ...plan, ...this.files.plan(plan.call, row.event) })
+
+      const next = JSON.stringify({ ...plan, ...this.files.plan(plan.call, row.event, plan.sandbox) })
+      if (this.planPolicy(this.options(), row.actor, JSON.parse(next)) === 'off')
+        throw Error('Updated proposal exceeds current permissions or file limits')
       const id = digest(next)
       this.bus.run('UPDATE operations SET plan=?,token=?,approved=0 WHERE token=?', next, id, token)
-      this.bus.log(row.event, { state: 'refreshed', token: id, selected: plan.call })
+      this.bus.log(row.event, {
+        state: 'refreshed',
+        token: id,
+        selected: plan.call.tool === 'memory.note' ? { tool: plan.call.tool } : plan.call
+      })
       return { token: id, actor: row.actor, ...JSON.parse(next) }
     })
   }
 
   pending() {
+    this.bus.expireApprovals()
     return this.bus
       .all("SELECT * FROM operations WHERE state='pending' ORDER BY event")
       .map((row) => ({ token: row.token, actor: row.actor, ...JSON.parse(row.plan) }))
   }
 
   review(token, approve) {
+    this.bus.expireApprovals()
     const b = this.bus
     const state = b.transaction(() => {
       const op = b.one("SELECT * FROM operations WHERE token=? AND state='pending'", token)
       if (!op || op.actor === 'external' || digest(op.plan) !== token || typeof approve !== 'boolean')
         throw Error('invalid approval')
+      if (approve && op.actor === 'inspection') {
+        b.run("UPDATE operations SET state='inspection_ready', approved=1 WHERE token=?", token)
+        b.run("UPDATE events SET state='agent' WHERE id=?", op.event)
+        b.log(op.event, { actor: 'owner', state: 'authorised', token })
+        return 'queued'
+      }
       const state = approve ? 'authorised' : 'rejected'
       b.run('UPDATE operations SET state=?,approved=? WHERE token=?', state, Number(approve), token)
       b.log(op.event, { actor: 'owner', state, token })
       return state
     })
-    return approve ? this.execute(token) : state
+    return state === 'authorised' ? this.execute(token) : state
+  }
+
+  declineAll() {
+    this.bus.expireApprovals()
+    const b = this.bus
+    return b.transaction(() => {
+      let declined = 0
+      for (const { event } of b.all('DELETE FROM contact_requests RETURNING event')) {
+        b.log(event, { actor: 'owner', bulk: true, outcome: 'Contact request declined' })
+        declined++
+      }
+      for (const op of b.all("SELECT * FROM operations WHERE state='pending' AND actor!='external'")) {
+        if (digest(op.plan) !== op.token) continue
+        b.run("UPDATE operations SET state='rejected',approved=0 WHERE token=?", op.token)
+        b.log(op.event, { actor: 'owner', state: 'rejected', token: op.token, bulk: true })
+        declined++
+      }
+      // Held text stays unshared; the review resumes with Unknown, as on expiry.
+      for (const { id } of b.all("SELECT id FROM events WHERE state='disclosure'")) {
+        b.run("UPDATE interviews SET pending='[]' WHERE event=?", id)
+        b.run("UPDATE events SET state='agent' WHERE id=?", id)
+        b.log(id, { actor: 'owner', bulk: true, outcome: 'Disclosures declined' })
+        declined++
+      }
+      return declined
+    })
   }
 
   execute(token) {
@@ -404,18 +582,24 @@ export class App {
         }
         if (plan.event !== event.id) throw Error('event mismatch')
         const project = plan.call.project
-        const current = this.files.read(plan.file, project)
+        if (plan.sandbox === false && this.options().sandbox) return transition('blocked')
+        const current = this.files.readPlan(plan)
         const recovered =
-          op.state === 'writing' && current === plan.after && this.files.exists(plan.file, project)
+          op.state === 'writing' &&
+          current === plan.after &&
+          this.files.exists(plan.file, project, plan.sandbox)
         if (!recovered) {
-          const owner = op.actor === 'owner' && event.topic === 'owner.edit' && op.approved
+          const trustedEdit =
+            (op.actor === 'owner' || (op.actor === 'system' && project === '@dreamer')) &&
+            event.topic === op.actor + '.edit' &&
+            op.approved
           const config = this.options()
-          if (!owner && !this.inScope(plan, op.actor)) {
+          if (!trustedEdit && !this.inScope(plan, op.actor)) {
             b.log(event.id, { gate: 'execution', outcome: 'Scope changed · blocked' })
             return transition('blocked')
           }
-          const policy = owner ? 'allow' : decide(config, op.actor, plan.call)
-          if (op.state === 'authorised' && !owner)
+          const policy = trustedEdit ? 'allow' : this.planPolicy(config, op.actor, plan)
+          if (op.state === 'authorised' && !trustedEdit)
             b.log(event.id, {
               gate: 'execution',
               outcome: 'Recheck permission · ' + policy,
@@ -427,9 +611,9 @@ export class App {
             return transition('pending')
           }
           if (
-            owner
-              ? digest(current) !== plan.base
-              : JSON.stringify({ ...plan, ...this.files.plan(plan.call, event.id) }) !== op.plan
+            digest(current) !== plan.base ||
+            (!trustedEdit &&
+              JSON.stringify({ ...plan, ...this.files.plan(plan.call, event.id, plan.sandbox) }) !== op.plan)
           )
             return transition('conflict')
           if (op.state === 'authorised') {
@@ -445,12 +629,17 @@ export class App {
           }
           this.files.install(plan)
         }
-        b.publish(
+        const changed = b.publish(
           project.startsWith('@') ? 'workspace.changed' : 'project.changed',
           'change/' + token,
           { project, file: plan.file, token },
           event
         )
+        // A prioritisation edit must not schedule another prioritisation run.
+        const job =
+          event.topic === 'dream.run' || plan.worker === 'dream.run' ? JSON.parse(event.metadata) : null
+        if (job?.name !== 'prioritisation')
+          dreamTrigger(this, changed, { project, file: plan.file, runId: job?.runId })
         return transition('executed')
       })
     const state = phase()

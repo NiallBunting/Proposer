@@ -24,7 +24,7 @@ function pending(app) {
   return app.pending()[0].token
 }
 
-test('durable input, approval, deduplication, trace, file version and daily review', (t) => {
+test('durable input, approval, deduplication, trace, file version', (t) => {
   const first = setup(t)
   const id = first.receive(mail)
   first.bus.db.close()
@@ -40,17 +40,11 @@ test('durable input, approval, deduplication, trace, file version and daily revi
   app.drain()
   assert.equal(app.files.tasks().length, 1)
   const trace = app.bus.trace(id)
-  assert.equal(trace.steps.filter((s) => s.valid).length, 4)
+  assert.equal(trace.steps.filter((s) => s.valid).length, 5)
   assert.doesNotMatch(JSON.stringify(trace), /SECRET|example.test/)
   assert.equal(trace.children[0].parent, id)
   assert.equal(trace.children[0].trust, 'unverified')
   assert.equal(app.bus.one('SELECT after FROM versions').after, app.files.read('TASKS.md'))
-  const now = new Date()
-  assert.equal(app.tick(now), app.tick(now))
-  app.drain()
-  assert.equal(app.pending().length, 1)
-  assert.equal(app.review(app.pending()[0].token, true), 'executed')
-  assert.match(app.files.read('SUMMARY.md'), /unverified.*1/)
 })
 
 test('flight confirmation requests create an actionable task only after approval', (t) => {
@@ -114,8 +108,10 @@ test('allow and restart after interrupted rename do not duplicate a task', (t) =
 
 test('unsafe path fails closed and retries are bounded', (t) => {
   const app = setup(t)
-  symlinkSync(app.files.config, join(app.files.dir, 'SUMMARY.md'))
-  const id = app.tick()
+  symlinkSync(app.files.config, join(app.files.dir, 'TASKS.md'))
+  const job = { id: 'retry', title: 'Retry', time: '00:00', days: [1], target: '@memory', enabled: true }
+  app.save('@config', 'jobs.json', '', JSON.stringify([job]))
+  const id = app.bus.publish('task.due', 'retry', { job }).id
   app.drain()
   const { event } = app.bus.trace(id)
   assert.equal(event.state, 'failed')
@@ -131,7 +127,7 @@ test('workspace failure after questions cannot multiply the interrogation budget
   app.drain()
   const { event, steps } = app.bus.trace(id)
   assert.equal(event.state, 'failed')
-  assert.equal(steps.filter((s) => s.question).length, 4)
+  assert.equal(steps.filter((s) => s.question).length, 5)
 })
 
 test('policy tightening before dispatch revokes automatic authority', (t) => {

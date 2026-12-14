@@ -118,7 +118,6 @@ strong {
   display: block;
 }
 .grow strong,
-.task .grow,
 .input .grow,
 .card strong,
 .bar strong {
@@ -298,11 +297,21 @@ main {
   overflow: auto;
   flex: 1;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+article.wide {
+  max-width: none;
+  width: 100%;
 }
 article {
   max-width: 1240px;
   margin: auto;
   padding: 30px clamp(22px, 3.3vw, 56px) 55px;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 .heading,
 header,
@@ -439,15 +448,47 @@ h4 {
 .row strong {
   font-size: 13.5px;
 }
+.sentinel {
+  height: 1px;
+}
+.approvalActions {
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
 .approval {
   height: 72px;
 }
 .review {
   font-size: 12px;
   padding: 6px 11px;
+  border: 1px solid #3a3b45;
+  border-radius: 7px;
 }
 .task {
-  height: 48px;
+  min-height: 48px;
+}
+.taskToggle {
+  flex: 1;
+  min-width: 0;
+  gap: inherit;
+  padding: 0;
+  border: 0;
+  font: inherit;
+}
+.taskSource {
+  font-size: 11px;
+  color: var(--accent);
+  padding: 3px;
+  gap: 3px;
+  white-space: nowrap;
+}
+.taskSource svg {
+  width: 13px;
+  height: 13px;
+}
+.task .grow {
+  overflow-wrap: anywhere;
+  line-height: 1.45;
 }
 .checkbox {
   width: 16px;
@@ -459,7 +500,7 @@ h4 {
   place-items: center;
 }
 .checked,
-.task:hover .checkbox {
+.taskToggle:hover .checkbox {
   border-color: #b397ff;
   background: #503578;
 }
@@ -715,27 +756,23 @@ pre {
   overflow: auto;
 }
 .messages {
-  padding: 22px;
-  height: 52vh;
   overflow: auto;
 }
-.messages p {
-  font-size: 13px;
-}
 .bubble {
-  background: #2a2b34;
-  padding: 12px 16px;
-  border-radius: 13px;
-  width: fit-content;
-  margin: 18px 0;
-  max-width: 80%;
+  color: #d8e1ed;
+  margin: 20px 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  line-height: 1.55;
+  font-size: 16px;
+  line-height: 1.7;
 }
-.me {
-  background: #493476;
-  margin-left: auto;
+.bubble.me {
+  background: #161820;
+  margin: 30px 0 26px auto;
+  border-radius: 16px;
+  padding: 10px 16px;
+  max-width: 80%;
+  width: fit-content;
 }
 @media (max-width: 1060px) {
   aside {
@@ -889,6 +926,11 @@ pre {
   overflow: auto;
 }
 .conversation {
+  background: #1c1f29;
+  color: #d8e1ed;
+  border: 1px solid #303443;
+  border-radius: 16px;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -920,40 +962,118 @@ button.chosen {
   height: auto;
   padding: 4px max(24px, calc((100% - 790px) / 2)) 20px;
 }
-.conversation .bubble {
-  font-size: 14px;
-  line-height: 1.6;
+
+.conversation .outcome,
+.usage,
+.thinkingBox,
+.turnDivider {
+  color: #a6aec7;
+  font-size: 12px;
 }
 .conversation .outcome {
-  color: #c4b3ff;
-  margin-top: -10px;
+  padding: 4px 0;
+  margin-bottom: 12px;
+}
+.turnDivider {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin: 26px 0;
+}
+.turnDivider::before,
+.turnDivider::after {
+  content: '';
+  flex: 1;
+  border-top: 1px solid #393e50;
+}
+.activity {
+  border: 0;
+  padding: 5px 0;
+  min-width: 0;
+}
+.activity summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 0;
+  color: #a6aec7;
+  font-size: 14px;
+}
+.activity summary:hover {
+  color: white;
+}
+.activity summary strong {
+  font-weight: 540;
+  color: #d8e1ed;
+}
+.activity summary span,
+.modelName {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  flex: 1;
+}
+.activity[open] summary span {
+  white-space: normal;
+}
+.activity[open] summary svg:last-child {
+  transform: rotate(90deg);
 }
 .composer {
-  width: min(820px, calc(100% - 40px));
-  margin: 0 auto 22px;
-  border: 1px solid var(--line);
-  border-radius: 18px;
-  box-shadow: 0 8px 24px #0002;
-  padding: 14px 16px 10px;
-  background: #18191f;
+  width: min(840px, calc(100% - 40px));
+  margin: 0 auto 12px;
+  color: #a6aec7;
+}
+.writeBox {
+  background: #262a36;
+  border: 1px solid #343948;
+  border-radius: 14px;
+  padding: 12px;
+}
+.writeBox:focus-within {
+  border-color: #60728b;
 }
 .composer textarea {
   background: transparent;
-  border-color: transparent;
-  min-height: 60px;
-  max-height: 130px;
-  resize: vertical;
+  border: none;
+  padding: 2px;
+  min-height: 54px;
+  max-height: 150px;
+  field-sizing: content;
+  resize: none;
+  outline: none;
+  color: #e3e7f2;
+  font-size: 15px;
+}
+.composer textarea::placeholder {
+  color: #a6aec7;
 }
 .composer footer {
-  margin-top: 9px;
-  gap: 5px;
-  flex-wrap: wrap;
+  margin-top: 7px;
+  gap: 6px;
+  font-size: 13px;
 }
 .composer select {
-  max-width: 155px;
-  font-size: 12px;
-  padding: 7px;
-  background: #22232a;
+  max-width: 210px;
+  padding: 5px;
+  background: #1c1f29;
+  border: 0;
+  font-size: 13px;
+}
+.composer .send {
+  background: #74d3bf;
+  color: #122325;
+  border-radius: 24px;
+  padding: 8px 14px;
+}
+.composer .send:hover {
+  background: #9ee7d6;
+}
+.modelName {
+  flex: 0 1 auto;
+  max-width: 220px;
+  color: #d8e1ed;
+  margin-right: 10px;
 }
 .toolbox {
   max-height: 30vh;
@@ -1069,35 +1189,735 @@ button.chosen {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.fileGrid .editor {
-  height: 48vh;
+.editorBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.editorBar .tabs {
+  padding: 3px;
+}
+.editorBody {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.editorBody .editor {
+  flex: 1;
+  height: auto;
+  min-height: 40vh;
+  border-radius: 9px;
+}
+.md {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--panel);
+  padding: 22px;
+  line-height: 1.7;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+.md h1 {
+  font-size: 26px;
+  margin: 6px 0 12px;
+}
+.md h2 {
+  font-size: 21px;
+  margin: 18px 0 10px;
+}
+.md h3 {
+  font-size: 17px;
+  margin: 16px 0 8px;
+}
+.md h4,
+.md h5,
+.md h6 {
+  font-size: 15px;
+  margin: 14px 0 6px;
+}
+.md p {
+  margin: 10px 0;
+}
+.md code {
+  background: #202129;
+  padding: 2px 5px;
+  border-radius: 5px;
+}
+.md pre {
+  background: #202129;
+  padding: 14px;
+  border-radius: 9px;
+  overflow: auto;
+}
+.md pre code {
+  background: none;
+  padding: 0;
+}
+.md blockquote {
+  border-left: 3px solid var(--line);
+  margin: 10px 0;
+  padding: 2px 14px;
+  color: var(--dim);
+}
+.md ul,
+.md ol {
+  padding-left: 22px;
+  margin: 10px 0;
+}
+.md li {
+  margin: 4px 0;
+}
+.md a {
+  color: var(--accent);
+}
+.md .mdLink {
+  color: var(--dim);
+}
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 16px 0;
+}
+.taskMark {
+  margin-right: 6px;
+}
+.historyPanel {
+  max-height: 32vh;
+  overflow: auto;
+  flex: none;
+}
+.modal .md {
+  min-height: 38vh;
+}
+.thinkingBox {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.thinkingBox details summary {
+  cursor: pointer;
+  color: var(--dim);
+}
+.thinkingBox pre {
+  max-height: 30vh;
+  overflow: auto;
+}
+.thinkingBox p {
+  margin: 4px 0;
+}
+.promptBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.promptBlock strong {
+  font-size: 14px;
+}
+.promptBlock sub {
+  color: var(--dim);
+}
+.promptView {
+  width: 100%;
+  margin: 0;
+  background: var(--panel);
+  padding: 12px;
+  border-radius: 9px;
+  white-space: pre-wrap;
+  max-height: none;
+  overflow: visible;
+  font:
+    13px/1.7 ui-monospace,
+    monospace;
+}
+.fillPage {
+  flex: 1;
+  min-height: 0;
+}
+.fillPage .fileGrid {
+  flex: 1;
+  min-height: 0;
+}
+.fillPage .fileTree {
+  max-height: none;
+}
+.fileMain {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.editorPane {
+  flex: 1;
+  min-height: 0;
 }
 .conversation header strong {
   overflow-wrap: anywhere;
 }
-.traceTag {
-  display: inline-block;
-  vertical-align: middle;
-  font-size: 11px;
-  font-weight: 550;
-  border-radius: 5px;
-  margin-right: 7px;
-  padding: 2px 7px;
-  line-height: 1.45;
-}
-.traceTag.taint {
-  color: #ffc28e;
-  background: #462e23;
-}
-.traceTag.proposal {
-  color: #d1baff;
-  background: #372b52;
-}
-.traceTag.gate {
-  color: #8ee1ca;
-  background: #173c37;
-}
 .traceNote {
   font-size: 13px;
   margin-bottom: 12px;
+}
+.fileInput {
+  padding: 16px;
+  margin: 12px 0 20px;
+  border-radius: 12px;
+  background: #191920;
+  overflow-wrap: anywhere;
+}
+.fileInput strong {
+  font:
+    14px/1.6 ui-monospace,
+    monospace;
+}
+.fileInput details {
+  padding-bottom: 0;
+}
+.fileInput summary {
+  color: #c8b3ff;
+}
+.fileInput pre {
+  white-space: pre-wrap;
+  max-height: 42vh;
+  overflow: auto;
+}
+
+.modal.wide:has(.inputTimeline) {
+  width: min(760px, 94vw);
+  padding: 24px 28px;
+}
+.inputTimeline {
+  margin-top: 16px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.inputTimeline p {
+  margin: 5px 0 12px;
+  font-size: 13px;
+  color: var(--dim);
+}
+.inputTimeline article {
+  --tone: #b6c5dc;
+  display: grid;
+  gap: 14px;
+  grid-template-columns: 32px minmax(0, 1fr);
+  position: relative;
+  padding: 9px 0 13px;
+}
+.inputTimeline [data-role='Reader'] {
+  --tone: #9fc9ff;
+}
+.inputTimeline [data-role='Proposer'] {
+  --tone: #cbb2ff;
+}
+.inputTimeline [data-role='Policy'] {
+  --tone: #8ce0c3;
+}
+.inputTimeline [data-role='Approval'] {
+  --tone: #ffcf8f;
+}
+
+.inputTimeline article:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  left: 15px;
+  top: 43px;
+  bottom: -7px;
+  border-left: 1px solid #444551;
+}
+.stepIcon {
+  display: grid;
+  place-items: center;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 12%, var(--panel));
+}
+.stepHeading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+  margin: 4px 0 3px;
+  color: var(--tone);
+  font-size: 15px;
+}
+.stepHeading span {
+  font-size: 12px;
+  color: var(--dim);
+}
+.stepLabel span {
+  font-weight: 520;
+  color: var(--dim);
+}
+.stepQuestions {
+  list-style: none;
+  margin: 9px 0 0;
+  padding: 0 14px;
+  border-radius: 10px;
+  background: #15161c;
+}
+.stepQuestions li {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: 6px;
+  padding: 10px 0;
+}
+.stepQuestions li + li {
+  border-top: 1px solid var(--line);
+}
+.stepQuestions li > span {
+  font-size: 12px;
+  color: var(--tone);
+  padding-top: 2px;
+  font-weight: 600;
+}
+.stepQuestions small {
+  display: block;
+  font-size: 12px;
+  color: var(--dim);
+}
+.stepAnswer {
+  display: flex;
+  gap: 9px;
+  align-items: baseline;
+  color: var(--tone);
+  margin-top: 3px;
+  white-space: pre-wrap;
+}
+.inputTimeline .failed {
+  color: #ffc28e;
+}
+.stepReleased,
+.stepCall {
+  white-space: pre-wrap;
+  background: #14151b;
+  padding: 10px 14px;
+  border-radius: 8px;
+  max-height: 210px;
+  overflow: auto;
+  margin-top: 6px;
+}
+.stepCall code {
+  display: block;
+}
+.stepDetails {
+  border: none;
+  padding: 6px 0 0;
+}
+.stepDetails summary {
+  color: var(--dim);
+  font-size: 12px;
+}
+.stepDetails summary:hover {
+  color: white;
+}
+.stepDetails h4 {
+  margin: 12px 0 0;
+  font-size: 12px;
+}
+.discloseStep {
+  margin-top: 8px;
+  padding: 14px;
+  border: 1px solid #68563e;
+  border-radius: 10px;
+}
+
+.mailOverview {
+  margin: 12px 0;
+}
+.mailOverview strong {
+  display: inline;
+}
+.mailOverview p {
+  margin: 6px 0;
+  line-height: 1.55;
+}
+.mailOverview details {
+  padding: 6px 0;
+  border: none;
+}
+.mailOverview summary {
+  color: var(--accent);
+}
+.jumpApproval {
+  margin-top: 10px;
+}
+.inputTimeline article[data-role='Policy'] .stepHeading {
+  display: inline-flex;
+  margin-right: 10px;
+}
+.inputTimeline article[data-role='Policy'] .stepLabel {
+  display: inline;
+  font-size: 13px;
+}
+.inputTimeline article[data-role='Policy'] .stepDetails {
+  padding-top: 2px;
+}
+.inputTimeline article[data-role='Policy'] p {
+  margin-bottom: 2px;
+}
+.proposerChat {
+  width: min(840px, 94vw);
+  max-height: 88vh;
+  padding: 0;
+  background: #1c1f29;
+  color: #d8e1ed;
+  border: 1px solid #393d4d;
+  border-radius: 16px;
+  overscroll-behavior: contain;
+}
+.proposerChat::backdrop {
+  background: #080a11cc;
+}
+.proposerChat > header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #1c1f29;
+  padding: 14px 22px;
+  border-bottom: 1px solid #343844;
+}
+.proposerChat .transcript {
+  padding: 18px clamp(20px, 5vw, 64px) 32px;
+  overflow-wrap: anywhere;
+}
+:is(.proposerChat, .turnSteps) :is(.systemPrompt, .inputMessage) {
+  border: 0;
+  padding: 0 0 14px;
+}
+:is(.proposerChat, .turnSteps) :is(.systemPrompt, .inputMessage) summary {
+  color: #c9b8fa;
+  font-size: 15px;
+}
+.modelContext dt {
+  font-weight: 600;
+}
+.modelContext dd {
+  margin: 3px 0 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.proposerChat .bubble {
+  margin: 12px 0 20px;
+}
+.proposerChat .me {
+  margin: 16px 0 22px auto;
+}
+.proposerChat .me strong {
+  display: block;
+  font-size: 13px;
+  color: #9fc9ff;
+}
+.proposerChat .me small {
+  display: block;
+  color: var(--dim);
+}
+.proposerChat .turnDivider {
+  margin: 22px 0 12px;
+}
+.proposerChat .stepQuestions {
+  margin-bottom: 14px;
+  --tone: #cbb2ff;
+}
+.proposerChat .stepAnswer {
+  --tone: #9fc9ff;
+}
+.proposerChat .failed {
+  color: #ffbf8c;
+}
+.proposerChat .commandBox {
+  position: sticky;
+  bottom: 0;
+  padding: 14px 22px;
+  background: #1c1f29;
+  border-top: 1px solid #343844;
+}
+.commandBox textarea {
+  min-height: 48px;
+  max-height: 120px;
+  resize: vertical;
+  field-sizing: content;
+  background: #262a36;
+}
+.commandBox [role='alert'] {
+  color: #ffc28e;
+}
+.proposerChat .transcript + .transcript {
+  border-top: 1px solid #343844;
+}
+
+.commandBox button {
+  white-space: nowrap;
+}
+
+.settingsContent .workspaceControls .pref {
+  min-height: 56px;
+  padding-block: 10px;
+}
+.pollInterval {
+  flex-shrink: 0;
+}
+.pollInterval input {
+  width: 88px;
+}
+
+.reviewFailure {
+  display: grid;
+  gap: 9px;
+  padding: 14px 16px;
+  margin: 6px 0;
+  background: #351d26;
+  border: 1px solid #a34555;
+  border-radius: 10px;
+  color: #ffe0e4;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+.reviewFailureHeader,
+.reviewFailureHeader strong {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #ffabb5;
+}
+.reviewFailureHeader {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.reviewFailureHeader button {
+  background: #ffb1bb;
+  color: #37121b;
+  border: 0;
+}
+.reviewFailureHeader button:hover {
+  background: #ffd2d8;
+}
+.reviewFailure summary {
+  color: #f3b9c2;
+}
+.inputTimeline [data-role='Error'] {
+  --tone: #ff9ca9;
+}
+.tag.red {
+  color: #ffabb5;
+  background: #491f2a;
+}
+
+.contactReview,
+.contactControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.contactReview .grow {
+  flex-basis: 280px;
+}
+.contactReview strong,
+.contactReview sub {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.contactControls select {
+  width: auto;
+}
+.scheduleForm {
+  display: grid;
+  gap: 14px;
+  padding: 16px 18px 0;
+}
+.scheduleForm textarea {
+  resize: vertical;
+  min-height: 96px;
+  padding: 14px;
+  font: inherit;
+  width: 100%;
+}
+.scheduleForm textarea,
+.scheduleGroup {
+  border: 1px solid #8885;
+  border-radius: 14px;
+}
+.scheduleGroup {
+  padding: 0 14px;
+}
+.scheduleRow {
+  flex-direction: row;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+  flex-wrap: wrap;
+  font-size: 14px;
+}
+.scheduleRow + .scheduleRow {
+  border-top: 1px solid #8884;
+}
+.scheduleRow select,
+.scheduleRow input {
+  width: auto;
+  max-width: 100%;
+  background: transparent;
+  border-color: transparent;
+}
+.scheduleForm summary {
+  cursor: pointer;
+  padding: 6px 0 12px;
+}
+.job header h2 {
+  overflow-wrap: anywhere;
+  text-transform: none;
+}
+.scheduleDialog {
+  width: min(680px, 94vw);
+  max-height: 94vh;
+  padding: 0;
+  color: #eee;
+  background: #303030;
+  border: none;
+  border-radius: 22px;
+  box-shadow: 0 22px 90px #0008;
+}
+.scheduleDialog::backdrop {
+  background: #050609a8;
+}
+.scheduleDialog header,
+.scheduleDialog footer {
+  position: sticky;
+  z-index: 1;
+  background: #303030;
+  display: flex;
+  align-items: center;
+  padding: 14px 20px;
+  gap: 10px;
+}
+.scheduleDialog header {
+  top: 0;
+  justify-content: space-between;
+}
+.scheduleDialog header h2 {
+  font-size: 16px;
+  font-weight: 550;
+  text-transform: none;
+}
+.scheduleDialog header button {
+  color: #bbb;
+}
+.scheduleDialog footer {
+  bottom: 0;
+}
+.scheduleDialog footer .primary {
+  background: #f3f3f3;
+  color: #202020;
+  border-radius: 20px;
+  padding: 9px 22px;
+}
+.scheduleDialog .removeJob {
+  color: #ffadad;
+}
+.scheduleDialog .scheduleForm {
+  padding: 0 21px;
+  gap: 16px;
+}
+.scheduleDialog textarea,
+.scheduleDialog .scheduleGroup {
+  border-color: #595959;
+  background: transparent;
+  border-radius: 17px;
+}
+.scheduleDialog textarea {
+  padding: 17px;
+  min-height: 120px;
+  line-height: 1.45;
+}
+.scheduleDialog textarea::placeholder {
+  color: #b0b0b0;
+}
+.scheduleDialog .scheduleRow {
+  min-height: 48px;
+  padding: 0 5px;
+  border-color: #525252;
+}
+.scheduleDialog .scheduleRow :is(select, input, span) {
+  color: #ccc;
+}
+.scheduleDialog .scheduleRow select {
+  text-align: right;
+  cursor: pointer;
+  max-width: 75%;
+}
+.scheduleDialog .scheduleRow option {
+  background: #303030;
+}
+.scheduleDialog .switch {
+  width: 32px;
+  min-width: 32px;
+  height: 20px;
+  border: none;
+  background: #494949;
+}
+.scheduleDialog .switch span {
+  width: 16px;
+  height: 16px;
+}
+.scheduleDialog .switch.on {
+  background: #2585ff;
+}
+.scheduleDialog details {
+  padding: 0;
+  border: none;
+}
+.scheduleDialog summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+  color: #ccc;
+  padding: 4px 8px;
+  font-size: 14px;
+  font-weight: 400;
+}
+.scheduleDialog summary svg {
+  width: 14px;
+}
+.scheduleDialog details[open] summary svg {
+  transform: rotate(180deg);
+}
+.scheduleDialog details .scheduleGroup {
+  margin-top: 12px;
+}
+.scheduleCard strong {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.scheduleCard sub {
+  display: block;
+  margin-top: 6px;
+}
+.scheduleCard .jobControls + .jobControls {
+  border-top: 1px solid var(--line);
+  justify-content: flex-end;
+}
+
+.scheduleDialog .scheduleRow select,
+.scheduleDialog .scheduleRow input {
+  font-size: 14px;
+  padding-right: 0;
+}
+.scheduleDialog footer .primary {
+  border-color: transparent;
+}
+.scheduleDialog textarea {
+  resize: none;
+}
+.scheduleDialog .scheduleRow .switch {
+  flex-shrink: 0;
+}
+.scheduleDialog summary::-webkit-details-marker {
+  display: none;
 }

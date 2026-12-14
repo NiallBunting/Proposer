@@ -13,11 +13,6 @@ function run() {
       app.drain()
       return bus.trace(id)
     }
-    case 'tick': {
-      const id = app.tick()
-      app.drain()
-      return bus.trace(id)
-    }
     case 'resume':
       app.drain()
       return app.pending()
@@ -40,7 +35,7 @@ function run() {
       WHERE o.state='executed' ORDER BY event DESC`)
     default:
       throw Error(
-        'Use receive FILE, inputs, trace ID, raw ID, pending, approve TOKEN, reject TOKEN, tasks, history, tick or resume'
+        'Use receive FILE, inputs, trace ID, raw ID, pending, approve TOKEN, reject TOKEN, tasks, history or resume'
       )
   }
 }

@@ -1,8 +1,17 @@
 # Architecture review and first implementation
 
+## Dreamer memory and conversations
+
+[Dreamer](README.md#scheduled-and-dreamer) adapts Pine’s private notes and shared profile.
+A journal run ID groups jobs and follow-ups. Earlier model conclusions can otherwise become
+self-reinforcing instructions across nights. The host supplies recent PA turns and checked
+interview answers under the review switch, preserving source and model boundaries. A separate
+versioned session record keeps the single model action available for useful memory changes.
+The host owns the report path and the owner controls the persona.
+
 ## Threads and scheduled work in 0.4
 
-The [PA](src/assistant.js) uses thread-scoped history, a bounded document protocol and brokered actions. A thread project is a default, not a capability boundary. Global and inline decisions share the original operation token. Only a workspace-enabled model can request documents and writes. The [proposer router](src/routing.js) matches owner source descriptions and validated hints to project files. The [Dreamer](src/dream.js) dispatches five local jobs using day-specific deduplication and independent processing checkpoints. See the [current coverage review](docs/SPEC-REVIEW.md) for the remaining gaps. Earlier architecture notes below describe the stages of development.
+The [PA](src/assistant.js) uses thread-scoped history, a bounded document protocol and brokered actions. A thread project is a default, not a capability boundary. Global and inline decisions share the original operation token. Only a workspace-enabled model can request documents and writes. The [proposer router](src/routing.js) matches owner source descriptions and validated hints to project files. The [Dreamer](src/dream.js) adapts Pine’s five jobs to the [local event queue](README.md#scheduled-and-dreamer). Publishing a batch before draining preserves order without estimating gaps between jobs. Local calendar dates deduplicate nightly work, source event IDs identify declarations and committed changes, and manual runs use fresh IDs. A separate calendar checkpoint keeps reflection independent of chat scan progress. Dreamer uses a dedicated maintenance policy for the exact @memory paths MEMORY.md and USER.md. Checking the entire rendered document at proposal and execution lets owners write longer files without hiding context or allowing partial edits to bypass limits. See the [current coverage review](docs/SPEC-REVIEW.md) for the remaining gaps. Earlier architecture notes below describe the stages of development.
 
 ## Live connections in 0.3
 
@@ -52,15 +61,34 @@ Operational state is separate from user files. The single SQLite journal holds t
 
 ## Jev and ordinary reasoning
 
-Pine's adapter explicitly names Jev and supports named servers. Its yes/no result is a probability, its choice is a named key and its score is an ordered level. Those formats do not cover the full proposed protocol. Proposer adapts Pine’s `src/systemone.ts` choice request for a single fixed question on `POST /v1/systemone`. Each connection uses Proposer’s existing vault and endpoint rules. Earlier records without a provider remain regular chat completions connections.
+The proposer uses native function calls so the host can offer only eligible operations
+and remove reader tools when the budget runs out. A provider that returns prose alone
+cannot start an operation. The journal stores checked requests and results for replay.
+Workspace Markdown helps the proposer avoid duplicates. The provider sees that context,
+and the proposer can include relevant details in a reader question or Jev state.
 
-For §9.4 the owner selects one reviewer per workspace. The offline reader still classifies raw input. The selected reviewer receives the same bounded state through either adapter. Host code checks Jev’s `answers.decision.choice` or ordinary message text against the same exact `review` and `skip` values before rechecking permissions. Failure stops evaluation so another provider never receives the context implicitly. Jev has no chat or workspace role. Further decision types remain open.
+We adapt Pine’s `src/systemone.ts` wire format for Jev choices, ordered scores and
+noul probabilities. Scores and probabilities remain numeric evidence. The host never
+turns a probability into permission. Ordinary readers extract numeric and calendar facts
+or return text for approval. Both adapters use the same independent domain validator.
+For the separate fixed task review both must supply exactly `review` or `skip`.
+A failed call never silently sends context to a different provider.
 
-1. The host owns the question, option IDs, size limits and expected type. Use Jev-style choice for a fixed vocabulary, candidate IDs and explicit Unknown/Other outcomes. For booleans prefer named choices including abstention. A calibrated threshold and uncertainty interval would be required before accepting probabilities.
-2. An ordinary reasoning model can return one constrained JSON value for dates, numbers or selections. Never forward prose, rationale, probability, response headers or provider errors. Parse the provider envelope inside the isolated adapter. Run the same independent validator on its output. Reject unsupported types or abstain.
-3. Compare both adapters on the same labelled synthetic messages for abstention, wrong-but-valid actions, malformed output rate, latency and cost before choosing. No live provider was exercised. Remote inference itself discloses the supplied context and requires a separate data-egress decision.
+[Adaptive input review](docs/dev/input-flow.md#batched-questions) uses separate stateless
+requests on the same model by default. Reader, proposer and PA share no message history.
+This simplifies setup but trusts the provider with raw inputs. Existing dedicated readers
+remain usable. The first reader answer passes a dictionary check before the three
+reserved batches. A larger vocabulary improves coverage and increases the information
+one answer can convey. Numeric bounds and choices also limit capacity without proving
+truth or confidentiality.
 
-The prototype uses six hint words, four calls, 512 characters per canonical answer, unique bounded multi-selects, finite JS numbers and second-resolution timestamps with explicit offsets. Unknown and Other are reserved outcomes after the hint. Both currently stop processing. Numeric bounds limit magnitude, not precision or channel capacity. Use scaled integers with units for money and cap precision, option entropy and cumulative disclosure across related events before expanding the protocol.
+Each regular batch can correct failed answers once while preserving its original
+question positions. This keeps three adaptive rounds available at a cost of up to
+six reader batch requests. Jev uses a single structured System One request per batch.
+The owner can release an exact field, passage or generated answer to the proposer.
+The host wraps proposed memory text with provenance and chooses the destination. These and free-form task drafts bypass
+model review and require owner approval. Private file baselines let the reader and owner
+see the same historical change after restart without reopening a possibly different file.
 
 ## Conflicts and risks
 
@@ -90,4 +118,73 @@ Browser automation, payments, purchasing and broad multi-agent coordination rema
 
 The proposer chooses the question and candidate. The host narrows the response domain before dispatch and checks the original options on return. The reader gets no executable call. The optional reviewer can select a label. A workspace PA has a different contract because task titles and document text can be open-ended. The host lists allowed tools, connections, targets and readable files before the request, validates the returned schema and rechecks permissions. Free-form writes require an exact owner decision even under Allow. See [input flow](docs/dev/input-flow.md).
 
-Custom schedules use a versioned JSON file and an independent per-run task policy. The scheduler can request only a task for the saved job. Its digest binds pending requests to the job configuration. File edits in Finder bypass the broker. Cleanup preserves event identities for cursor safety and separates file history from chat and input payloads. See [storage and testing](README.md#events-storage-and-testing).
+Custom schedules use versioned JSON. As in Pine's timers, the clock publishes work. The desktop controls map to calendar fields and Intl time zones without a cron parser. A per-job local date key deduplicates repeated hours. Each model-backed run uses Proposer’s action loop with zero reader rounds. The host binds pending actions to the saved schedule digest. The project is routing context. The model has the same workspace visibility as an unpinned Proposer. One operation per event keeps approval and recovery unambiguous, so a Dreamer tool proposal takes precedence over local maintenance. The fixed project-summary worker is retired. File edits in Finder bypass the broker. Cleanup preserves event identities for cursor safety and separates file history from chat and input payloads. See [storage and testing](README.md#events-storage-and-testing).
+
+## Event conversations
+
+Input triage accepts a [bounded group of proposals](docs/dev/input-flow.md) from a single model response. The prompt describes goals and leaves tool selection to the assistant. Linked child events preserve one operation per event and independent approval decisions. A single journal transaction keeps malformed batches from leaving partial requests. Reader calls remain sequential so the proposer can use checked answers before choosing an action.
+
+PA chat uses the Proposer function-call loop so tool permissions, reader validation and inspection approvals have a single implementation. A chat starts without an input, so [search](docs/dev/input-flow.md#searching-retained-inputs) must supply a checked ID before a reader call. Chat uses `reply` in place of silent triage completion and keeps its own thread history and approval identity. Native tool calls require a function-capable model and return timing and usage after the response completes.
+
+Chat and Inputs project the same ordered journal into turns. Pine's [chat scrolling](../pine/desktop/src/lib/chat-scroll.ts)
+informs the PA view. Inputs keeps the owner's reading position while later entries arrive.
+Journal writes schedule a coalesced desktop refresh. Opening a submitted input can therefore
+precede completion of the model calls. No second transcript store or model session is needed.
+The owner can inspect the source and decide an exact request without adding the source to PA context.
+
+The event viewer keeps its timeline. A temporary dialog reads the same trace with
+Proposer request entries included. Each request records tool names and the static
+system instruction when first used or changed. The dynamic workspace message stays
+out of these entries. Event expiry removes them with the rest of the trace.
+
+## Approval lifetime and review timeouts
+
+SQLite records the [24-hour deadline](docs/references/approvals.md#how-long-you-have)
+when a request enters the pending state. The scheduler and decision handlers check
+the same deadline, so restarting or partially answering a batch cannot extend it.
+Older journals use the last matching request trace or the event creation time.
+Disclosure expiry clears held text and queues the existing interview with its remaining
+question budget. Action expiry ends that operation to avoid automatic resubmission.
+Only a timed-out Proposer inference can repeat once, before validation or dispatch.
+This can incur another model charge. Jev and regular reader budgets stay unchanged.
+
+## Proposer tools and follow-ups
+
+A [follow-up command](docs/dev/input-flow.md#follow-up-commands-and-workspace-calls)
+is a child event so the one-operation-per-event invariant survives multiple owner
+requests. The guard keeps control of source access. The same model can inspect
+eligible workspace files and propose changes during initial review and follow-ups.
+
+Pine's [sandbox filesystem](../pine/src/sandbox-fs.ts) and [macOS profile](../pine/src/security.ts)
+use a common execution boundary for file tools and commands. Proposer adapts the
+deny-by-default process profile for read-only Bash by default. Copying a bounded snapshot
+costs startup time but keeps live project files, credentials and the journal outside
+the shell. As in Pine, the owner can turn isolation off for direct host access.
+Store this choice separately from project files. The broker still handles edit
+and write approvals and recovery. Direct Bash changes bypass that history.
+See the [workspace access rules](docs/dev/invariants.md#proposer-workspace-access).
+
+## Sender disclosure
+
+Pine's `src/sources/mail.ts` filters incoming messages by address or domain.
+Proposer uses those scopes for disclosure and continues processing unknown mail.
+The owner journal keeps [contact rules](src/contacts.js) outside worker-editable
+files. A separate request keyed by input can coexist with a task approval and
+expire independently. This keeps permission to see a sender separate from permission
+to act. See [sender disclosure](docs/references/approvals.md#sender-disclosure).
+
+## Searching earlier inputs
+
+Pine’s `src/search.ts` configures external web search. Sending personal input
+queries or quarantined text to a web provider would widen disclosure. Proposer
+instead ranks sparse keyword matches over retained records locally. This avoids a
+second sensitive corpus and follows source expiry immediately. The cost is a
+linear scan and limited synonym recall. Model-directed query expansion can help.
+The [reader protocol](docs/dev/input-flow.md#searching-retained-inputs) handles
+questions by ID. Reuse requires a separate owner choice because the existing
+disclosure prompt authorizes a specific review.
+
+`ask` takes one question about the current input or a selected search match.
+Keeping the complete reader snapshot behind [a separate disclosure call](docs/dev/input-flow.md#batched-questions)
+prevents a field selector from silently replacing a reader answer with the whole note.
+Both paths share the same round budget and owner review.

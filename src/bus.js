@@ -15,17 +15,79 @@ export class Bus {
         trust TEXT, parent INTEGER REFERENCES events(id), hops INTEGER,
         created TEXT DEFAULT CURRENT_TIMESTAMP, state TEXT, attempts INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS quarantine(event INTEGER PRIMARY KEY, raw TEXT, rejected TEXT);
+      CREATE TABLE IF NOT EXISTS contacts(value TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS contact_requests(event INTEGER PRIMARY KEY,address TEXT UNIQUE,domain TEXT,expires INTEGER DEFAULT (unixepoch()+86400));
+      CREATE TABLE IF NOT EXISTS owner_controls(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS file_grants(path TEXT PRIMARY KEY, dev INTEGER, ino INTEGER);
+      CREATE TABLE IF NOT EXISTS interviews(event INTEGER PRIMARY KEY,binding TEXT,history TEXT,pending TEXT);
+      CREATE TABLE IF NOT EXISTS shared_summaries(input INTEGER,event INTEGER,round INTEGER,slot INTEGER,PRIMARY KEY(input,event,round,slot));
+      CREATE TABLE IF NOT EXISTS review_failures(event INTEGER, at TEXT DEFAULT CURRENT_TIMESTAMP, detail TEXT);
+      CREATE INDEX IF NOT EXISTS review_failure_event ON review_failures(event);
       CREATE TABLE IF NOT EXISTS trace(event INTEGER, at TEXT DEFAULT CURRENT_TIMESTAMP, detail TEXT);
       CREATE INDEX IF NOT EXISTS trace_event ON trace(event);
       CREATE INDEX IF NOT EXISTS events_parent ON events(parent);
       CREATE INDEX IF NOT EXISTS events_state ON events(state);
       CREATE TABLE IF NOT EXISTS operations(
         token TEXT PRIMARY KEY, event INTEGER UNIQUE, actor TEXT, plan TEXT, state TEXT, approved INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS approval_deadlines(event INTEGER PRIMARY KEY, expires INTEGER);
+      CREATE INDEX IF NOT EXISTS approval_due ON approval_deadlines(expires);
+      CREATE TRIGGER IF NOT EXISTS pending_action AFTER INSERT ON operations WHEN NEW.state='pending'
+        BEGIN INSERT INTO approval_deadlines VALUES(NEW.event,unixepoch()+86400); END;
+      CREATE TRIGGER IF NOT EXISTS action_wait AFTER UPDATE OF state ON operations
+        WHEN NEW.state='pending' AND OLD.state!='pending'
+        BEGIN INSERT INTO approval_deadlines VALUES(NEW.event,unixepoch()+86400); END;
+      CREATE TRIGGER IF NOT EXISTS action_decided AFTER UPDATE OF state ON operations
+        WHEN OLD.state='pending' AND NEW.state!='pending'
+        BEGIN DELETE FROM approval_deadlines WHERE event=NEW.event; END;
+      CREATE TRIGGER IF NOT EXISTS disclosure_wait AFTER UPDATE OF state ON events
+        WHEN NEW.state='disclosure' AND OLD.state!='disclosure'
+        BEGIN INSERT INTO approval_deadlines VALUES(NEW.id,unixepoch()+86400); END;
+      CREATE TRIGGER IF NOT EXISTS disclosure_decided AFTER UPDATE OF state ON events
+        WHEN OLD.state='disclosure' AND NEW.state!='disclosure'
+        BEGIN DELETE FROM approval_deadlines WHERE event=NEW.id; END;
+      -- Recover the request time for journals created before deadlines existed.
+      INSERT OR IGNORE INTO approval_deadlines
+        SELECT e.id, unixepoch(coalesce((SELECT max(at) FROM trace WHERE event=e.id AND
+          (json_extract(detail,'$.state')='pending' OR json_extract(detail,'$.gate')='proposal'
+           OR json_extract(detail,'$.outcome') LIKE 'Awaiting % approval')),e.created))+86400
+        FROM events e LEFT JOIN operations o ON o.event=e.id
+        WHERE e.state='disclosure' OR o.state='pending';
       CREATE TABLE IF NOT EXISTS versions(
         event INTEGER PRIMARY KEY, file TEXT, actor TEXT, before TEXT, after TEXT,
         at TEXT DEFAULT CURRENT_TIMESTAMP);
     `)
     this.run('INSERT INTO secrets SELECT ? WHERE NOT EXISTS (SELECT 1 FROM secrets)', randomBytes(32))
+  }
+
+  expireApprovals(now = Date.now()) {
+    const due = 'SELECT event FROM approval_deadlines WHERE expires<=?'
+    const seconds = Math.floor(now / 1000)
+    if (!this.one(due, seconds) && !this.one('SELECT 1 FROM contact_requests WHERE expires<=?', seconds))
+      return false
+    const sweep = () => {
+      for (const { event } of this.all(
+        'DELETE FROM contact_requests WHERE expires<=? RETURNING event',
+        seconds
+      ))
+        this.log(event, { actor: 'host', outcome: 'Contact request expired after 24 hours' })
+      for (const { event } of this.all(due, seconds)) {
+        const rejected = this.run(
+          "UPDATE operations SET state='rejected',approved=0 WHERE event=? AND state='pending'",
+          event
+        )
+        const outcome = 'Approval expired after 24 hours'
+        if (rejected.changes) {
+          this.log(event, { actor: 'host', state: 'rejected', outcome })
+          continue
+        }
+        // Reserved answers are Unknown until shared. Preserve earlier owner decisions.
+        this.run("UPDATE interviews SET pending='[]' WHERE event=?", event)
+        this.run("UPDATE events SET state='agent' WHERE id=? AND state='disclosure'", event)
+        this.log(event, { actor: 'host', outcome: outcome + '. Unanswered disclosures declined.' })
+      }
+      return true
+    }
+    return this.db.isTransaction ? sweep() : this.transaction(sweep)
   }
 
   run(sql, ...args) {
@@ -69,6 +131,7 @@ export class Bus {
 
   log(id, detail) {
     this.run('INSERT INTO trace(event,detail) VALUES(?,?)', id, JSON.stringify(detail))
+    this.onStep?.()
   }
 
   trace(id) {

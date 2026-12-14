@@ -6,5 +6,13 @@ export function activeModels(connections) {
   const jev = enabled.find((c) => c.provider === 'jev')
   const chat = regular.length === 1 ? regular[0] : regular.find((c) => c.chat)
   const review = jev ?? (regular.length === 1 ? regular[0] : regular.find((c) => c.propose))
-  return { chat, review }
+  const readers = {}
+  for (const c of enabled) {
+    if (c.provider === 'reader') readers.normal = c
+    if (c.provider === 'reader-jev') readers.jev = c
+  }
+  // The chat completion protocol is stateless. The host supplies fresh messages per role.
+  if (chat) readers.normal ??= chat
+  if (jev) readers.jev ??= jev
+  return { chat, review, readers }
 }

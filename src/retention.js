@@ -6,12 +6,15 @@ export function expire(bus, { eventDays, conversationDays }, now) {
   return bus.transaction(() => {
     bus.db.exec(`CREATE TEMP TABLE IF NOT EXISTS expired_ids(id INTEGER PRIMARY KEY);
       DELETE FROM expired_ids;`)
-    const settled = `e.state IN ('done','failed') AND (o.state IS NULL OR o.state IN
+    const settled = `e.state IN ('done','failed','no_action_needed') AND (o.state IS NULL OR o.state IN
       ('executed','rejected','blocked','failed','conflict','skipped'))`
     if (eventDays)
       bus.run(
         `INSERT INTO expired_ids SELECT e.id FROM events e LEFT JOIN operations o ON e.id=o.event
-      WHERE e.parent IS NULL AND e.topic NOT IN ('expired','chat.received') AND e.created<? AND ${settled}`,
+      WHERE e.parent IS NULL AND e.topic NOT IN ('expired','chat.received') AND e.created<? AND ${settled}
+      AND NOT EXISTS (SELECT 1 FROM events child WHERE child.parent=e.id AND child.state IN ('agent','disclosure'))
+      AND NOT EXISTS (SELECT 1 FROM events child JOIN operations op ON op.event=child.id
+        WHERE child.parent=e.id AND op.state IN ('pending','evaluating','authorised','writing','dispatching','uncertain'))`,
         cutoff(eventDays)
       )
     if (conversationDays) {
@@ -29,7 +32,11 @@ export function expire(bus, { eventDays, conversationDays }, now) {
     bus.db.exec(`INSERT OR IGNORE INTO expired_ids WITH RECURSIVE tree(id) AS
       (SELECT id FROM expired_ids UNION ALL SELECT events.id FROM events JOIN tree ON events.parent=tree.id)
       SELECT id FROM tree;
+      DELETE FROM review_failures WHERE event IN expired_ids;
       DELETE FROM trace WHERE event IN expired_ids;
+      DELETE FROM shared_summaries WHERE event IN expired_ids OR input IN expired_ids;
+      DELETE FROM interviews WHERE event IN expired_ids;
+      DELETE FROM contact_requests WHERE event IN expired_ids;
       DELETE FROM quarantine WHERE event IN expired_ids;
       DELETE FROM operations WHERE event IN expired_ids AND event NOT IN (SELECT event FROM versions);
       UPDATE operations SET plan=json_object('call',json_object('project',json_extract(plan,'$.call.project')))

@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import assert from 'node:assert/strict'
-import { calendar, deliver, complete, mailbox, poll } from '../src/connectors.js'
+import { calendar, deliver, complete, proposerTurn, jevBatch, mailbox, poll } from '../src/connectors.js'
 
 const root = mkdtempSync(join(tmpdir(), 'protocols-'))
 const servers = []
@@ -17,7 +17,8 @@ async function listen(s) {
 }
 try {
   let put,
-    etag = 'first'
+    etag = 'first',
+    feedRev = 'one'
   const port = await listen(
     createServer(async (req, res) => {
       let data = ''
@@ -38,6 +39,11 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
         const request = JSON.parse(data)
         assert.equal(req.headers.authorization, 'Bearer test')
         assert.equal(request.model, 'jev-latest')
+        if (request.questions.q0) {
+          assert.deepEqual(Object.keys(request.questions), ['q0', 'q1'])
+          assert.deepEqual(request.state, { context: 'Accounts', untrusted: 'Synthetic invoice' })
+          return res.end(JSON.stringify({ answers: { q0: { choice: 'true' }, q1: { choice: 'GBP' } } }))
+        }
         assert.equal(request.questions.decision.type, 'choice')
         assert.deepEqual(Object.keys(request.questions.decision.criteria), ['review', 'skip'])
         assert.equal(request.state.context, 'Connection test')
@@ -45,7 +51,42 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
           JSON.stringify({ answers: { decision: { type: 'choice', choice: 'review', confidence: 0.8 } } })
         )
       } else if (req.url === '/v1/chat/completions' && JSON.parse(data).model === 'local') {
+        const request = JSON.parse(data)
+        if (request.tools) {
+          assert.equal(request.tool_choice, 'required')
+          assert.equal(request.parallel_tool_calls, request.messages[0].content === 'memory_note')
+          if (request.messages[0].content === 'no_action_needed') {
+            assert.deepEqual(request.messages.pop(), { role: 'user', content: 'Include state.' })
+            assert.doesNotMatch(JSON.stringify(request.messages), /Include state/)
+          }
+          const [assistant, result] = request.messages.slice(-2)
+          assert.equal(result.role, 'tool')
+          assert.equal(result.tool_call_id, assistant.tool_calls[0].id)
+          assert.deepEqual(JSON.parse(result.content), [5])
+          const fn = {
+            type: 'function',
+            id: 'one',
+            function: { name: request.messages[0].content, arguments: '{"reason":"Finished"}' }
+          }
+          if (fn.function.name === 'broken') fn.function = { name: 'no_action_needed', arguments: '{broken' }
+          if (fn.function.name === 'duplicate')
+            fn.function = { name: 'no_action_needed', arguments: '{"reason":"first","reason":"second"}' }
+          const calls = {
+            plain: [],
+            multiple: [fn, fn],
+            memory_note: [fn, { ...fn, id: 'two', function: { ...fn.function, name: 'create_task' } }]
+          }[fn.function.name] ?? [fn]
+          return res.end(
+            JSON.stringify({ choices: [{ message: { content: '{"next":"propose"}', tool_calls: calls } }] })
+          )
+        }
         res.end(JSON.stringify({ choices: [{ message: { content: 'review', tool_calls: [] } }] }))
+      } else if (req.method === 'GET' && req.url === '/feed.ics') {
+        res
+          .writeHead(200, { 'content-type': 'text/calendar; charset=utf-8' })
+          .end(
+            `BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:team\r\nSUMMARY:Team sync ${feedRev}\r\nDESCRIPTION:first\r\n  line two\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:fixed\r\nSUMMARY:Fixed meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n`
+          )
       } else res.writeHead(404).end()
     })
   )
@@ -72,10 +113,76 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
   assert.equal(put.headers['if-none-match'], '*')
   assert.ok(put.data.includes('DTSTART:20270102T130000Z\r\n'))
   assert.ok(put.data.includes('SUMMARY:Meeting\\, café\\; こんにちは'))
+  const feed = { type: 'calendar', kind: 'ical', url: url + '/feed.ics' }
+  const baseline = await calendar(feed, '')
+  assert.equal(baseline.records.length, 0)
+  assert.equal((await calendar(feed, '', baseline.cursor)).records.length, 0)
+  feedRev = 'two'
+  const changed = await calendar(feed, '', baseline.cursor)
+  assert.equal(changed.records.length, 1)
+  assert.equal(changed.records[0].change, 'changed')
+  assert.match(changed.records[0].body, /Team sync two/)
+  assert.match(changed.records[0].body, /DESCRIPTION:first line two/)
+  await assert.rejects(
+    deliver(
+      { ...feed, enabled: true },
+      '',
+      root,
+      {
+        tool: 'calendar.create',
+        title: 'Meeting',
+        start: '2027-01-02T13:00:00.000Z',
+        end: '2027-01-02T14:00:00.000Z'
+      },
+      'x'
+    ),
+    /read-only/
+  )
   assert.equal(await complete({ url: url + '/v1', model: 'local' }, '', 'test', 'review'), 'review')
+  const turn = (system) =>
+    proposerTurn(
+      { url: url + '/v1', model: 'local' },
+      '',
+      system,
+      {
+        proposalLimit: system === 'memory_note' ? 2 : 1,
+        readerValidationError: system === 'no_action_needed' ? 'Include state.' : undefined,
+        markdown: {},
+        input: 'Test',
+        history: [[{ answer: 5 }]],
+        calls: [{ name: 'safetype', args: {} }]
+      },
+      ['no_action_needed', 'memory_note', 'create_task'].map((name) => ({
+        type: 'function',
+        function: { name }
+      }))
+    )
+  assert.deepEqual(
+    (await turn('memory_note')).map((call) => call.name),
+    ['memory_note', 'create_task']
+  )
+  for (const bad of ['plain', 'multiple', 'email_send'])
+    await assert.rejects(turn(bad), /one offered proposer tool/)
+  await assert.rejects(turn('duplicate'), /Malformed tool arguments/)
+  await assert.rejects(turn('broken'), (error) => {
+    assert.equal(error.name, 'SyntaxError')
+    assert.deepEqual(error.reviewCalls, [{ name: 'no_action_needed', args: '{broken' }])
+    return true
+  })
+  assert.deepEqual(await turn('no_action_needed'), { name: 'no_action_needed', args: { reason: 'Finished' } })
   for (const base of [url, url + '/v1/'])
     await poll({ type: 'model', provider: 'jev', url: base, model: 'jev-latest' }, 'test')
-  console.log('CalDAV REPORT, create-only PUT, model chat and Jev System One passed')
+  const batch = await jevBatch(
+    { url, model: 'jev-latest' },
+    'test',
+    { context: 'Accounts', untrusted: 'Synthetic invoice' },
+    {
+      q0: { type: 'choice', criteria: { true: 'Yes', false: 'No' } },
+      q1: { type: 'choice', criteria: { GBP: 'Pounds', USD: 'Dollars' } }
+    }
+  )
+  assert.deepEqual(batch, { q0: { choice: 'true' }, q1: { choice: 'GBP' } })
+  console.log('CalDAV REPORT, iCal feed GET, create-only PUT, model chat and Jev System One passed')
   const key = join(root, 'key.pem'),
     cert = join(root, 'cert.pem')
   execFileSync(

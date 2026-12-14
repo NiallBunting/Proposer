@@ -29,9 +29,12 @@
   "productName": "Proposer",
   "version": "0.5.0",
   "dependencies": {
+    "diff": "^9.0.0",
     "fast-xml-parser": "^5.12.1",
     "imapflow": "^2.12.4",
     "mailparser": "^3.15.5",
-    "nodemailer": "^10.6.7"
+    "nodemailer": "^10.6.7",
+    "undici": "^7.30.5",
+    "word-list": "^4.1.0"
   }
 }

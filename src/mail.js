@@ -21,9 +21,38 @@ export function metadata(key, { id, from, body }) {
   return { sender: tag('local', domain, local) + '@' + tag('domain', domain), source: 'fixture' }
 }
 
+const noteFolders = { mail: 'emailtool', fixture: 'emailtool', watcher: 'filetool', calendar: 'caltool' }
+const segment = (part) =>
+  String(part ?? '')
+    .replace(/[^A-Za-z0-9._-]/g, '_')
+    .slice(0, 60) || '_'
+
+// The data worth keeping, bounded, for an approval-gated memory note.
+export function memoryNote(meta, sourceText) {
+  const user =
+    meta.source === 'mail' || meta.source === 'fixture' ? meta.sender?.split('@')[0] : meta.connection
+  return {
+    tool: 'memory.note',
+    project: '@memory',
+    path: [
+      noteFolders[meta.source] || 'sources',
+      segment(user),
+      segment(meta.name || 'source'),
+      `${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.md`
+    ].join('/'),
+    body: `# Memory note\n\nsource: ${meta.source}\nfrom: ${meta.sender || meta.name || meta.connection}\nsaved: ${new Date().toISOString()}\n\n${sourceText.slice(0, 4000)}`
+  }
+}
+
 // This function receives only a snapshot and a bounded question channel.
 export function propose(meta, context, ask) {
   const hint = ask({ id: 'topic', type: 'hint', options: vocabulary })
+  const memorable = ask({
+    id: 'memorable',
+    type: 'boolean',
+    prompt: 'Is there anything worth keeping as a memory?'
+  })
+  if (memorable === true) context.requestNote?.()
   if (!context.outputs.includes('projects.create_task')) return
   if (
     ask({
