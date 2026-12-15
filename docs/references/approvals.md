@@ -27,6 +27,8 @@ stable per address and domain. Open **Approvals** for a new sender, choose what
 Proposer may see across all mailboxes, then click **Allow**. For a message from
 `alice@example.com` you can choose
 
+- **This address only** to show Alice's full address without recognising the domain:
+  other senders there remain username and domain codes and still prompt individually.
 - **This username and whitelist domain** to show Alice's full address and to recognise
   the domain: other senders there show a stable username code followed by `@example.com`
   and still prompt individually.
@@ -224,8 +226,10 @@ Older failures have no saved details.
 
 Choose **Retry review** to ask Proposer for a fresh decision on the same input.
 Previous attempts remain visible. Current permissions and normal approval rules
-apply. Retry is unavailable after the original expires or when an operation
-already exists. Resolve any outstanding approval or uncertain delivery separately.
+apply. Responses with invalid or simultaneous tool calls usually receive one automatic
+correction before the review fails; the processing history shows that guidance.
+Retry is unavailable after the original expires or when an operation already exists.
+Resolve any outstanding approval or uncertain delivery separately.
 
 ## Proposal limit
 
@@ -238,3 +242,9 @@ A receipt might only merit a memory note. Review each proposal separately.
 If two proposals change the same file, review the refreshed contents of the second
 after approving the first. Reader questions, direct chat and scheduled jobs have
 their own limits.
+
+In the same settings, **Maximum tool calls per review** (default 32, range 1–100)
+bounds one review: searches, workspace reads, reader questions and actions all
+count. A review continues after an action is recorded so the assistant can gather
+more evidence or act again until the goal is met or the budget runs out. Recorded
+actions keep their own approvals; a stopped review leaves them for you to review.

@@ -139,12 +139,16 @@ export function mode(config, name) {
   return value
 }
 
+// The Dreamer's private files inside @memory. dreamer/dreams/ stays host-written.
+export const isDreamerFile = (file) => typeof file === 'string' && file.split('/')[0] === 'dreamer'
+
 export function decide(config, actor, call, worker) {
   if (
-    call.project === '@dreamer' &&
+    call.project === '@memory' &&
     actor === 'proposer' &&
     worker === 'dream.run' &&
-    ['workspace.write', 'workspace.edit'].includes(call.tool)
+    ['workspace.write', 'workspace.edit'].includes(call.tool) &&
+    isDreamerFile(call.path)
   ) {
     if (
       !config.workspaceTools ||
@@ -152,8 +156,8 @@ export function decide(config, actor, call, worker) {
       !tools[call.tool].valid(call, { sandbox: true })
     )
       return 'off'
-    // Never let evidence rewrite the persona, even on case-insensitive volumes.
-    if (/^agent[.]md$/i.test(call.path) || /^dreams\//i.test(call.path)) return 'off'
+    // Session records belong to the host, never to model-driven edits.
+    if (/^dreamer\/dreams\//i.test(call.path)) return 'off'
     return 'allow'
   }
   const allowed = {

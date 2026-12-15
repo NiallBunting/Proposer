@@ -55,6 +55,8 @@ export function validateConnection(c, projects) {
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Invalid port')
   } else if (c.type === 'watcher') {
     if (!isAbsolute(c.path)) throw Error('Choose an absolute file or folder path')
+    if (c.trustFileNames !== undefined && typeof c.trustFileNames !== 'boolean')
+      throw Error('Trust file names must be on or off')
   } else {
     if (c.type === 'calendar') {
       const kind = c.kind || 'caldav'
@@ -162,7 +164,7 @@ export async function proposerTurn(
   c,
   key,
   system,
-  { history, calls, markdown, input, readerValidationError, proposalLimit = 1, ...context },
+  { history, calls, markdown, input, readerValidationError, ownerNotice, proposalLimit = 1, ...context },
   tools,
   stats
 ) {
@@ -196,6 +198,8 @@ export async function proposerTurn(
   })
   // The correction concerns the latest attempt, after all checked reader answers.
   if (readerValidationError) messages.push({ role: 'user', content: readerValidationError })
+  // Owner rejections and held approvals are durable feedback for every later turn.
+  if (ownerNotice) messages.push({ role: 'user', content: ownerNotice })
   const response = await modelRequest(c, chatEndpoint(c), key, {
     model: c.model,
     messages,
@@ -333,7 +337,7 @@ export async function complete(c, key, system, prompt, stats) {
   return checkedReply(content, finish, sawTool)
 }
 
-export async function mailbox(c, password, cursor, latest = false, Client = ImapFlow) {
+export async function mailbox(c, password, cursor, latest = false, Client = ImapFlow, backfill = 0) {
   const client = new Client({
     host: c.host,
     port: c.port,
@@ -354,43 +358,52 @@ export async function mailbox(c, password, cursor, latest = false, Client = Imap
     const last = box.uidNext - 1
     const records = []
     let at = cursor?.validity === validity ? cursor.last : last
-    if ((latest && box.exists) || at < last) {
-      const uids = latest
+    let uids
+    if (backfill) {
+      // Historical import: the newest N messages. Re-imports deduplicate on event origin.
+      uids = box.exists
+        ? (await client.search({ uid: Math.max(1, last - backfill + 1) + ':*' }, { uid: true }))
+            .filter((uid) => uid <= last)
+            .sort((a, b) => a - b)
+        : []
+    } else if ((latest && box.exists) || at < last) {
+      uids = latest
         ? [(await client.fetchOne(String(box.exists), { uid: true })).uid]
         : (await client.search({ uid: at + 1 + ':*' }, { uid: true }))
             .filter((uid) => uid > at && uid <= last)
             .sort((a, b) => a - b)
             .slice(0, 20)
-      for (const uid of uids) {
-        const item = await client.fetchOne(
-          String(uid),
-          { uid: true, source: { maxLength: 524288 } },
-          { uid: true }
-        )
-        if (!item?.source) throw Error('Message unavailable')
-        const parsed = await simpleParser(item.source, {
-          skipImageLinks: true,
-          skipTextToHtml: true,
-          maxHtmlLengthToParse: 524288
-        })
-        const from = parsed.from?.value[0]?.address || ''
-        records.push({
-          key: validity + '/' + uid,
-          from,
-          // Display fields for the owner's view. The text stays in quarantine, never in events.
-          to: (parsed.to?.value || [])
-            .map((v) => v?.address || '')
-            .filter(Boolean)
-            .join(', '),
-          subject: parsed.subject || '',
-          date: parsed.date instanceof Date ? parsed.date.toISOString() : parsed.date || '',
-          body: [parsed.subject, parsed.text].filter(Boolean).join('\n').slice(0, 65536),
-          change: 'received'
-        })
-        at = uid
-      }
     }
-    return { cursor: latest ? cursor : { validity, last: at }, records }
+    for (const uid of uids ?? []) {
+      const item = await client.fetchOne(
+        String(uid),
+        { uid: true, source: { maxLength: 524288 } },
+        { uid: true }
+      )
+      if (!item?.source) throw Error('Message unavailable')
+      const parsed = await simpleParser(item.source, {
+        skipImageLinks: true,
+        skipTextToHtml: true,
+        maxHtmlLengthToParse: 524288
+      })
+      const from = parsed.from?.value[0]?.address || ''
+      records.push({
+        key: validity + '/' + uid,
+        from,
+        // Display fields for the owner's view. The text stays in quarantine, never in events.
+        to: (parsed.to?.value || [])
+          .map((v) => v?.address || '')
+          .filter(Boolean)
+          .join(', '),
+        subject: parsed.subject || '',
+        date: parsed.date instanceof Date ? parsed.date.toISOString() : parsed.date || '',
+        body: [parsed.subject, parsed.text].filter(Boolean).join('\n').slice(0, 65536),
+        change: 'received'
+      })
+      at = uid
+    }
+    const highWater = { validity, last: Math.max(at, last) }
+    return { cursor: latest ? cursor : backfill ? highWater : { validity, last: at }, records }
   } finally {
     client.close()
   }
@@ -565,8 +578,8 @@ export async function calendar(c, password, cursor) {
   return delta(entries, cursor)
 }
 
-export async function poll(c, secret, root, cursor, latest = false) {
-  if (c.type === 'mail') return mailbox(c, secret, cursor, latest)
+export async function poll(c, secret, root, cursor, latest = false, backfill = 0) {
+  if (c.type === 'mail') return mailbox(c, secret, cursor, latest, ImapFlow, backfill)
   if (c.type === 'watcher') return watch(c, root, cursor)
   if (c.type === 'calendar') return calendar(c, secret, cursor)
   if (['jev', 'reader-jev'].includes(c.provider))

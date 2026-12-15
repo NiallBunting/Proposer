@@ -27,10 +27,11 @@ itself works like a project page. New installations open the **Sample workspace*
    **Check now** polls once. The first check baselines the source without replaying history.
 3. **Settings → Proposer → Outputs** chooses Ask, Allow or Off for internal review tasks and
    summaries: Ask creates an exact request in Approvals, Allow performs explicit calls
-   immediately, Off hides the form and fails execution. Each connection has its own Outputs tab
+   immediately, Off hides the form and fails execution. Each connection has its own Tools tab
    with the same three modes for its agent tools (email.send, files.create, folders.create,
    calendar.create): Ask waits in Approvals, Allow runs the validated call straight away and Off
-   removes the tool from the agent. Proposer requests from guarded inputs always require
+   removes the tool from the agent. One-time triggers such as backfilling history live under the
+   connection's Triggers tab. Proposer requests from guarded inputs always require
    approval for external outputs, even on Allow connections. Connection outputs exist
    only as agent tool calls. **Settings → System → Prompts** shows the model-backed prompts
    and tool schemas. The fixed WebAssembly reader has no prompt.
@@ -211,12 +212,13 @@ edits and condensed drafts. Choose Ask to review each change or Off to stop main
 Disabled workspace tools stay disabled. AGENT.md, SOUL.md and other files follow the normal Edit and Write
 permissions. Inspect or restore earlier versions in Memory.
 
-Use **Settings → Dreamer → Open workspace** to inspect private notes and the versioned
-record for each job in `dreams/`. These files persist independently of chat retention.
-Dreamer can write private notes without approval, including in new subfolders. Turning off
-workspace tools or the relevant write or edit tool blocks model changes. Proposer reserves
-`dreams/` for session records and `AGENT.md` for the owner-editable persona. Upgrades replace
-only known, unchanged defaults. The workspace stays out of the project list.
+Private notes live under `dreamer/` inside the **Personal memory** workspace, and the
+versioned session record for each job lands in `dreamer/dreams/`. These files persist
+independently of chat retention. Dreamer can write private notes without approval,
+including in new subfolders; `dreamer/dreams/` is reserved for session records. Turning off
+workspace tools or the relevant write or edit tool blocks model changes. The owner-editable
+persona is the **Agent prompt** setting under **Settings → Dreamer**, opened in a small
+editor with Save and Discard.
 
 **Review PA conversations** is off by default. When enabled, the chat model can review up to
 16 recent PA turns across threads (including archived threads, up to 1,200 characters per side)

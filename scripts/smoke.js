@@ -14,7 +14,8 @@ const app = await electron.launch({
   env: { ...process.env, PROPOSER_HOME: join(dir, 'home') },
   timeout: 15000
 })
-let failNextReview = false
+// Two broken turns exhaust the review's single correction allowance before it fails.
+let failNextReview = 0
 const proposerTurns = []
 // A watcher can finish between the email decision and the next UI refresh.
 const lastEmailTurn = () => proposerTurns.findLast((turn) => turn[1].content.includes('A new email'))
@@ -71,21 +72,26 @@ const server = createServer((req, res) => {
                         reason: 'Check the project.'
                       })
                     }
-                  : {
-                      name: 'write',
-                      arguments: JSON.stringify({
-                        project: 'test-project',
-                        path: 'cabin.md',
-                        after: 'Check cabin 4417',
-                        reason: 'Save the requested reminder.'
-                      })
-                    }
+                  : snapshot.takenActions?.length
+                    ? {
+                        name: 'no_action_needed',
+                        arguments: JSON.stringify({ reason: 'Reminder saved.' })
+                      }
+                    : {
+                        name: 'write',
+                        arguments: JSON.stringify({
+                          project: 'test-project',
+                          path: 'cabin.md',
+                          after: 'Check cabin 4417',
+                          reason: 'Save the requested reminder.'
+                        })
+                      }
                 : {
                     name: answered ? 'no_action_needed' : 'ask',
                     arguments: JSON.stringify(answered ? { reason: 'Booking noted.' } : { question })
                   }
-          if (failNextReview) {
-            failNextReview = false
+          if (failNextReview > 0) {
+            failNextReview--
             fn.arguments = '{broken'
           }
           return res.end(
@@ -172,9 +178,11 @@ try {
   await text('Review PA conversations').waitFor()
   await page.getByLabel('MEMORY.md limit').waitFor()
   await page.getByLabel('USER.md limit').waitFor()
-  await click('Open workspace')
-  await text('Dreamer workspace').waitFor()
-  await page.locator('.fileTree button').filter({ hasText: 'AGENT.md' }).waitFor()
+  await click('Edit prompt')
+  const promptEditor = page.getByRole('dialog', { name: 'Agent prompt' })
+  await promptEditor.waitFor()
+  assert.ok((await promptEditor.getByLabel('Agent prompt').inputValue()).length > 0)
+  await promptEditor.getByRole('button', { name: 'Discard' }).click()
   await nav('Settings')
   await page.locator('.settingsNav').getByText('General', { exact: true }).click()
   const modelTimeout = page.getByLabel('Model timeout (minutes)')
@@ -206,6 +214,17 @@ try {
   }
   await click('Outputs')
   await page.getByLabel('projects.create_task').selectOption('allow')
+  // Saving the quiet period to the polling interval's own value must not collide
+  // the two settings' reconciliation keys and duplicate the polling row.
+  await page.locator('.settingsNav').getByText('File / Folder Watcher').click()
+  const pollInput = page.getByLabel('Poll every (seconds)')
+  const waitRow = page.locator('.row.pref').filter({ hasText: 'Wait after a change' })
+  await page.getByLabel('Wait after a change (seconds)').fill(await pollInput.inputValue())
+  await waitRow.locator('.pollInterval button').click()
+  await waitRow.locator('.pollInterval button:disabled').waitFor()
+  await page.waitForTimeout(500)
+  assert.equal(await page.locator('.row.pref').filter({ hasText: 'Polling interval' }).count(), 1)
+  assert.equal(await waitRow.count(), 1)
   await nav('Inputs')
   await click('Add input')
   await click('Process input')
@@ -390,7 +409,7 @@ try {
   await page.locator('.settingsContent').getByText('Add connection').click()
   await page.getByLabel('File or folder path').fill(watched)
   await page.getByRole('switch').click()
-  await page.locator('.tabs').getByText('Inputs', { exact: true }).click()
+  await page.locator('.tabs').getByText('Triggers', { exact: true }).click()
   assert.equal(await poll.count(), 0)
   await click('Save')
   await text('Connection saved').waitFor()
@@ -469,7 +488,7 @@ try {
   await nav('Inputs')
   await click('Add input')
   await page.locator('textarea[name=body]').fill('Invoice for cabin 4417. Private remainder.')
-  failNextReview = true
+  failNextReview = 2
   await click('Process input')
   const failure = page
     .locator('.inputTimeline .reviewFailure')

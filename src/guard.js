@@ -81,15 +81,8 @@ export function validate(q, value) {
       )
         return value
       break
-    case 'integer':
-    case 'decimal':
-      if (
-        Number.isFinite(value) &&
-        value >= q.min &&
-        value <= q.max &&
-        (q.type === 'decimal' || Number.isSafeInteger(value))
-      )
-        return value
+    case 'number':
+      if (Number.isFinite(value) && value >= q.min && value <= q.max) return value
       break
     case 'date':
       if (date(value)) return value

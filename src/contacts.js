@@ -87,6 +87,19 @@ export function visibleSender(bus, from) {
   return local + '@' + domainTag
 }
 
+// Stable, non-revealing pseudonym for senders the owner has not shared. The username and
+// domain appear as HMAC codes, so the model can correlate a sender across inputs without
+// learning the address. Mirrors the pseudonym stored in the event metadata.
+export function senderAlias(bus, from) {
+  const contact = parse(from)
+  if (!contact?.address) return 'hidden@hidden'
+  return metadata(bus.one('SELECT key FROM secrets').key, {
+    id: 'contact',
+    from: contact.address,
+    body: ''
+  }).sender
+}
+
 // Whitelisted role usernames pass through without a decision; everyone else prompts.
 export function requestContact(bus, event, from) {
   const contact = parse(from)
@@ -133,9 +146,11 @@ export function updateContact(bus, { action, value, event }) {
       else bus.run('DELETE FROM contacts WHERE value=?', entry)
       return
     }
-    // The tray offers two grants: this username plus its domain, or every username.
+    // The tray offers three grants: this address only, this address plus its domain, or every username.
     const request = bus.one('SELECT address,domain FROM contact_requests WHERE event=?', event)
-    if (!request || !['both', 'all', 'decline'].includes(action)) throw Error('Contact request unavailable')
+    if (!request || !['both', 'all', 'address', 'decline'].includes(action))
+      throw Error('Contact request unavailable')
+    if (action === 'address') add(request.address)
     if (action === 'both') {
       add(request.address)
       add(request.domain)

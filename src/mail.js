@@ -31,15 +31,20 @@ const segment = (part) =>
 export function memoryNote(meta, sourceText) {
   const user =
     meta.source === 'mail' || meta.source === 'fixture' ? meta.sender?.split('@')[0] : meta.connection
+  // Dreamer notes file under the Dreamer's own folder; other sources keep their prefix.
+  const folders =
+    meta.source === 'dream.run'
+      ? ['dreamer', 'memories']
+      : [noteFolders[meta.source] || 'sources', segment(user)]
   return {
     tool: 'memory.note',
     project: '@memory',
-    path: [
-      noteFolders[meta.source] || 'sources',
-      segment(user),
-      segment(meta.name || 'source'),
-      `${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.md`
-    ].join('/'),
+    path: folders
+      .concat(
+        segment(meta.name || 'source'),
+        `${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.md`
+      )
+      .join('/'),
     body: `# Memory note\n\nsource: ${meta.source}\nfrom: ${meta.sender || meta.name || meta.connection}\nsaved: ${new Date().toISOString()}\n\n${sourceText.slice(0, 4000)}`
   }
 }

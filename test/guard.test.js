@@ -12,8 +12,7 @@ for (const [type, good, bad] of [
   ['enum', 'a', [['a'], 'A', 'c']],
   ['choice', 'b', [{ choice: 'a' }, 'b\n']],
   ['multiple', ['a', 'b'], [[], ['a', 'a'], ['a', 'c'], ['a', 'b', 'd']]],
-  ['integer', 2, [2.1, true, '2', -1, Infinity, 3]],
-  ['decimal', 1.25, [NaN, -1, '1.25', 3]],
+  ['number', 1.25, [NaN, -1, '1.25', 3, true, '2', Infinity]],
   ['date', '2028-02-29', ['2027-02-29', '2026-04-31', '2026-4-3']],
   [
     'datetime',
@@ -28,6 +27,12 @@ for (const [type, good, bad] of [
     if (type !== 'hint') for (const v of ['Unknown', 'Other']) assert.equal(validate(q, v), v)
   })
 }
+
+test('number accepts integers and decimals within bounds', () => {
+  const q = { type: 'number', min: 0, max: 10 }
+  for (const v of [0, 3, 10, 3.5, 0.25]) assert.equal(validate(q, v), v)
+  for (const v of [-1, 11, '3', NaN, Infinity, true]) assert.throws(() => validate(q, v))
+})
 
 test('rejections consume budget and quarantine invalid wire data', () => {
   const records = []

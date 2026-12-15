@@ -86,7 +86,8 @@ test('folder polling baselines, detects changes and does not publish names or co
   await live.sync(id)
   const snapshot = desk.snapshot()
   assert.equal(snapshot.pending.length, 1)
-  assert.doesNotMatch(JSON.stringify(snapshot), /SECRET|private/)
+  // The Dreamer persona is a settings value the owner UI needs; it is not source data.
+  assert.doesNotMatch(JSON.stringify({ ...snapshot, options: undefined }), /SECRET|private/)
   assert.match(snapshot.pending[0].call.title, /invoice/)
   assert.match(desk.dispatch('raw', { id: snapshot.events[0].id }).body, /SECRET/)
 })
@@ -347,7 +348,11 @@ test('independent mailbox cursors and secret references, historical check always
   assert.equal(desk.app.files.tasks().length, 1)
   assert.equal(live.snapshot().status.length, 2)
   assert.doesNotMatch(
-    JSON.stringify([live.snapshot(), desk.snapshot(), live.b.all('SELECT * FROM versions')]),
+    JSON.stringify([
+      live.snapshot(),
+      { ...desk.snapshot(), options: undefined },
+      live.b.all('SELECT * FROM versions')
+    ]),
     /sensitive|someone@example.test/
   )
 })
@@ -434,16 +439,16 @@ test('Jev batches choice, noul and score without sharing the source with the pro
       complete: async (c, k, system, prompt) => {
         prompts.push(prompt)
         if (!system.includes('triage')) return 'review'
-        return prompts.length === 1
-          ? askBatch(
-              [
-                { type: 'noul', prompt: 'Is payment due?' },
-                { type: 'choice', prompt: 'Currency?', options: ['USD', 'GBP'] },
-                { type: 'score', prompt: 'Urgency?', levels: ['low', 'medium', 'high'] }
-              ],
-              'systemone'
-            )
-          : proposeInvoice
+        if (prompts.length === 1)
+          return askBatch(
+            [
+              { type: 'noul', prompt: 'Is payment due?' },
+              { type: 'choice', prompt: 'Currency?', options: ['USD', 'GBP'] },
+              { type: 'score', prompt: 'Urgency?', levels: ['low', 'medium', 'high'] }
+            ],
+            'systemone'
+          )
+        return JSON.parse(prompt).takenActions?.length ? finish() : proposeInvoice
       },
       jevBatch: async (c, k, state, specs) => {
         batches.push({ c, state, specs })
@@ -471,8 +476,8 @@ test('Jev batches choice, noul and score without sharing the source with the pro
 test('typed values cross only after validation and Ask answers require independent owner decisions', async (t) => {
   const prompts = []
   const questions = [
-    { type: 'decimal', min: 0, max: 500 },
-    { type: 'integer', min: 1, max: 3 },
+    { type: 'number', min: 0, max: 500 },
+    { type: 'number', min: 1, max: 3 },
     { type: 'datetime' },
     { type: 'date' },
     { type: 'excerpt' },
@@ -646,12 +651,16 @@ test('after three rounds a final proposal is allowed and a fourth reader call is
   const { live, desk } = agentSetup(t, {
     complete: async (c, key, system, prompt) => {
       if (c.provider === 'reader')
-        return JSON.stringify(JSON.parse(prompt).questions.map((q) => (q.type === 'integer' ? 1 : true)))
+        return JSON.stringify(JSON.parse(prompt).questions.map((q) => (q.type === 'number' ? 1 : true)))
       if (!system.includes('triage')) return 'review'
       const state = JSON.parse(prompt)
+      if (state.roundsLeft === 0) {
+        if (state.takenActions?.length) return finish()
+        remaining.push(state.roundsLeft)
+        return proposeInvoice
+      }
       remaining.push(state.roundsLeft)
-      if (state.roundsLeft === 0) return proposeInvoice
-      return askBatch([{ type: 'integer', min: 0, max: 10, prompt: 'How many invoices?' }])
+      return askBatch([{ type: 'number', min: 0, max: 10, prompt: 'How many invoices?' }])
     }
   })
   await live.evaluate()
@@ -725,6 +734,7 @@ test('model sees bounded context only, invalid decisions cannot execute', async 
     prompt
   const { live, add, desk, folder, watch } = fixture(t, {
     complete: async (c, key, system, text) => {
+      if (system.includes('triage')) return JSON.parse(text).takenActions?.length ? finish() : proposeInvoice
       const reply = syntheticReview(system)
       if (reply) return reply
       prompt = text
@@ -858,6 +868,8 @@ test('review model only sees permitted options and cannot inject JSON or bypass 
     wire = 'review'
   const { desk, live, add } = fixture(t, {
     complete: async (c, k, system, prompt) => {
+      if (system.includes('triage'))
+        return JSON.parse(prompt).takenActions?.length ? finish() : proposeInvoice
       const reply = syntheticReview(system)
       if (reply) return reply
       calls++
@@ -935,7 +947,8 @@ test('regular PA and Jev review keep prompts, roles and credentials separate', a
   const { live, add, desk, watch, folder } = fixture(t, {
     complete: async (c, key, system) => syntheticReview(system),
     proposerTurn: async (c, key, system, state, tools) => {
-      if (state.worker !== 'chat.received') return syntheticReview(system)
+      if (state.worker !== 'chat.received')
+        return state.takenActions?.length ? finish() : syntheticReview(system)
       assert.ok(tools.some((t) => t.function.name === 'reply'))
       calls.push([c.model, key, state.input])
       return { name: 'reply', args: { message: 'Hello back', reason: 'Greeting' } }
@@ -1100,10 +1113,16 @@ test('one regular model uses isolated chats, batches questions and waits for a f
         proposer.push(state)
         if (!state.history.length) return askBatch([{ type: 'summary', prompt: 'What changed?' }], 'text')
         if (state.history[0].some((x) => x.answer === summary))
-          return {
-            name: 'create_task',
-            args: { reason: 'Check prices', title: 'Compare renewal prices by Friday', project: '@memory' }
-          }
+          return state.takenActions?.length
+            ? finish()
+            : {
+                name: 'create_task',
+                args: {
+                  reason: 'Check prices',
+                  title: 'Compare renewal prices by Friday',
+                  project: '@memory'
+                }
+              }
         return finish()
       }
     })
@@ -1140,7 +1159,9 @@ test('one regular model uses isolated chats, batches questions and waits for a f
     assert.equal(requestContext.description, proposer[0].description)
     assert.deepEqual(requestContext.documents, Object.keys(proposer[0].markdown))
     assert.match(raw.key, /^[0-9a-f]{64}$/)
-    assert.ok(!JSON.stringify([proposer, event]).includes(raw.key))
+    // The hashed path key is provided to the proposer so it can recognise the same file.
+    assert.equal(requestContext.file, raw.key)
+    assert.ok(proposer[0].input.includes(raw.key))
     assert.equal(event.state, 'disclosure')
     assert.doesNotMatch(
       JSON.stringify([desk.snapshot(), proposer, live.b.trace(event.id)]),
@@ -1152,7 +1173,8 @@ test('one regular model uses isolated chats, batches questions and waits for a f
     desk.dispatch('disclose', { id: event.id, token: request.token, approve })
     await live.evaluate()
     assert.equal(reader.length, 2)
-    assert.equal(proposer.length, 2)
+    // The ask, then the proposal and the finishing turn after it when approved.
+    assert.equal(proposer.length, approve ? 3 : 2)
     assert.doesNotMatch(JSON.stringify(proposer), /Inbox.md|PRIVATE-HEADER|new private line/)
     assert.equal(proposer[1].history[0][0].answer, approve ? summary : 'Unknown')
     assert.equal(desk.app.files.tasks().length, 0)
@@ -1230,10 +1252,10 @@ test('each round repairs only failed slots once and keeps validated answers', as
       if (!state.roundsLeft) return finish()
       return askBatch(
         [
-          { type: 'integer', min: 0, max: 10 },
-          { type: 'decimal', min: 0, max: 500 },
+          { type: 'number', min: 0, max: 10 },
+          { type: 'number', min: 0, max: 500 },
           { type: 'date' },
-          { type: 'integer', min: 0, max: 10 },
+          { type: 'number', min: 0, max: 10 },
           { type: 'date' },
           { type: 'date' }
         ].map((q, i) => ({ ...q, prompt: 'Field ' + i }))
@@ -1540,7 +1562,7 @@ test('proposer sees workspace and a hidden email, and may finish immediately', a
   const trace = live.b.trace(id)
   const request = trace.steps.find((s) => s.proposerRequest)
   assert.equal(request.inputMessage, turns[0].state.input)
-  assert.equal(request.inputContext.sender, 'hidden@hidden')
+  assert.match(request.inputContext.sender, /^[a-f0-9]{32}@[a-f0-9]{32}$/)
   assert.deepEqual(request.inputContext.fields, turns[0].state.fields)
   assert.equal(request.system, turns[0].system)
   assert.deepEqual(request.tools, turns[0].tools)
@@ -1553,7 +1575,7 @@ test('proposer sees workspace and a hidden email, and may finish immediately', a
     timeline(trace, { chat: true }).some((r) => r.data?.proposerRequest),
     true
   )
-  assert.match(turns[0].state.input, /email from "hidden@hidden".*UTC.*invoice/)
+  assert.match(turns[0].state.input, /email from "[a-f0-9]{32}@[a-f0-9]{32}".*UTC.*invoice/)
   assert.match(turns[0].state.markdown['USER.md'], /morning meetings/)
   assert.doesNotMatch(JSON.stringify(turns), /SECRET|private@example/)
   assert.equal(live.b.trace(id).event.state, 'no_action_needed')
@@ -1580,6 +1602,7 @@ test('memory-only proposer uses the host path and a separate approval even under
   const { live, desk, id } = agentSetup(t, {
     proposerTurn: async (c, key, system, state, tools) => {
       names = tools.map((t) => t.function.name)
+      if (state.takenActions?.length) return finish()
       return {
         name: 'memory_note',
         args: { reason: 'Lasting preference.', body: 'Prefer quarterly invoices.' }
@@ -1644,9 +1667,9 @@ test('24-hour disclosure deadline survives restart and resumes with only shared 
       if (c.provider === 'reader') return turns.length === 1 ? 'shared' : 'withheld'
       if (!system.includes('triage')) return 'review'
       turns.push(JSON.parse(prompt))
-      return turns.length <= 2
-        ? askBatch([{ type: 'text', prompt: turns.length === 1 ? 'First?' : 'Second?' }], 'text')
-        : proposeInvoice
+      if (turns.length <= 2)
+        return askBatch([{ type: 'text', prompt: turns.length === 1 ? 'First?' : 'Second?' }], 'text')
+      return turns.at(-1).takenActions?.length ? finish() : proposeInvoice
     }
   })
   await live.evaluate()
@@ -1686,14 +1709,15 @@ test('a timed out proposer turn retries once with the approved answer and unchan
       turns.push(JSON.parse(prompt))
       if (turns.length === 1) return askBatch([{ type: 'text', prompt: 'Reference?' }], 'text')
       if (turns.length === 2) throw new DOMException('private detail', 'TimeoutError')
-      return proposeInvoice
+      return turns.at(-1).takenActions?.length ? finish() : proposeInvoice
     }
   })
   await live.evaluate()
   const [item] = desk.dispatch('trace', { id }).disclosures
   desk.dispatch('disclose', { id, token: item.token, approve: true })
   await live.evaluate()
-  assert.equal(turns.length, 3)
+  // Ask, the timed-out turn and its retry, the proposal, then the finishing turn.
+  assert.equal(turns.length, 4)
   assert.equal(turns[1].history[0][0].answer, '4417')
   assert.deepEqual(turns[2], turns[1])
   assert.equal(desk.app.pending().length, 1)
@@ -1705,7 +1729,7 @@ test('proposer commands stay on one input, inspect scoped files and await versio
   const { live, id, desk } = agentSetup(t, {
     proposerTurn: async (c, k, system, state) => {
       turns.push(structuredClone(state))
-      if (!state.ownerCommand) return finish()
+      if (!state.ownerCommand || state.takenActions?.length) return finish()
       const common = { project: '@memory', path: 'demo.md', reason: 'Review the document.' }
       if (state.ownerCommand === 'create') return { name: 'write', args: { ...common, after: 'Hello' } }
       if (!state.workspaceResults.length) return { name: 'read', args: common }
@@ -1852,10 +1876,13 @@ test('command answers remember only the matching input and never copy a held dis
 test('Proposer output drafts require a decision even on Allow and recheck the destination', async (t) => {
   let destination
   const { live, desk, id, add, watch, folder } = agentSetup(t, {
-    proposerTurn: async () => ({
-      name: 'files_create',
-      args: { connection: destination, name: 'draft.txt', body: 'draft', reason: 'Save the draft.' }
-    })
+    proposerTurn: async (c, k, system, state) =>
+      state.takenActions?.length
+        ? finish()
+        : {
+            name: 'files_create',
+            args: { connection: destination, name: 'draft.txt', body: 'draft', reason: 'Save the draft.' }
+          }
   })
   destination = add({ ...watch, 'files.create': 'allow' })
   await live.evaluate()
@@ -2085,10 +2112,10 @@ test('Sandbox off permits direct file access and host Bash without overriding to
 test('Host writes respect Ask, isolation changes and explicit Allow', async (t) => {
   let path
   const { desk, live, folder, id } = agentSetup(t, {
-    proposerTurn: async () => ({
-      name: 'write',
-      args: { project: '@memory', path, after: 'written', reason: 'test' }
-    })
+    proposerTurn: async (c, k, system, state) =>
+      state.takenActions?.length
+        ? finish()
+        : { name: 'write', args: { project: '@memory', path, after: 'written', reason: 'test' } }
   })
   path = join(folder, 'new.txt')
   desk.dispatch('sandbox', { enabled: false })
@@ -2203,13 +2230,13 @@ test('proposer sender disclosure follows exact contact and domain grants on ever
     await live.evaluate()
     return inputs.at(-1)
   }
-  assert.match(await receive('private@sub.example.test'), /hidden@hidden/)
+  assert.match(await receive('private@sub.example.test'), /[a-f0-9]{32}@[a-f0-9]{32}/)
   desk.dispatch('contact', { action: 'add', value: 'private@EXAMPLE.TEST' })
   assert.match(await receive('private@example.test'), /private@example\.test/)
   desk.dispatch('contact', { action: 'remove', value: 'private@example.test' })
   assert.doesNotMatch(await receive('private@example.test'), /private/)
   desk.dispatch('contact', { action: 'remove', value: 'example.test' })
-  assert.match(await receive('private@example.test'), /hidden@hidden/)
+  assert.match(await receive('private@example.test'), /[a-f0-9]{32}@[a-f0-9]{32}/)
 })
 
 test('scheduled chats share checked tools, skip readers and isolate fresh runs', async (t) => {
@@ -2616,6 +2643,374 @@ test('chat corrects one malformed tool response without replaying private output
   assert.doesNotMatch(JSON.stringify(steps), /PRIVATE/)
 })
 
+test('an incoming review corrects one simultaneous tool response with specific feedback', async (t) => {
+  const turns = []
+  const { live, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length === 1)
+        throw Object.assign(Error('Invalid proposal'), {
+          reviewCalls: [
+            { name: 'search_inputs', args: '{"query":"SECRETQUERY"}' },
+            { name: 'ask', args: '{"question":"SECRETQUESTION"}' }
+          ]
+        })
+      return { name: 'no_action_needed', args: { reason: 'Nothing actionable.' } }
+    }
+  })
+  await live.evaluate()
+  assert.equal(turns.length, 2)
+  assert.match(turns[1].readerValidationError, /You called search_inputs and ask together/)
+  assert.match(turns[1].readerValidationError, /Submit one corrected call\./)
+  assert.equal(live.b.trace(id).event.state, 'no_action_needed')
+  assert.doesNotMatch(JSON.stringify(live.b.trace(id)), /SECRETQUERY|SECRETQUESTION/)
+})
+
+test('a mixed evidence batch is corrected before dispatch', async (t) => {
+  const turns = []
+  const { live, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length === 1)
+        return [
+          { name: 'search_inputs', args: { query: 'fuel', reason: 'Find context' } },
+          { name: 'ask', args: { question: 'What about fuel?' } }
+        ]
+      if (turns.length === 2)
+        return { name: 'search_inputs', args: { query: 'fuel', reason: 'Find context' } }
+      return { name: 'no_action_needed', args: { reason: 'Nothing actionable.' } }
+    }
+  })
+  await live.evaluate()
+  assert.equal(turns.length, 3)
+  assert.match(turns[1].readerValidationError, /You called search_inputs and ask together/)
+  assert.equal(live.b.trace(id).event.state, 'no_action_needed')
+})
+
+test('repeated simultaneous calls fail closed after the single correction allowance', async (t) => {
+  let attempts = 0
+  const { live, id } = agentSetup(t, {
+    proposerTurn: async () => {
+      attempts++
+      return [
+        { name: 'search_inputs', args: { query: 'fuel', reason: 'Find context' } },
+        { name: 'ask', args: { question: 'What about fuel?' } }
+      ]
+    }
+  })
+  await live.evaluate()
+  assert.equal(attempts, 2)
+  assert.equal(live.b.trace(id).event.state, 'failed')
+  const steps = live.b.trace(id).steps
+  assert.ok(steps.some((step) => /You called search_inputs and ask together/.test(step.outcome ?? '')))
+})
+
+test('a review continues after actions until it finishes', async (t) => {
+  const turns = []
+  const { live, desk, id } = agentSetup(t, {
+    complete: async () => 'review',
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length === 1)
+        return { name: 'search_inputs', args: { query: 'fuel', reason: 'Find context' } }
+      if (turns.length === 2) return proposeInvoice
+      return finish()
+    }
+  })
+  await live.evaluate()
+  assert.equal(turns.length, 3)
+  assert.deepEqual(turns[2].takenActions, [{ tool: 'projects.create_task', outcome: 'Recorded' }])
+  const [op] = desk.app.pending()
+  assert.equal(op.call.tool, 'projects.create_task')
+  assert.equal(live.b.trace(id).event.state, 'done')
+})
+
+test('a second action after the first is resolved gets its own child event', async (t) => {
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      if (state.takenActions?.length === 1) {
+        // The owner decision arrives between turns: resolve it, then continue.
+        const [op] = desk.app.pending()
+        desk.app.review(op.token, true)
+        return {
+          name: 'create_task',
+          args: { reason: 'Second.', project: '@memory', title: 'Email the supplier' }
+        }
+      }
+      if (!state.takenActions?.length)
+        return {
+          name: 'create_task',
+          args: { reason: 'First.', project: '@memory', title: 'Collect order 42' }
+        }
+      return finish()
+    }
+  })
+  await live.evaluate()
+  const [op] = desk.app.pending()
+  assert.equal(op.call.tool, 'projects.create_task')
+  assert.notEqual(op.event, id)
+  assert.equal(live.b.one('SELECT topic FROM events WHERE id=?', op.event).topic, 'proposal.requested')
+  assert.equal(live.app.files.tasks().length, 1)
+  assert.equal(live.b.trace(id).event.state, 'done')
+})
+
+test('a second approval-requiring action is held while one is pending', async (t) => {
+  const turns = []
+  const { live, desk } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length <= 2)
+        return { name: 'memory_note', args: { reason: 'Again.', body: 'Cabin code 441' + turns.length } }
+      return finish()
+    }
+  })
+  await live.evaluate()
+  assert.equal(turns.length, 3)
+  assert.ok(turns[1].approvalPending)
+  assert.match(turns[2].ownerNotice, /An approval is already pending for this input/)
+  assert.equal(desk.app.pending().length, 1)
+})
+
+test('a second task awaiting review is held while one is outstanding', async (t) => {
+  const turns = []
+  const { live, desk } = agentSetup(t, {
+    complete: async () => 'review',
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length <= 2)
+        return {
+          name: 'create_task',
+          args: {
+            reason: 'Task.',
+            project: '@memory',
+            title: 'Review invoice ' + (turns.length === 1 ? 'request' : 'confirmation')
+          }
+        }
+      return finish()
+    }
+  })
+  await live.evaluate()
+  assert.equal(turns.length, 3)
+  assert.match(turns[2].ownerNotice, /already pending/)
+  const [op] = desk.app.pending()
+  assert.equal(op.call.tool, 'projects.create_task')
+})
+
+test('a resumed review after a rejection proposes to a fresh child event', async (t) => {
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) =>
+      state.takenActions?.length
+        ? finish()
+        : {
+            name: 'memory_note',
+            args: {
+              reason: 'Remember.',
+              body: 'Cabin code 441' + (state.priorProposals ? 8 : 7)
+            }
+          }
+  })
+  await live.evaluate()
+  desk.app.review(desk.app.pending()[0].token, false)
+  // A restart re-queues the event; the rejected note still occupies the primary slot.
+  desk.app.bus.run("UPDATE events SET state='agent' WHERE id=?", id)
+  await live.evaluate()
+  const [op] = desk.app.pending()
+  assert.equal(op.call.tool, 'memory.note')
+  assert.notEqual(op.event, id)
+  assert.equal(live.b.one('SELECT topic FROM events WHERE id=?', op.event).topic, 'proposal.requested')
+})
+
+test('a resumed review sees the pending approval and holds a duplicate', async (t) => {
+  const turns = []
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length === 1 || turns.length === 3)
+        return { name: 'memory_note', args: { reason: 'Remember.', body: 'Cabin code 441' + turns.length } }
+      return finish()
+    }
+  })
+  await live.evaluate()
+  desk.app.bus.run("UPDATE events SET state='agent' WHERE id=?", id)
+  await live.evaluate()
+  assert.equal(turns.length, 4)
+  assert.ok(turns[2].approvalPending)
+  assert.match(turns[3].ownerNotice, /already pending/)
+  assert.equal(desk.app.pending().length, 1)
+})
+
+test('a tool budget stops the review', async (t) => {
+  const turns = []
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      return { name: 'search_inputs', args: { query: 'fuel ' + turns.length, reason: 'Find context' } }
+    }
+  })
+  desk.dispatch('settings', { key: 'toolBudget', value: 3, base: desk.snapshot().config })
+  await live.evaluate()
+  assert.equal(turns.length, 3)
+  assert.ok(live.b.trace(id).steps.some((step) => /tool budget of 3 reached/.test(step.outcome ?? '')))
+  assert.deepEqual(desk.app.pending(), [])
+})
+
+test('file change reviews identify the file by its path key', async (t) => {
+  const turns = []
+  const { live, add, folder, watch } = fixture(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : 'review'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      return finish()
+    }
+  })
+  add({ type: 'model', url: 'https://example.test/v1', model: 'example' })
+  const id = add(watch)
+  await live.sync(id)
+  writeFileSync(join(folder, 'note.md'), 'Cabin fuel note')
+  await live.sync(id)
+  await live.evaluate()
+  assert.equal(turns.length, 1)
+  const match = turns[0].input.match(/\(file "([0-9a-f]{64})"\)/)
+  assert.ok(match, turns[0].input)
+  assert.equal(turns[0].file, match[1])
+  assert.doesNotMatch(JSON.stringify([turns[0].input, turns[0].file]), /note\.md/)
+})
+
+test('a trusting watcher reveals the relative path instead of the hash', async (t) => {
+  const turns = []
+  const { live, add, folder, watch } = fixture(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : 'review'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      return finish()
+    }
+  })
+  add({ type: 'model', url: 'https://example.test/v1', model: 'example' })
+  const id = add({ ...watch, trustFileNames: true })
+  await live.sync(id)
+  writeFileSync(join(folder, 'note.md'), 'Cabin fuel note')
+  await live.sync(id)
+  await live.evaluate()
+  assert.equal(turns.length, 1)
+  assert.match(turns[0].input, /A new file change \(file "note\.md"\)/)
+  assert.equal(turns[0].file, 'note.md')
+})
+
+test('mail backfill imports history silently and deduplicates', async (t) => {
+  const polls = []
+  const { live, add, mail } = fixture(t, {
+    poll: async (c, key, home, cursor, latest, backfill) => {
+      polls.push({ cursor, latest, backfill })
+      return {
+        cursor: { validity: '7', last: 3 },
+        records: [1, 2, 3].map((n) => ({
+          key: '7/' + n,
+          from: 'sender@example.test',
+          to: 'owner@example.test',
+          subject: 'History ' + n,
+          date: '',
+          body: 'Historical body ' + n,
+          change: 'received'
+        }))
+      }
+    }
+  })
+  const id = add(mail, 'pw')
+  assert.equal(await live.backfill(id, 3), 'Backfilled 3 message(s)')
+  assert.deepEqual(polls[0], { cursor: null, latest: false, backfill: 3 })
+  const rows = live.b.all("SELECT state FROM events WHERE topic='email.received'")
+  assert.equal(rows.length, 3)
+  assert.ok(rows.every((row) => row.state === 'done'))
+  const raws = live.b.all('SELECT raw FROM quarantine').map((row) => JSON.parse(row.raw))
+  assert.ok(raws.some((raw) => raw.body.includes('Historical body 1')))
+  // A second run imports nothing twice.
+  await live.backfill(id, 3)
+  assert.equal(live.b.all("SELECT id FROM events WHERE topic='email.received'").length, 3)
+})
+
+test('calendar backfill imports all events silently', async (t) => {
+  const { live, add } = fixture(t, {
+    poll: async () => ({
+      cursor: { 'event-1': { rev: 'r1' } },
+      records: [
+        { key: 'k1', change: 'added', body: 'Standup moved to nine' },
+        { key: 'k2', change: 'added', body: 'Dentist appointment' }
+      ]
+    })
+  })
+  const id = add({ type: 'calendar', url: 'https://example.test/calendar/' })
+  assert.equal(await live.backfill(id), 'Backfilled 2 event(s)')
+  const rows = live.b.all("SELECT state FROM events WHERE topic='calendar.changed'")
+  assert.equal(rows.length, 2)
+  assert.ok(rows.every((row) => row.state === 'done'))
+  const raws = live.b.all('SELECT raw FROM quarantine').map((row) => JSON.parse(row.raw))
+  assert.ok(raws.some((raw) => raw.body === 'Standup moved to nine'))
+})
+
+test('watcher backfill imports every file once and keeps the baseline', async (t) => {
+  const { live, add, folder, watch } = fixture(t)
+  writeFileSync(join(folder, 'a.md'), 'alpha')
+  writeFileSync(join(folder, 'b.txt'), 'beta')
+  const id = add(watch)
+  assert.equal(await live.backfill(id), 'Backfilled 2 file(s)')
+  const rows = live.b.all("SELECT state FROM events WHERE topic='file.changed'")
+  assert.equal(rows.length, 2)
+  assert.ok(rows.every((row) => row.state === 'done'))
+  const raws = live.b.all('SELECT raw FROM quarantine').map((row) => JSON.parse(row.raw))
+  assert.ok(raws.some((raw) => raw.content === 'alpha' && raw.change === 'added'))
+  // A second run does not duplicate anything.
+  await live.backfill(id)
+  assert.equal(live.b.all("SELECT id FROM events WHERE topic='file.changed'").length, 2)
+  const source = live.b.one('SELECT cursor, status FROM sources WHERE id=?', id)
+  assert.equal(source.status, 'Backfilled')
+  assert.equal(Object.keys(JSON.parse(source.cursor)).length, 2)
+  // Ordinary watching continues from the new baseline.
+  writeFileSync(join(folder, 'a.md'), 'alpha changed')
+  await live.sync(id)
+  assert.equal(live.b.all("SELECT id FROM events WHERE topic='file.changed'").length, 3)
+})
+
+test('a mid-run rejection is reported to the proposer', async (t) => {
+  const turns = []
+  const { live, desk } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length === 2) desk.app.review(desk.app.pending()[0].token, false)
+      if (turns.length <= 2)
+        return { name: 'memory_note', args: { reason: 'Again.', body: 'Cabin code 441' + turns.length } }
+      return finish()
+    }
+  })
+  await live.evaluate()
+  assert.equal(turns.length, 3)
+  assert.ok(!turns[0].ownerNotice && !turns[1].ownerNotice)
+  assert.match(turns[2].ownerNotice, /Owner rejected proposals in this review: memory\.note: 1/)
+  assert.doesNotMatch(JSON.stringify(turns), /Cabin code/)
+  assert.equal(desk.app.pending().length, 1)
+})
+
+test('a resumed review sees earlier proposal outcomes for the input', async (t) => {
+  const turns = []
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length === 1)
+        return { name: 'memory_note', args: { reason: 'Remember.', body: 'Cabin code 4417.' } }
+      return finish()
+    }
+  })
+  await live.evaluate()
+  assert.equal(turns.length, 2)
+  desk.app.review(desk.app.pending()[0].token, false)
+  // A restart re-queues the event; the fresh run must see what happened to its proposals.
+  desk.app.bus.run("UPDATE events SET state='agent' WHERE id=?", id)
+  await live.evaluate()
+  assert.equal(turns.length, 3)
+  assert.ok(!turns[0].priorProposals)
+  assert.deepEqual(turns[2].priorProposals, [{ tool: 'memory.note', state: 'rejected', count: 1 }])
+  assert.doesNotMatch(JSON.stringify(turns[2]), /4417/)
+})
+
 test('Dreamer maintenance is limited to two exact profiles and checks the complete result', async (t) => {
   let action, request
   const { live, desk, add } = fixture(t, {
@@ -2693,8 +3088,17 @@ test('Dreamer avoids recursive prioritisation and preserves concurrent owner edi
 test('order reply and memory have independent approvals even with Allow', async (t) => {
   let connection
   const { live, desk, add, mail, id } = agentSetup(t, {
-    proposerTurn: async () => [
-      {
+    proposerTurn: async (c, k, system, state) => {
+      if (state.takenActions?.length >= 2) return finish()
+      const [op] = desk.app.pending()
+      // One approval at a time: resolve the outstanding decision before the next action.
+      if (op?.call.tool === 'email.send') await live.review(op.token, false)
+      if (state.takenActions?.length)
+        return {
+          name: 'memory_note',
+          args: { body: 'Order 42 expected Tuesday.', reason: 'Track delivery.' }
+        }
+      return {
         name: 'email_send',
         args: {
           connection,
@@ -2703,20 +3107,17 @@ test('order reply and memory have independent approvals even with Allow', async 
           body: 'Could you confirm delivery?',
           reason: 'Clarify delivery.'
         }
-      },
-      { name: 'memory_note', args: { body: 'Order 42 expected Tuesday.', reason: 'Track delivery.' } }
-    ]
+      }
+    }
   })
   connection = add(
     { ...mail, smtp: 'smtp.example.test', from: 'owner@example.test', 'email.send': 'allow' },
     'secret'
   )
   await live.evaluate()
-  const [draft, note] = desk.app.pending()
-  assert.equal(draft.call.tool, 'email.send')
+  const [note] = desk.app.pending()
   assert.equal(note.call.tool, 'memory.note')
   assert.equal(live.b.trace(note.event).event.parent, id)
-  await live.review(draft.token, false)
   assert.equal(desk.app.review(note.token, true), 'executed')
 })
 
@@ -2732,51 +3133,63 @@ test('invalid proposal pairs leave no pending operations', async (t) => {
   }
 })
 
-test('memory can precede a task without granting task approval', async (t) => {
+test('two approval-requiring actions in one response are held; a single one proceeds', async (t) => {
   const { live, desk } = agentSetup(t, {
-    proposerTurn: async () => [
-      { name: 'memory_note', args: { body: 'Order 42', reason: 'Keep reference.' } },
-      {
-        name: 'create_task',
-        args: { project: '@memory', title: 'Collect order 42 on Tuesday', reason: 'Collection required.' }
-      }
-    ]
+    proposerTurn: async (c, k, system, state) => {
+      if (state.takenActions?.length) return finish()
+      if (state.ownerNotice)
+        return { name: 'memory_note', args: { body: 'Order 42', reason: 'Keep reference.' } }
+      return [
+        { name: 'memory_note', args: { body: 'Order 42', reason: 'Keep reference.' } },
+        {
+          name: 'create_task',
+          args: {
+            project: '@memory',
+            title: 'Collect order 42 on Tuesday',
+            reason: 'Collection required.'
+          }
+        }
+      ]
+    }
   })
   await live.evaluate()
-  const [note, task] = desk.app.pending()
-  assert.equal(task.call.tool, 'projects.create_task')
+  const [note] = desk.app.pending()
+  assert.equal(note.call.tool, 'memory.note')
   assert.equal(desk.app.review(note.token, true), 'executed')
-  assert.deepEqual(
-    desk.app.pending().map((op) => op.token),
-    [task.token]
-  )
+  assert.deepEqual(desk.app.pending(), [])
 })
 
 test('proposal limit controls distinct calls without requiring memory or a particular tool mix', async (t) => {
   for (const limit of [1, 2, 3, 10]) {
     let observed
     const { live, desk } = agentSetup(t, {
+      // The single regular model also reviews proposed tasks.
+      complete: async () => 'review',
       proposerTurn: async (c, k, system, state) => {
         observed = state.proposalLimit
-        return ['Collect parcel', 'Call courier', 'Check delivery address'].map((title) => ({
-          name: 'create_task',
-          args: { title, project: '@memory', reason: 'Separate work' }
-        }))
+        if (state.takenActions?.length) return finish()
+        return ['Review invoice request', 'Review invoice confirmation', 'Review invoice cancellation'].map(
+          (title) => ({
+            name: 'create_task',
+            args: { title, project: '@memory', reason: 'Separate work' }
+          })
+        )
       }
     })
     const set = (value) =>
       desk.dispatch('settings', { key: 'proposalLimit', value, base: desk.snapshot().config })
     assert.equal(desk.app.options().proposalLimit, 2)
     for (const invalid of [0, 11, 1.5, '3']) assert.throws(() => set(invalid))
+    // Auto-approved tasks keep batching meaningful; stacked owner approvals do not.
+    desk.dispatch('settings', {
+      key: 'projects.create_task',
+      value: 'allow',
+      base: desk.snapshot().config
+    })
     set(limit)
     await live.evaluate()
     assert.equal(observed, limit)
-    const pending = desk.app.pending()
-    assert.equal(pending.length, limit < 3 ? 0 : 3)
-    if (pending.length) {
-      assert.equal(desk.app.review(pending[1].token, false), 'rejected')
-      assert.equal(desk.app.pending().length, 2)
-    }
+    assert.equal(live.app.files.tasks().length, limit < 3 ? 0 : 3)
   }
 })
 
@@ -2796,15 +3209,15 @@ test('an invalid later draft rolls back earlier proposals', async (t) => {
   assert.deepEqual(desk.app.pending(), [])
 })
 
-test('Dreamer isolates runs, saves versioned private notes and reserves its persona', async (t) => {
+test('Dreamer files private notes under @memory/dreamer and cannot touch host records', async (t) => {
   const turns = []
-  let path = 'working/food.md'
+  let path = 'dreamer/working/food.md'
   const { desk, live, add } = fixture(t, {
     proposerTurn: async (c, k, system, state) => {
       turns.push(state)
       return {
         name: 'write',
-        args: { project: '@dreamer', path, after: 'Tentative preference', reason: 'Preserve uncertainty' }
+        args: { project: '@memory', path, after: 'Tentative preference', reason: 'Preserve uncertainty' }
       }
     }
   })
@@ -2816,21 +3229,22 @@ test('Dreamer isolates runs, saves versioned private notes and reserves its pers
   }
   const first = await run()
   assert.equal(first.action, 'executed')
-  assert.equal(desk.app.files.read(path, '@dreamer'), 'Tentative preference')
-  assert.ok(desk.app.files.read('dreams/' + first.id + '-reflection.md', '@dreamer').includes(path))
+  assert.equal(desk.app.files.read(path, '@memory'), 'Tentative preference')
+  assert.ok(desk.app.files.read('dreamer/dreams/' + first.id + '-reflection.md', '@memory').includes(path))
   assert.equal(desk.app.pending().length, 0)
-  path = 'AGENT.md'
+  // Host session records are reserved, and the persona lives in settings, out of the dreamer's reach.
+  path = 'dreamer/dreams/hosted.md'
   const second = await run()
   assert.equal(second.state, 'failed')
   assert.deepEqual(turns[1].previousActivity, [])
   assert.deepEqual(desk.dispatch('trace', { id: second.id, chat: true }).earlier, [])
-  assert.match(desk.app.files.read(path, '@dreamer'), /Proposer/)
+  assert.match(desk.app.options().dreamerPrompt, /Proposer/)
   path = '../memory/USER.md'
   assert.equal((await run()).state, 'failed')
-  path = 'working/another.md'
+  path = 'dreamer/another.md'
   desk.dispatch('settings', { key: 'workspace.write', value: 'off', base: desk.snapshot().config })
   await run()
-  assert.equal(desk.app.files.read(path, '@dreamer'), '')
+  assert.equal(desk.app.files.read(path, '@memory'), '')
 })
 
 test('Dreamer receives opted-in PA turns and model-bound checked answers without raw input', async (t) => {
@@ -2842,7 +3256,7 @@ test('Dreamer receives opted-in PA turns and model-bound checked answers without
         return finish()
       }
       if (state.history.length) return finish()
-      return askBatch([{ type: 'integer', prompt: 'How many days?', min: 0, max: 10 }])
+      return askBatch([{ type: 'number', prompt: 'How many days?', min: 0, max: 10 }])
     },
     complete: async () => '[3]'
   })

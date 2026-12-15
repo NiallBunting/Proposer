@@ -80,6 +80,8 @@ async function owner(command, data) {
     await live.evaluate()
     return snapshot(result)
   }
+  // Backfilled inputs settle as done; nothing needs evaluating afterwards.
+  if (command === 'backfill') return snapshot(await live.backfill(data.id, data.count))
   if (command === 'review') return snapshot(await live.decision(data.token, data.approve))
   if (command === 'declineAll') return snapshot({ declined: live.app.declineAll() })
   if (command === 'chat') return snapshot(await live.chat(data.text, data.thread))

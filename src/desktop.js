@@ -130,7 +130,6 @@ export class Desktop {
       sample: this.sample,
       projects,
       memory: files.inventory('@memory'),
-      dreamer: files.inventory('@dreamer'),
       events,
       ...contactSettings(bus),
       pending: this.app.pending().map((op) => ({
@@ -197,7 +196,7 @@ export class Desktop {
         break
       case 'document':
         if (
-          (data.id !== '@memory' && data.id !== '@dreamer' && !a.files.projects().includes(data.id)) ||
+          (data.id !== '@memory' && !a.files.projects().includes(data.id)) ||
           !editable(data.file) ||
           a.files.exists(data.file, data.id)
         )
@@ -211,7 +210,6 @@ export class Desktop {
       case 'save':
         if (
           data.id !== '@memory' &&
-          data.id !== '@dreamer' &&
           (!a.files.projects().includes(data.id) ||
             !editable(data.file) ||
             typeof data.after !== 'string' ||

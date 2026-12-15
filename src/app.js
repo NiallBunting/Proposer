@@ -5,21 +5,76 @@ import { route } from './routing.js'
 import { dream, dreamLimits, dreamTrigger, recordDream } from './dream.js'
 import { localTurn } from './assistant.js'
 import { randomUUID } from 'node:crypto'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { settings, attached } from './settings.js'
 import { join } from 'node:path'
 import { Bus } from './bus.js'
-import { Workspace, previousPersonas, defaultPersona } from './workspace.js'
+import { Workspace } from './workspace.js'
 import { metadata, reader, propose, memoryNote } from './mail.js'
 import { interrogate } from './guard.js'
-import { decide, digest, mode, readerOptions } from './policy.js'
+import { decide, digest, isDreamerFile, mode, readerOptions } from './policy.js'
 
 export class App {
   constructor(root) {
     this.files = new Workspace(root)
     this.bus = new Bus(join(root, 'journal.sqlite'))
-    const previousPersona = this.files.read('AGENT.md', '@dreamer')
-    if (previousPersonas.has(digest(previousPersona)))
-      this.save('@dreamer', 'AGENT.md', previousPersona, defaultPersona, 'system')
+    this.migrateDreamerWorkspace()
+  }
+
+  // One-time move of the former hidden Dreamer workspace into @memory/dreamer/. The
+  // persona becomes a setting; notes and session records keep their relative layout.
+  migrateDreamerWorkspace() {
+    const from = join(this.files.root, 'dreamer')
+    if (!lstatSync(from, { throwIfNoEntry: false })?.isDirectory()) return
+    const config = this.files.policy()
+    const persona = join(from, 'AGENT.md')
+    if (!Object.hasOwn(config, 'dreamerPrompt') && existsSync(persona))
+      writeFileSync(
+        this.files.config,
+        JSON.stringify({ ...config, dreamerPrompt: readFileSync(persona, 'utf8') }, null, 2) + '\n'
+      )
+    const to = join(this.files.root, 'memory', 'dreamer')
+    mkdirSync(to, { recursive: true, mode: 0o700 })
+    const walk = (dir, prefix) => {
+      for (const name of readdirSync(dir)) {
+        if (prefix === '' && name === 'AGENT.md') continue
+        const source = join(dir, name)
+        const target = join(to, prefix, name)
+        if (lstatSync(source).isDirectory()) {
+          mkdirSync(target, { recursive: true, mode: 0o700 })
+          walk(source, prefix ? prefix + '/' + name : name)
+        } else if (!existsSync(target)) renameSync(source, target)
+      }
+    }
+    walk(from, '')
+    rmSync(from, { recursive: true, force: true })
+  }
+
+  // True when the input already has an operation awaiting the owner or the reviewer.
+  approvalBlocked(event) {
+    const anchor = event.parent ?? event.id
+    const config = this.options()
+    return this.bus
+      .all(
+        `SELECT state,actor,plan FROM operations WHERE state IN ('pending','evaluating') AND actor!='inspection'
+         AND (event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic='proposal.requested'))`,
+        anchor,
+        anchor
+      )
+      .some(({ state, actor, plan }) => {
+        if (state === 'pending') return true
+        const { call, worker } = JSON.parse(plan)
+        return decide(config, actor, call, worker) === 'ask'
+      })
   }
 
   extraFiles() {
@@ -62,8 +117,9 @@ export class App {
     }
   }
 
-  // The caller commits this input and its source cursor together.
-  ingest(c, record, historical, waitingId) {
+  // The caller commits this input and its source cursor together. A stable origin
+  // makes historical backfills idempotent; mail digests its record key regardless.
+  ingest(c, record, historical, waitingId, stableOrigin) {
     const b = this.bus
     const source = c.type
     const meta = this.inputMetadata(c, record, historical)
@@ -89,9 +145,10 @@ export class App {
       }
     }
     const origin =
-      source === 'mail'
+      stableOrigin ??
+      (source === 'mail'
         ? digest(JSON.stringify([c.id, c.host, c.port, c.user, c.mailbox, record.key]))
-        : randomUUID()
+        : randomUUID())
     const event = b.publish(
       { mail: 'email.received', calendar: 'calendar.changed', watcher: 'file.changed' }[source],
       source + '/' + origin,
@@ -119,7 +176,7 @@ export class App {
     const { call } = plan
     if (permission === 'off' || actor !== 'proposer' || plan.worker !== 'dream.run') return permission
     if (!call.tool.startsWith('workspace.')) return permission
-    if (call.project === '@dreamer') return permission
+    if (call.project === '@memory' && isDreamerFile(call.path)) return permission
     const target = this.files.hostPath(call.path, call.project).normalize('NFC').toLowerCase()
     for (const [file, cap] of Object.entries(dreamLimits(config))) {
       if (target !== this.files.hostPath(file, '@memory').normalize('NFC').toLowerCase()) continue
@@ -138,10 +195,9 @@ export class App {
       plan.call.target !== '@memory'
     )
       return false
-    if (plan.call.project === '@dreamer' && plan.sandbox === false) return false
     if (
-      plan.call.project !== '@dreamer' &&
       plan.call.tool?.startsWith('workspace.') &&
+      !(plan.call.project === '@memory' && isDreamerFile(plan.call.path)) &&
       (plan.sandbox ?? true) !== this.options().sandbox
     )
       return false
@@ -368,7 +424,11 @@ export class App {
     const change =
       permission === 'off'
         ? null
-        : this.files.plan(call, event.id, call.project === '@dreamer' || config.sandbox)
+        : this.files.plan(
+            call,
+            event.id,
+            (call.project === '@memory' && isDreamerFile(call.path)) || config.sandbox
+          )
     if (change && actor === 'proposer' && meta.worker)
       Object.assign(change, { worker: meta.worker, jobRevision: meta.jobRevision })
     const mode = change ? this.planPolicy(config, actor, change, permission) : 'off'
@@ -407,6 +467,13 @@ export class App {
     const plan = JSON.stringify(change)
     const token = digest(plan)
     const state = model ? 'evaluating' : policy === 'allow' && !meta.historical ? 'authorised' : 'pending'
+    // One owner decision per input. An evaluating task with Ask policy becomes one.
+    if (state === 'pending' || (state === 'evaluating' && policy === 'ask')) {
+      if (this.approvalBlocked(event))
+        throw Object.assign(Error('Approval already pending for this input'), {
+          approvalPending: true
+        })
+    }
     b.run(
       'INSERT INTO operations(token,event,actor,plan,state) VALUES(?,?,?,?,?)',
       token,
@@ -590,7 +657,8 @@ export class App {
           this.files.exists(plan.file, project, plan.sandbox)
         if (!recovered) {
           const trustedEdit =
-            (op.actor === 'owner' || (op.actor === 'system' && project === '@dreamer')) &&
+            (op.actor === 'owner' ||
+              (op.actor === 'system' && project === '@memory' && isDreamerFile(plan.file))) &&
             event.topic === op.actor + '.edit' &&
             op.approved
           const config = this.options()

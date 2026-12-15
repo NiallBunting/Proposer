@@ -252,7 +252,6 @@ function Root() {
     'To-do': <Todos />,
     Projects: current ? <ProjectFiles key={current.id} item={current} /> : <Projects />,
     Memory: <ProjectFiles item={{ name: 'Personal memory', id: '@memory', entries: data.memory }} />,
-    Dreamer: <ProjectFiles item={{ name: 'Dreamer workspace', id: '@dreamer', entries: data.dreamer }} />,
     Chat: <Chat key={data.storage} app={state} sidebar={sidebar} />,
     Inputs: <Inputs />,
     Scheduled: <Scheduled app={state} />,
@@ -330,11 +329,7 @@ function Root() {
               <article key={page + project} className={page === 'Approvals' ? 'wide' : undefined}>
                 <div className="heading">
                   <div>
-                    <h1>
-                      {current?.name ||
-                        { Memory: 'Personal memory', Dreamer: 'Dreamer workspace' }[page] ||
-                        page}
-                    </h1>
+                    <h1>{current?.name || { Memory: 'Personal memory' }[page] || page}</h1>
                     {page === 'Overview' && (
                       <p>
                         {new Date().toLocaleDateString('en-GB', {
@@ -490,6 +485,7 @@ function ContactApproval({ request: { event, address, domain } }) {
           <option value="" disabled>
             Choose what to share
           </option>
+          <option value="address">This address only</option>
           <option value="both">This username and whitelist domain</option>
           <option value="all">All usernames from this domain</option>
         </select>

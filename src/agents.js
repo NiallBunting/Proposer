@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { visibleSender } from './contacts.js'
+import { senderAlias, visibleSender } from './contacts.js'
 import { validateInspection } from './workspace-tools.js'
 import { memoryNote } from './mail.js'
 import { validate, vocabulary } from './guard.js'
@@ -42,20 +42,32 @@ function validQuestion(q, backend, fields) {
   if (!bounded(q?.prompt, 300)) return false
   const { type, min, max } = q
   const shape = (...keys) => only(q, 'type', 'prompt', ...keys)
+
   if (backend === 'text')
     return (
       type === 'text' && (shape() || (shape('field') && q.field === 'full' && Object.hasOwn(fields, q.field)))
     )
+
   if (backend === 'safetype') {
     if (['date', 'datetime'].includes(type)) return shape()
-    const number = type === 'integer' ? Number.isSafeInteger : Number.isFinite
     return (
-      ['integer', 'decimal'].includes(type) && shape('min', 'max') && number(min) && number(max) && min <= max
+      type === 'number' && shape('min', 'max') && Number.isFinite(min) && Number.isFinite(max) && min <= max
     )
   }
+
   if (type === 'noul') return shape()
   const key = type === 'choice' ? 'options' : 'levels'
+
+  if (type === 'choice' && Array.isArray(q.options)) {
+    q.options = q.options.filter(
+      (x) =>
+        typeof x !== 'string' ||
+        !['unknown', 'other'].includes(x.trim().toLowerCase())
+    )
+  }
+
   const options = q[key]
+
   return (
     ['choice', 'score'].includes(type) &&
     shape(key) &&
@@ -140,9 +152,8 @@ function expected(q) {
       return 'Expected a probability from 0 to 1.'
     case 'score':
       return 'Expected a numeric score within the defined levels.'
-    case 'integer':
-    case 'decimal':
-      return 'Return a JSON ' + q.type + ' between ' + q.min + ' and ' + q.max + '.'
+    case 'number':
+      return 'Return a JSON number between ' + q.min + ' and ' + q.max + '.'
     case 'date':
       return 'Use a real calendar date in YYYY-MM-DD format.'
     case 'datetime':
@@ -218,6 +229,7 @@ export async function runAgents({
   task,
   text,
   fields = {},
+  fileId,
   actions,
   search,
   originalId,
@@ -277,6 +289,48 @@ export async function runAgents({
   const calls = history.map((_, i) => steps.find((s) => s.decision === 'ask' && s.round === i + 1)?.toolCall)
   const workspaceResults = []
   let readCount = steps.filter((s) => s.workspaceRead).length
+  const toolBudget = actions.options.toolBudget
+  let toolTurns = 0
+  // Actions recorded this run. The model sees them so it can adapt and not repeat itself.
+  const takenActions = []
+  // Effects already recorded this run. A repeated effect fails closed, as within a batch.
+  const takenEffects = []
+  const repeated = (effect) => takenEffects.some((previous) => isDeepStrictEqual(previous, effect))
+  // Outcomes of this input's proposals, including earlier attempts after a restart.
+  const priorProposals = bus
+    .all(
+      `SELECT state, json_extract(plan,'$.call.tool') AS tool, count(*) AS n FROM operations
+       WHERE event=? OR event IN (SELECT id FROM events WHERE parent=?) GROUP BY state, tool`,
+      id,
+      id
+    )
+    .map(({ tool, state, n }) => ({ tool, state, count: n }))
+  const rejectedTools = () =>
+    new Map(
+      bus
+        .all(
+          `SELECT json_extract(plan,'$.call.tool') AS tool, count(*) AS n FROM operations
+           WHERE state='rejected' AND (event=? OR event IN (SELECT id FROM events WHERE parent=?))
+           GROUP BY tool`,
+          id,
+          id
+        )
+        .map(({ tool, n }) => [tool ?? 'an action', n])
+    )
+  const pendingApprovals = () =>
+    bus
+      .all(
+        `SELECT json_extract(plan,'$.call.tool') AS tool, count(*) AS n FROM operations
+         WHERE state='pending' AND actor!='inspection'
+           AND (event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic='proposal.requested'))
+         GROUP BY tool`,
+        id,
+        id
+      )
+      .map(({ tool, n }) => ({ tool, count: n }))
+  // Pre-run rejections belong to priorProposals; the notice covers deltas during the run.
+  let seenRejected = rejectedTools()
+  let ownerNotice
   async function inspectOnce(name, args, approved = false) {
     let result
     try {
@@ -311,7 +365,7 @@ export async function runAgents({
     ) {
       bus.run("UPDATE operations SET state='blocked' WHERE token=?", ready.token)
       log({ state: 'blocked', outcome: 'Workspace or permission changed. Request cancelled.' })
-      return
+      return takenActions.length
     }
     bus.transaction(() => {
       bus.run('DELETE FROM operations WHERE token=?', ready.token)
@@ -425,26 +479,61 @@ export async function runAgents({
     'reply',
     'no_action_needed'
   ])
+  // Specific feedback for simultaneous calls. Names only, never model-authored arguments.
+  function together(names) {
+    const unique = [...new Set(names)]
+    const list =
+      unique.length > 1
+        ? unique.slice(0, -1).join(', ') + ' and ' + unique.at(-1)
+        : (unique[0] ?? 'several tools')
+    return (
+      'You called ' +
+      list +
+      ' together. Information-gathering tools must be called individually. Choose one now, wait for its result, then decide what to do next.'
+    )
+  }
   while (eligible()) {
+    if (toolTurns >= toolBudget) {
+      log({ actor, outcome: 'Stopped: tool budget of ' + toolBudget + ' reached.' })
+      return takenActions.length
+    }
     search.check()
+    const rejected = rejectedTools()
+    if ([...rejected].some(([tool, n]) => n > (seenRejected.get(tool) ?? 0))) {
+      seenRejected = rejected
+      ownerNotice =
+        'Owner rejected proposals in this review: ' +
+        [...rejected].map(([tool, n]) => tool + ': ' + n).join(', ') +
+        '. Rejected actions will not be saved. Do not repeat them; choose different work or finish.'
+    }
+    // One owner decision per input: the model may keep gathering evidence meanwhile.
+    const approvalPending = pendingApprovals()
+    // Unshared senders appear as a stable HMAC pseudonym (username@domain codes) when
+    // pseudonyms are enabled, so the model can correlate them without learning the address.
     const sender =
       source === 'email'
         ? (history.flat().find((x) => !x.inputId && x.question.field === 'sender' && x.answer !== 'Unknown')
             ?.answer ??
           visibleSender(bus, fields.sender) ??
-          'hidden@hidden')
+          (actions.options.sender ? senderAlias(bus, fields.sender) : 'hidden@hidden'))
         : undefined
     const state = {
       ...actions.context,
       proposalLimit: worker || chatTurn ? 1 : actions.options.proposalLimit,
+      toolBudget,
+      ...(takenActions.length && { takenActions }),
+      ...(priorProposals.length && { priorProposals }),
+      ...(approvalPending.length && { approvalPending }),
+      ...(ownerNotice && { ownerNotice }),
       ...(readerValidationError && { readerValidationError }),
       workspaceResults,
       markdown,
-      input: worker ? description : inputIntro(source, time, hint, sender),
+      input: worker ? description : inputIntro(source, time, hint, sender, fileId),
       source,
       description,
       projects,
       hint,
+      ...(fileId && { file: fileId }),
       titles,
       calls,
       fields: Object.keys(fields),
@@ -477,6 +566,7 @@ export async function runAgents({
     const inputContext = {
       source,
       sender,
+      ...(fileId && { file: fileId }),
       ...(!worker && { time, hint, description, fields: state.fields }),
       projects,
       documents: Object.keys(markdown),
@@ -505,25 +595,34 @@ export async function runAgents({
         return request()
       })
     } catch (error) {
-      if (error.reviewCalls && correct('Use exactly one offered function with valid arguments.')) continue
+      if (error.reviewCalls) {
+        // Echo offered tool names only; a model-invented name is never safe to repeat.
+        const offered = new Set(tools.map((t) => t.function.name))
+        const names = error.reviewCalls.map((c) => c?.name).filter((n) => offered.has(n))
+        const guidance =
+          names.length > 1 ? together(names) : 'Use exactly one offered function with valid arguments.'
+        if (correct(guidance)) continue
+      }
       throw error
     }
-    if (!eligible()) return
+    if (!eligible()) return takenActions.length
     search.check()
     readerValidationError = undefined
+    toolTurns++
     actions.trackCall?.(toolCall)
     if (Array.isArray(toolCall)) {
       // Reject the entire batch before dispatch. Only independent proposals can be grouped.
       const standalone = toolCall.find(({ name }) => singleOnly.has(name))
       if (standalone || toolCall.length < 2 || toolCall.length > state.proposalLimit) {
         const guidance = standalone
-          ? standalone.name + ' must be called alone. Wait for its result before continuing.'
+          ? together(toolCall.map(({ name }) => name))
           : 'The number of calls is outside the allowed proposal limit.'
         if (correct(guidance)) continue
         throw Error('Invalid proposal')
       }
       const seen = []
-      return toolCall.map((item) => {
+      const effects = []
+      const proposals = toolCall.map((item) => {
         const { name, args } = item
         if (!tools.some((t) => t.function.name === name) || !bounded(args?.reason, 280))
           throw Error('Invalid proposer call')
@@ -532,10 +631,24 @@ export async function runAgents({
         if (name === 'create_task' || name === 'memory_note') actions.validate(proposal.call)
         // Compare the proposed effect, ignoring explanations and generated note metadata.
         const effect = name === 'memory_note' ? args.body : [proposal.connection, proposal.call]
-        if (seen.some((previous) => isDeepStrictEqual(previous, effect))) throw Error('Invalid proposal')
+        if (seen.some((previous) => isDeepStrictEqual(previous, effect)) || repeated(effect))
+          throw Error('Invalid proposal')
         seen.push(effect)
+        effects.push(effect)
         return proposal
       })
+      if (actions.submit(proposals) === 'held')
+        ownerNotice =
+          'This response contains more than one approval-requiring action, or an approval is already pending. At most one approval may be pending per input. Keep a single action or finish.'
+      else {
+        takenEffects.push(...effects)
+        for (const { call, connection } of proposals)
+          takenActions.push({
+            tool: call.tool,
+            outcome: connection ? 'Requested owner approval' : 'Recorded'
+          })
+      }
+      continue
     }
     const { name, args } = toolCall
     const reason = name === 'ask' ? 'Ask the reader for a specific answer.' : args?.reason
@@ -568,7 +681,7 @@ export async function runAgents({
           out: stats.usage?.completion_tokens
         })
       })
-      return
+      return takenActions.length
     }
     if (inspect.includes(name)) {
       readCount++
@@ -597,7 +710,7 @@ export async function runAgents({
           bus.run("UPDATE events SET state='done' WHERE id=?", id)
           log({ state: 'pending', token })
         })
-        return
+        return takenActions.length
       }
       log(step)
       await inspectOnce(name, args)
@@ -606,17 +719,51 @@ export async function runAgents({
     const proposal = checkedProposal(toolCall)
     if (proposal) {
       const { call, connection, step } = proposal
-      if (connection) await actions.output(connection, call)
-      log(step)
-      return connection ? undefined : call
+      const effect = name === 'memory_note' ? args.body : [connection, call]
+      if (repeated(effect)) throw Error('Invalid proposal')
+      // Outputs and internal actions share the slot-aware submission path. Chat keeps
+      // PA output semantics, where Allow delivers immediately.
+      let held
+      if (connection && chatTurn) {
+        try {
+          await actions.output(connection, call)
+        } catch (error) {
+          if (!error.approvalPending) throw error
+          held = true
+        }
+      } else held = actions.submit([proposal]) === 'held'
+      if (held)
+        ownerNotice =
+          'An approval is already pending for this input. This action was not queued. Wait for the owner decision or finish; do not queue further approval-requiring actions.'
+      else {
+        if (connection && chatTurn) log(step)
+        takenActions.push({
+          tool: call.tool,
+          outcome: connection ? 'Requested owner approval' : 'Recorded'
+        })
+        takenEffects.push(effect)
+      }
+      if (chatTurn || worker) return takenActions.length
+      continue
     }
     if (name === 'no_action_needed') {
       if (!only(args, 'reason')) throw Error('Unexpected arguments')
       bus.transaction(() => {
-        log({ ...decision, decision: name, outcome: 'No action needed' })
-        bus.run("UPDATE events SET state='no_action_needed' WHERE id=? AND state='agent'", id)
+        log({
+          ...decision,
+          decision: name,
+          outcome: takenActions.length
+            ? 'Finished after ' + takenActions.length + ' action(s)'
+            : 'No action needed'
+        })
+        bus.run(
+          'UPDATE events SET state=? WHERE id=? AND state=?',
+          takenActions.length ? 'done' : 'no_action_needed',
+          id,
+          'agent'
+        )
       })
-      return
+      return takenActions.length
     }
     try {
       const answered = await askBatch({
@@ -633,13 +780,13 @@ export async function runAgents({
         fields,
         originalId
       })
-      if (!answered) return
+      if (!answered) return takenActions.length
       calls.push(toolCall)
     } catch (error) {
-      if (!(error instanceof ReaderBatchError) || !correct(name + ' rejected. ' + error.guidance))
-        throw error
+      if (!(error instanceof ReaderBatchError) || !correct(name + ' rejected. ' + error.guidance)) throw error
     }
   }
+  return takenActions.length
 }
 
 // Only host-written guidance crosses back into the proposer prompt.
@@ -740,7 +887,7 @@ export async function askBatch({
       ? 'choice with options, score with levels (2–10 unique labels), or noul, e.g. {"type":"noul","prompt":"Does this require action?"}. For a summary use the ask tool without state.'
       : backend === 'text'
         ? 'one plain-language question.'
-        : 'type integer or decimal with numeric min <= max, or date or datetime without bounds.'
+        : 'type number with numeric min <= max, or date or datetime without bounds.'
     throw new ReaderBatchError(at + format)
   }
   const model = jev ? readers.jev : readers.normal

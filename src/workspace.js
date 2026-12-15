@@ -9,19 +9,14 @@ import {
 } from 'node:fs'
 import { join, dirname, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { digest, editable, project, tools, validProject } from './policy.js'
+import { digest, editable, isDreamerFile, project, tools, validProject } from './policy.js'
 
 const safeName = (name) => !!name && name.length <= 180 && !/^[. ]|[. ]$|[\\:\x00-\x1f\x7f]/.test(name)
 export { editable }
 // Memory is a project-like space: '@memory' joins real projects for paths, inventory and tasks.
-// '@dreamer' is a hidden worker workspace: same plumbing, never listed or routable.
-export const isSpace = (id) => id === '@memory' || id === '@dreamer' || validProject(id)
+// The Dreamer works inside @memory and keeps its private files under dreamer/.
+export const isSpace = (id) => id === '@memory' || validProject(id)
 export const keyFiles = Object.freeze(['USER.md', 'SOUL.md', 'AGENT.md', 'MEMORY.md'])
-// Only the two shipped personas qualify for a versioned upgrade.
-export const previousPersonas = new Set([
-  '8b2eb37e4070f6c9a1bf1363fc274e6ec44ec70079bf187a516d18f95787f557',
-  '8c7d57f2a20c8ce3fb54d8da09e6ae28fc9d40f8403aa11d34d6ce26c1e12d0f'
-])
 export const defaultPersona = `# Dreamer
 
 ## Identity and purpose
@@ -132,21 +127,12 @@ Record:
 Avoid unnecessary changes to memory. Preserve continuity, maintain traceability and respect the computational budget allocated to each invocation.
 
 Your success is measured by the accuracy, relevance, coherence and future usefulness of memory, not by its size, the number of changes made or the amount of computation consumed.`
-const dreamerDefaults = { 'AGENT.md': defaultPersona }
 // Bodies only: a heading equal to the file name would echo the tree and editor labels.
 const memoryDefaults = {
   'USER.md': 'What the assistant should know about you.\n',
   'SOUL.md': 'How the assistant speaks and behaves.\n',
   'AGENT.md': 'Standing instructions for agents and workers.\n',
   'MEMORY.md': 'Core facts. The dreamer appends declarations here.\n'
-}
-const personaCache = { sig: '', text: null }
-// The dreamer's owner-editable persona, memoised like keyContext.
-export function dreamerPersona(files) {
-  const text = files.read('AGENT.md', '@dreamer')
-  if (personaCache.sig !== text) personaCache.text = text
-  personaCache.sig = text
-  return personaCache.text
 }
 const promptCache = { sig: '', docs: null }
 // Standing owner-authored context for model prompts. Memoised so unchanged content
@@ -170,17 +156,13 @@ export class Workspace {
     this.root = root
     mkdirSync(root, { recursive: true, mode: 0o700 })
     check(root, true)
-    for (const folder of ['projects', 'memory', 'dreamer', 'pa', 'config']) {
+    for (const folder of ['projects', 'memory', 'pa', 'config']) {
       const path = join(root, folder)
       if (!check(path, true)) mkdirSync(path, { mode: 0o700 })
     }
-    for (const [folder, defaults] of [
-      ['memory', memoryDefaults],
-      ['dreamer', dreamerDefaults]
-    ])
-      for (const [file, text] of Object.entries(defaults))
-        if (!existsSync(join(root, folder, file)))
-          writeFileSync(join(root, folder, file), text, { mode: 0o600, flag: 'wx' })
+    for (const [file, text] of Object.entries(memoryDefaults))
+      if (!existsSync(join(root, 'memory', file)))
+        writeFileSync(join(root, 'memory', file), text, { mode: 0o600, flag: 'wx' })
     this.dir = join(root, 'memory')
     this.config = join(root, 'config/policy.json')
     if (!existsSync(this.config)) writeFileSync(this.config, '{}\n', { flag: 'wx', mode: 0o600 })
@@ -202,18 +184,18 @@ export class Workspace {
 
   path(file, id = project) {
     let dir
-    if ((id === '@memory' || id === '@dreamer') && typeof file === 'string') {
+    if (id === '@memory' && typeof file === 'string') {
       const parts = file.split('/')
       if (parts.length > 12 || !parts.every(safeName)) throw Error('Invalid workspace path')
       file = parts.pop()
-      let parent = join(this.root, id === '@memory' ? 'memory' : 'dreamer')
+      let parent = join(this.root, 'memory')
       check(parent, true)
       for (const part of parts) {
         parent = join(parent, part)
         check(parent, true)
       }
       // Intermediate folders may not exist yet: approved memory notes create their own.
-      return join(join(this.root, id === '@memory' ? 'memory' : 'dreamer', ...parts), file)
+      return join(join(this.root, 'memory', ...parts), file)
     } else if (
       id === '@config' &&
       ['policy.json', 'connections.json', 'schedules.json', 'jobs.json'].includes(file)
@@ -318,7 +300,7 @@ export class Workspace {
       if (!sandbox) file = this.hostPath(file, call.project)
       const path = sandbox ? this.path(file, call.project) : file
       if (
-        (!check(dirname(path), true) && !(sandbox && call.project === '@dreamer')) ||
+        (!check(dirname(path), true) && !(sandbox && call.project === '@memory' && isDreamerFile(file))) ||
         (check(path) && lstatSync(path).size > 500000)
       )
         throw Error('Unavailable workspace document')

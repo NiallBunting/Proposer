@@ -176,7 +176,7 @@ export async function assistantTurn(live, event) {
   const markdown = { ...keyContext(app.files) }
   for (const project of projects)
     markdown[project + '/PROJECT.md'] = app.files.read('PROJECT.md', project) || '(No description)'
-  const call = await runAgents({
+  await runAgents({
     api: live.api,
     vault: live.vault,
     bus: b,
@@ -220,11 +220,11 @@ export async function assistantTurn(live, event) {
       validate: (call) => {
         if (decide(options, 'pa', call) === 'off') throw Error('Invalid proposal')
       },
-      output: (id, call) => live.proposeOutput(id, call, event)
+      output: (id, call) => live.proposeOutput(id, call, event),
+      submit: (proposals) => {
+        b.transaction(() => proposals.forEach(({ call }) => app.submit(event, 'pa', call)))
+        app.flushWrites()
+      }
     }
   })
-  if (call && eligible()) {
-    b.transaction(() => app.submit(event, 'pa', call))
-    app.flushWrites()
-  }
 }

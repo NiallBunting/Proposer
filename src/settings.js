@@ -1,5 +1,6 @@
 import { memoryCaps, mode, project, tools } from './policy.js'
 import { inspections, readerTools } from './prompts.js'
+import { defaultPersona } from './workspace.js'
 
 const pollDefaults = { mail: 60, watcher: 10, calendar: 60 }
 export const defaultModelTimeoutMinutes = 20
@@ -15,6 +16,7 @@ export function settings(config, projects, connections = []) {
     showMemory: true,
     modelTimeoutMinutes: defaultModelTimeoutMinutes,
     proposalLimit: 2,
+    toolBudget: 32,
     eventDays: 0,
     conversationDays: 0,
     email: true,
@@ -23,6 +25,7 @@ export function settings(config, projects, connections = []) {
     dreamChats: false,
     dreamMemoryLimit: memoryCaps['MEMORY.md'],
     dreamUserLimit: memoryCaps['USER.md'],
+    dreamerPrompt: defaultPersona,
     sender: true
   }
   // Older installations stored polling on each source. Never increase the
@@ -48,8 +51,14 @@ export function settings(config, projects, connections = []) {
       typeof value !== typeof fallback ||
       (name.endsWith('Interval') && (!Number.isInteger(value) || value < 5 || value > 86400)) ||
       (name === 'proposalLimit' && (!Number.isInteger(value) || value < 1 || value > 10)) ||
+      (name === 'toolBudget' && (!Number.isInteger(value) || value < 1 || value > 100)) ||
       (name === 'watcherDelay' && (!Number.isInteger(value) || value < 0 || value > 86400)) ||
-      (typeof value === 'string' && value !== '' && !projects.includes(value) && value !== project) ||
+      (typeof value === 'string' &&
+        value !== '' &&
+        name !== 'dreamerPrompt' &&
+        !projects.includes(value) &&
+        value !== project) ||
+      (name === 'dreamerPrompt' && value.length > 65536) ||
       (['eventDays', 'conversationDays'].includes(name) &&
         (!Number.isInteger(value) || value < 0 || value > 3650)) ||
       (name === 'modelTimeoutMinutes' && (!Number.isInteger(value) || value < 1 || value > 1440)) ||

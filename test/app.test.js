@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { App } from '../src/app.js'
@@ -159,4 +159,24 @@ test('questions have preflight gates and intent precedes routing, abstention nee
       assert.ok(steps[i - 1].allowed.includes(s.answer))
     }
   assert.ok(!app.bus.trace(skipped).steps.some((s) => s.project))
+})
+
+test('the legacy dreamer workspace migrates into @memory and its persona into settings', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'proposer-'))
+  mkdirSync(join(root, 'dreamer', 'insights'), { recursive: true })
+  writeFileSync(join(root, 'dreamer', 'AGENT.md'), '# Custom persona')
+  writeFileSync(join(root, 'dreamer', 'insights', 'a.md'), 'note')
+  const app = new App(root)
+  t.after(() => {
+    app.bus.db.close()
+    rmSync(root, { recursive: true })
+  })
+  assert.equal(app.options().dreamerPrompt, '# Custom persona')
+  assert.equal(app.files.read('dreamer/insights/a.md', '@memory'), 'note')
+  assert.equal(existsSync(join(root, 'dreamer')), false)
+  // A second startup keeps the setting and moves nothing twice.
+  const again = new App(root)
+  t.after(() => again.bus.db.close())
+  assert.equal(again.options().dreamerPrompt, '# Custom persona')
+  assert.equal(again.files.read('dreamer/insights/a.md', '@memory'), 'note')
 })

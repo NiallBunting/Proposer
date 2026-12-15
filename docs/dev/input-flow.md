@@ -48,7 +48,10 @@ The watcher compares hashed relative paths and revisions. [Capture](../../src/fi
 checks the opened file against the inspected device, inode, size, modification time and
 link count. The host processes files individually, commits the new file_baseline rows,
 quarantine records and cursor together, and supplies the captured diff and text to
-the reader. A rewrite whose captured text equals the baseline publishes nothing, so inode
+the reader. The proposer instead receives the hashed relative-path key in its input
+line and context, so it can tell when inputs concern the same file without seeing the
+path. A watcher's **Trust file names** setting replaces the key with the real relative
+path for that connection's reviews; it is off by default. A rewrite whose captured text equals the baseline publishes nothing, so inode
 and mtime jitter cannot kick off the same change twice. A removal uses the previous snapshot. Comparisons have a work limit.
 Older cursors seed unchanged files silently. Missing history is labelled in the owner view.
 See [watched files](../../README.md#watched-files) for size, storage and cleanup.
@@ -104,11 +107,34 @@ under `reader.<function name>` in policy.json and default to true. The host chec
 each returned name against the filtered tool list before dispatch.
 Plain assistant content cannot dispatch an action. Each reader round uses one method.
 For model-driven input triage, the host passes `proposalLimit` in context and enables
-parallel function calls above one. The final response may combine any offered
-proposal tools, including repeated tools for distinct work. The prompt describes
-the owner's goals. Host code checks tool availability, arguments and policy.
-An oversized batch, duplicate action or invalid call fails the batch. Inspection,
-reader calls, replies and abstention remain separate turns.
+parallel function calls above one. A response may combine any offered
+proposal tools, including repeated tools for distinct work, up to `proposalLimit`.
+The prompt describes the owner's goals. Host code checks tool availability,
+arguments and policy. An oversized batch, duplicate action or invalid call fails
+the batch. Inspection, reader calls, replies and abstention remain separate turns.
+
+An incoming review continues after an action is recorded: each action is submitted
+immediately, the model sees the actions taken this run and may gather more evidence
+or act again. It finishes with `no_action_needed`, a reply to a command, or the
+tool budget. Repeating an action already recorded this run fails the review. Owner
+rejections feed back too: a rejection during a run reaches the next turn as host
+feedback naming only the rejected tools, and a resumed or retried review sees earlier
+proposal outcomes for the input, so neither repeats rejected work. At most one
+approval may be pending per input: while one is outstanding the model may keep
+gathering evidence, but a further approval-requiring action is held with host
+feedback instead of queued, and a response containing two approval-requiring actions
+is rolled back before submission. The local fallback path is exempt: its fixed note
+and task pair stay separate approvals. Every
+search, inspection, reader question and action counts against **Maximum tool calls
+per review** (`toolBudget`, default 32, Settings → Proposer → General). Chat turns
+and scheduled workers still end after one action or reply.
+
+A response that calls a separate-turn tool together with another call, or that
+requests invalid or unavailable tools, earns one correction per review run before
+it fails. Host-written feedback names only the offered tools called simultaneously
+— never the rejected arguments — and asks the model to choose one and wait for its
+result. PA chat and incoming events share this single allowance; a repeated
+violation fails the review.
 
 The journal keeps the first proposal on the input and links each additional
 proposal through a `proposal.requested` child. The host stages the batch in one
@@ -121,7 +147,7 @@ Chat and scheduled workers still call one tool per turn.
 - `systemone` requires an enabled Jev reader. The host constructs `state` with the
   proposer's context string and a separate `untrusted` source. Only an exact choice,
   score within the ordered levels or noul probability from zero to one crosses the guard.
-- `safetype` accepts bounded integers and decimals, dates and datetimes.
+- `safetype` accepts bounded numbers, dates and datetimes.
 - `ask` takes one question string, for example `{"question":"What is the invoice number?"}`.
   The host forwards the question unchanged. For email it supplies a fresh masked
   sender address and resolves that alias in the answer locally before owner review.
@@ -133,7 +159,8 @@ Chat and scheduled workers still call one tool per turn.
   Both tools accept a checked `inputId` for search matches.
 
 After the third round reader tools disappear. Workspace inspection has its own budget. The proposer can finish earlier.
-`no_action_needed` records a reason and settles the event without an operation.
+`no_action_needed` records a reason and finishes the review; with earlier actions
+the event ends done, otherwise it settles without an operation.
 `create_task` and `memory_note` submit proposals to policy when enabled and in scope.
 The host chooses the memory path. A malformed call fails the review.
 

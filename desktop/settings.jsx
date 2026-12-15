@@ -19,7 +19,8 @@ import {
   ExternalLink,
   RefreshCw,
   MessageSquare,
-  Trash2
+  Trash2,
+  X
 } from 'lucide-react'
 
 export const types = {
@@ -129,7 +130,8 @@ function Connection({ original, app, choose }) {
   const [draft, set] = useState(original),
     [password, key] = useState(''),
     [tab, page] = useState('General'),
-    [busy, wait] = useState(false)
+    [busy, wait] = useState(false),
+    [backfillCount, setCount] = useState('25')
   const { type, id } = draft,
     spec = types[type],
     model = type === 'model',
@@ -169,6 +171,11 @@ function Connection({ original, app, choose }) {
     await run('sync', { id, action }, notify)
     wait(false)
   }
+  const backfill = async () => {
+    wait(true)
+    await run('backfill', { id, count: backfillCount }, notify)
+    wait(false)
+  }
   const last = status.find((s) => s.id === id)
   return (
     <div className="stack">
@@ -187,7 +194,11 @@ function Connection({ original, app, choose }) {
         <p className="result">Sample workspace · enabled connections and outputs still use real services.</p>
       )}
       {!model && (
-        <Tabs tab={tab} set={page} pages={feed ? ['General', 'Inputs'] : ['General', 'Inputs', 'Outputs']} />
+        <Tabs
+          tab={tab}
+          set={page}
+          pages={feed ? ['General', 'Triggers'] : ['General', 'Triggers', 'Tools']}
+        />
       )}
       {tab === 'General' && (
         <section className="panel">
@@ -263,8 +274,8 @@ function Connection({ original, app, choose }) {
                     value={draft.kind ?? 'caldav'}
                     onChange={(e) => {
                       update('kind', e.target.value)
-                      // Feeds have no Outputs tab; never leave the view stranded on it.
-                      if (e.target.value === 'ical' && tab === 'Outputs') page('General')
+                      // Feeds have no Tools tab; never leave the view stranded on it.
+                      if (e.target.value === 'ical' && tab === 'Tools') page('General')
                     }}
                   >
                     <option value="caldav">CalDAV · read and create</option>
@@ -323,7 +334,7 @@ function Connection({ original, app, choose }) {
           )}
         </section>
       )}
-      {tab === 'Inputs' && (
+      {tab === 'Triggers' && (
         <section className="panel">
           <p>{spec.schema}</p>
           {toggle(
@@ -333,6 +344,12 @@ function Connection({ original, app, choose }) {
               ? 'Read-only IMAP. IDLE pushes arrivals between polls.'
               : 'Check this connection for changes. The first check records the current state.'
           )}
+          {type === 'watcher' &&
+            toggle(
+              'trustFileNames',
+              'Trust file names',
+              'Show file changes with their real relative path instead of a hashed identifier. Off keeps paths private.'
+            )}
           <div className="stack toolform">
             <label>
               Route review tasks to
@@ -346,19 +363,48 @@ function Connection({ original, app, choose }) {
               </select>
             </label>
             <p>The reader is always active. Project task permissions still apply.</p>
-            {type === 'mail' && (
-              <button
-                className="secondary"
-                disabled={changed || busy || !draft.enabled}
-                onClick={() => sync('latest')}
-              >
-                Read latest message once · always ask
-              </button>
-            )}
           </div>
+          {['mail', 'calendar', 'watcher'].includes(type) && <h3>One-time triggers</h3>}
+          {['mail', 'calendar', 'watcher'].includes(type) && (
+            <div className="stack toolform">
+              {type === 'mail' && (
+                <button
+                  className="secondary"
+                  disabled={changed || busy || !draft.enabled}
+                  onClick={() => sync('latest')}
+                >
+                  Read latest message once · always ask
+                </button>
+              )}
+              <p>
+                Import history into the searchable record without reviewing it. Nothing is sent and no file is
+                changed.
+              </p>
+              {type === 'mail' && (
+                <label>
+                  Messages
+                  <input
+                    type="number"
+                    min="1"
+                    max="100"
+                    step="1"
+                    value={backfillCount}
+                    onChange={(e) => setCount(e.target.value)}
+                  />
+                </label>
+              )}
+              <button className="secondary" disabled={!id || busy || !draft.enabled} onClick={backfill}>
+                {type === 'mail'
+                  ? 'Read history'
+                  : type === 'calendar'
+                    ? 'Backfill all events'
+                    : 'Backfill all files'}
+              </button>
+            </div>
+          )}
         </section>
       )}
-      {tab === 'Outputs' && !feed && (
+      {tab === 'Tools' && !feed && (
         <section className="panel">
           <p>
             These run as agent tool calls, never as manual forms. Ask creates an approval request, Allow runs
@@ -515,7 +561,8 @@ export default function Settings({ app }) {
   const latestDream = app.events.find((e) => e.topic === 'dream.run')
   const [current, choose] = useState(app.project === 'Dreamer' ? 'Dreamer' : 'General'),
     [expanded, expand] = useState(''),
-    [tab, page] = useState('General')
+    [tab, page] = useState('General'),
+    [promptDraft, setPromptDraft] = useState(null)
   const change = (key, value) => run('settings', { key, value, base: config })
   const toggle = (key, title, desc) => (
     <Row title={title} desc={desc}>
@@ -644,7 +691,7 @@ export default function Settings({ app }) {
             unit="seconds"
             min={5}
             max={86400}
-            key={type + o[type + 'Interval']}
+            key={'poll-' + type + o[type + 'Interval']}
             value={o[type + 'Interval']}
             save={(seconds) => change(type + 'Interval', seconds)}
           />
@@ -656,7 +703,7 @@ export default function Settings({ app }) {
               unit="seconds"
               min={0}
               max={86400}
-              key={type + o.watcherDelay}
+              key={'delay-' + type + o.watcherDelay}
               value={o.watcherDelay}
               save={(seconds) => change('watcherDelay', seconds)}
             />
@@ -833,10 +880,10 @@ export default function Settings({ app }) {
                   </button>
                 </Row>
                 <Row
-                  title="Workspace"
-                  desc="The dreamer's hidden workspace opens as its own page, like a project. Its persona file leads its prompts; it is never listed with projects."
+                  title="Agent prompt"
+                  desc="The persona that leads the Dreamer's prompts, stored in settings. Its private files live under dreamer/ inside @memory."
                 >
-                  <button onClick={() => go('Dreamer')}>Open workspace</button>
+                  <button onClick={() => setPromptDraft(o.dreamerPrompt)}>Edit prompt</button>
                 </Row>
                 {toggle(
                   'dreamChats',
@@ -1040,6 +1087,25 @@ export default function Settings({ app }) {
                         </select>
                       </Row>
                       <Row
+                        title="Maximum tool calls per review"
+                        desc="Searches, reads, reader questions and actions all count. A continuing review stops when the budget runs out."
+                      >
+                        <input
+                          aria-label="Maximum tool calls per review"
+                          type="number"
+                          min="1"
+                          max="100"
+                          step="1"
+                          defaultValue={o.toolBudget}
+                          onBlur={(e) => {
+                            const value = Number(e.target.value)
+                            if (Number.isInteger(value) && value >= 1 && value <= 100)
+                              change('toolBudget', value)
+                            else e.target.value = o.toolBudget
+                          }}
+                        />
+                      </Row>
+                      <Row
                         title="Project workspaces"
                         desc="The proposer uses project briefs, summaries and tasks to choose an eligible project."
                       >
@@ -1118,6 +1184,43 @@ export default function Settings({ app }) {
           </>
         )}
       </div>
+      {promptDraft !== null && (
+        <div
+          className="shade"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setPromptDraft(null)
+          }}
+        >
+          <section className="modal" role="dialog" aria-label="Agent prompt">
+            <header>
+              <h2>Agent prompt</h2>
+              <button aria-label="Close" onClick={() => setPromptDraft(null)}>
+                <X />
+              </button>
+            </header>
+            <textarea
+              aria-label="Agent prompt"
+              rows={16}
+              style={{ width: '100%' }}
+              value={promptDraft}
+              onChange={(e) => setPromptDraft(e.target.value)}
+            />
+            <footer style={{ display: 'flex', gap: 8 }}>
+              <button
+                className="primary"
+                disabled={promptDraft === o.dreamerPrompt}
+                onClick={() => {
+                  change('dreamerPrompt', promptDraft)
+                  setPromptDraft(null)
+                }}
+              >
+                Save
+              </button>
+              <button onClick={() => setPromptDraft(null)}>Discard</button>
+            </footer>
+          </section>
+        </div>
+      )}
     </div>
   )
 }

@@ -134,21 +134,18 @@ test('threads keep separate history and project defaults across reloads', (t) =>
   reopened.app.bus.db.close()
 })
 
-test('dreamer keeps a hidden workspace whose persona is not a project', (t) => {
-  const { send, service } = fixture(t)
+test('dreamer files live inside @memory while the persona lives in settings', (t) => {
+  const { send, change, service } = fixture(t)
   assert.ok(!service.snapshot().projects.some((p) => p.id === '@dreamer'))
-  const space = service.snapshot().dreamer
-  assert.ok(space.some((e) => e.file === 'AGENT.md'))
-  const prompt = send('readDocument', { id: '@dreamer', file: 'AGENT.md' }).result
-  assert.ok(prompt.includes('You are the Dreamer'))
-  assert.doesNotMatch(JSON.stringify(service.snapshot()), /You are the Dreamer/)
-  send('save', { id: '@dreamer', file: 'AGENT.md', base: prompt, after: 'edited persona' })
-  assert.equal(send('readDocument', { id: '@dreamer', file: 'AGENT.md' }).result, 'edited persona')
-  send('document', { id: '@dreamer', file: 'notes.md' })
-  send('save', { id: '@dreamer', file: 'notes.md', base: '', after: 'checkpoint note' })
-  assert.equal(send('readDocument', { id: '@dreamer', file: 'notes.md' }).result, 'checkpoint note')
+  assert.ok(service.snapshot().options.dreamerPrompt.includes('You are the Dreamer'))
+  assert.throws(() => send('readDocument', { id: '@memory', file: 'dreamer/AGENT.md' }))
+  send('document', { id: '@memory', file: 'dreamer/notes.md' })
+  send('save', { id: '@memory', file: 'dreamer/notes.md', base: '', after: 'checkpoint note' })
+  assert.equal(send('readDocument', { id: '@memory', file: 'dreamer/notes.md' }).result, 'checkpoint note')
+  change('dreamerPrompt', 'edited persona')
+  assert.equal(service.snapshot().options.dreamerPrompt, 'edited persona')
   const { result } = send('chat', { text: 'read @dreamer AGENT.md' })
-  assert.doesNotMatch(service.app.bus.trace(result).steps[0].reply, /custodian/)
+  assert.doesNotMatch(service.app.bus.trace(result).steps[0].reply, /You are the Dreamer|checkpoint note/)
 })
 test('dreamer checkpoints only explicit owner declarations and preserves corrections and attribution', (t) => {
   const { send, change, service } = fixture(t)
@@ -374,6 +371,14 @@ test('Dreamer limits validate and a reduced memory cap blocks an outstanding pro
   assert.doesNotMatch(service.app.files.read('MEMORY.md', '@memory'), /tea/)
 })
 
+test('tool budget validates and persists', (t) => {
+  const { service, change } = fixture(t)
+  assert.equal(service.app.options().toolBudget, 32)
+  for (const value of [0, 1.5, '12', 101]) assert.throws(() => change('toolBudget', value))
+  change('toolBudget', 5)
+  assert.equal(service.app.options().toolBudget, 5)
+})
+
 test('contact decisions bind the captured address and stay separate from task approvals', (t) => {
   const { send, service } = fixture(t)
   const { result: event } = send('email', input)
@@ -388,8 +393,7 @@ test('contact decisions bind the captured address and stay separate from task ap
   send('contact', { action: 'remove', value: 'EXAMPLE.TEST' })
   assert.deepEqual(send('email', input).state.contactRequests, [])
   const next = send('email', { ...input, from: 'second@example.test' }).result
-  // Only the two sharing choices exist; spent and expired requests refuse everything.
-  assert.throws(() => send('contact', { event: next, action: 'address' }))
+  // Unknown actions are refused; spent and expired requests refuse everything.
   assert.throws(() => send('contact', { event: next, action: 'domain' }))
   service.app.bus.expireApprovals(Date.now() + 86401000)
   assert.throws(() => send('contact', { action: 'both', event: next }))
@@ -443,6 +447,31 @@ test('a wildcard entry admits every username at the domain', (t) => {
   assert.deepEqual(service.snapshot().contactRequests, [])
   for (const value of ['*', '*@', '**@example.test', '*@bad..test', '*@a b.test'])
     assert.throws(() => send('contact', { action: 'add', value }))
+})
+
+test('an address-only grant shares just the captured address', (t) => {
+  const { send, service } = fixture(t)
+  const bus = service.app.bus
+  // The tray option stores the exact address and clears its pending request.
+  const { result: event } = send('email', { from: 'jane@example.test', body: 'Hello there' })
+  send('contact', { event, action: 'address' })
+  assert.deepEqual(service.snapshot().contacts, ['jane@example.test'])
+  assert.deepEqual(service.snapshot().contactRequests, [])
+  // Only this address is revealed. The domain was not whitelisted, so other
+  // usernames there stay hidden and still prompt individually.
+  assert.equal(visibleSender(bus, 'jane@example.test'), 'jane@example.test')
+  assert.equal(visibleSender(bus, 'sam@example.test'), undefined)
+  const other = send('email', { from: 'sam@example.test', body: 'Another sender' }).result
+  assert.deepEqual(
+    service.snapshot().contactRequests.map((r) => r.event),
+    [other]
+  )
+  // Jane no longer prompts.
+  send('email', { from: 'jane@example.test', body: 'Me again' })
+  assert.deepEqual(
+    service.snapshot().contactRequests.map((r) => r.event),
+    [other]
+  )
 })
 
 test('schedule dates use the selected zone, inclusive ends and calendar days', (t) => {
