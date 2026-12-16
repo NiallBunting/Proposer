@@ -89,3 +89,300 @@ Treat this mode as full trust in the input and model. The host checks each tool 
 and binds pending operations to their isolation mode. An Ask inspection pauses the
 event. Resume checks its digest, permissions, grants, projects and models and consumes
 the approval before dispatch to avoid replay. Results are transient.
+
+# Security invariants
+
+These invariants define the intended security architecture of Proposer.
+All contributors and coding agents must preserve them.
+
+## 1. Security zones
+
+The application has two security zones.
+
+### Quarantined zone
+
+Contains externally received, untrusted information, including:
+
+- Incoming emails.
+- Calendar inputs.
+- Watched file contents and diffs.
+- Raw historical inputs.
+- Raw reader responses.
+- Rejected reader responses.
+- Pending, unapproved text and disclosures.
+
+Reader models operate on quarantined information.
+
+Reader models must not have tools that modify application state,
+access additional workspace data, execute commands or perform
+external actions.
+
+### Privileged zone
+
+Contains the Proposer, Personal Assistant, scheduled workers,
+Dreamer and their permitted context and tools.
+
+This zone may contain:
+
+- Direct owner instructions.
+- Permitted workspace documents.
+- Personal memory and project context.
+- Validated reader answers.
+- Human-approved text and disclosures.
+- Released reusable summaries.
+- Permitted historical conversations and tool results.
+
+Privileged models must never receive unreleased quarantined data.
+
+## 2. Permitted boundary crossings
+
+Reader-generated information may cross from quarantine into the
+privileged zone only through an explicitly supported release mechanism.
+
+The permitted mechanisms are:
+
+1. A validated single lowercase English dictionary word.
+2. A validated Jev (systemone) answer.
+3. A validated SafeType answer.
+4. An explicitly human-approved text answer.
+5. An explicitly human-approved full disclosure.
+
+Host-generated metadata and pseudonyms may also cross where explicitly
+permitted by the architecture.
+
+Every release must be enforced by deterministic host validation.
+
+Model compliance with a prompt is not sufficient validation.
+
+No general-purpose free-text reader response may cross automatically.
+
+Rejected reader responses must never cross, including through error
+messages, retry instructions, logs replayed into prompts or summaries.
+
+## 3. Meaning of released data
+
+Successfully validated or human-approved information is permitted
+within the privileged zone.
+
+It does not require repeated approval merely because it is being
+reused by another privileged role.
+
+Existing source, project, model and access restrictions still apply.
+
+Released data is permitted information, not necessarily truthful
+information or authorised instructions.
+
+A valid reader answer may be inaccurate or deliberately misleading.
+
+Receiving information does not grant permission to act on it.
+
+Data-release approval and action-execution approval are separate.
+
+## 4. Privileged model requests
+
+All privileged model requests must be constructed from explicitly
+permitted data fields.
+
+Do not serialise arbitrary application state, database rows, event
+records or reader responses into privileged model requests.
+
+Use explicit allowlists and controlled context construction.
+
+An allowlisted field must not contain nested quarantined data.
+
+This invariant applies to:
+
+- Initial model requests.
+- Subsequent turns.
+- Tool results.
+- Error corrections.
+- Conversation reconstruction.
+- Scheduled jobs.
+- Dreamer evidence.
+- Restored and resumed sessions.
+
+Adding a new property to application state must not automatically
+make it visible to a privileged model.
+
+## 5. Historical input search
+
+Privileged agents may search quarantined historical inputs.
+
+Search must not release raw matching contents.
+
+Search may return permitted metadata, opaque input identifiers and
+previously released summaries.
+
+Privileged agents may investigate returned input identifiers using
+the same validated reader mechanisms as current inputs.
+
+Input identifiers must be checked against legitimate search results
+and applicable access restrictions.
+
+Search is not a bypass around quarantine.
+
+## 6. Tool permissions
+
+Only deterministic host code decides whether a tool is available
+and whether its requested operation may execute.
+
+External output tools use consistent per-connection permissions
+across the Proposer, PA, scheduled workers and Dreamer.
+
+- Allow: execute a valid, permitted operation without human approval.
+- Ask: require human approval before execution.
+- Off: do not permit execution.
+
+Preserve any additional restrictions on internal operations.
+
+Validate permissions during tool selection, staging and execution
+as appropriate.
+
+Model-generated claims of authority must not change permissions.
+
+An approval must bind to the specific operation being approved.
+Material changes must invalidate or require reconsideration of
+that approval.
+
+## 7. Approval invariant
+
+At most one outstanding model-requested human approval may exist
+per input and its associated operations.
+
+This includes:
+
+- Text answers.
+- Full disclosures.
+- Workspace inspections.
+- Internal proposals.
+- External outputs.
+
+Deterministically generated local memory proposals are exempt.
+Model-generated memory proposals are not exempt.
+
+No model-callable tool may exploit the deterministic exemption.
+
+Non-approval operations must not consume the approval slot.
+
+Models may continue gathering permitted evidence and performing
+permitted non-blocking work while an approval is pending.
+
+Enforce this invariant at staging and at any subsequent transition
+that creates a new approval requirement.
+
+## 8. Tool batching
+
+Multiple independent, permitted tool calls may occur in one model
+response.
+
+At most one approval-requiring call may appear in a response.
+
+One approval-requiring call may be combined with non-approval calls.
+
+Approval requirements must be determined by effective host policy,
+not by tool names or model interpretation.
+
+Validate the entire batch before consequential execution.
+
+Dependent calls must reference information already returned by
+the host, not invented or anticipated results.
+
+External effects must execute only after the staging transaction
+has committed.
+
+Terminal calls end the run and must not be batched with other calls.
+
+## 9. Workspace isolation
+
+The sandbox is enabled by default.
+
+Sandboxed workspace tools must not provide access to:
+
+- Quarantine storage.
+- Application credentials.
+- Private internal databases.
+- Unauthorised host files.
+- Unauthorised network destinations.
+
+Access to additional files must be explicitly granted and scoped.
+
+New tools, filesystem features or execution mechanisms must not
+introduce an alternative route to quarantined information.
+
+Disabling the sandbox is an explicit owner decision and changes
+the security assumptions for host access.
+
+## 10. Persistence and replay
+
+Saving data must not change its security classification.
+
+Restarting the application, resuming a run, reconstructing a
+conversation or reading historical records must preserve quarantine
+and release restrictions.
+
+Pending or rejected disclosures must not become reusable context.
+
+Approvals, permission changes and operation outcomes must be
+recorded consistently.
+
+Do not automatically repeat uncertain external operations when doing
+so could cause duplicate effects.
+
+## 11. Validation and error handling
+
+Validation failures must fail closed.
+
+Invalid tool calls must not execute.
+
+Return useful host-generated correction guidance describing the
+invalid field, expected format and how to correct the request.
+
+Never include rejected quarantined content in correction guidance.
+
+Model retries must remain within the configured turn budget.
+
+Invalid requests rejected before reader dispatch must not consume
+a reader round.
+
+## 12. Security regression testing
+
+Changes affecting security boundaries must include relevant
+regression tests.
+
+Tests should cover both successful permitted data flows and
+attempted prohibited flows.
+
+Use unique canary values to verify that unreleased information
+does not enter privileged model requests.
+
+Where practical, test the actual serialised outbound HTTP request,
+not only mocked model interfaces.
+
+Cover all privileged roles, historical search, reader validation,
+approval paths, persistence and workspace tools.
+
+A passing prompt-compliance test is not evidence of an enforced
+security boundary.
+
+## 13. Threat model and limitations
+
+The architecture assumes the host application and its deterministic
+validation and permission enforcement are trustworthy.
+
+Reader models may be malicious, compromised or influenced by
+prompt injection.
+
+Validated reader answers may still be false.
+
+Privileged models may misunderstand evidence or propose incorrect
+actions.
+
+Model providers may see the information sent to their respective
+model requests. Separate requests do not guarantee provider-side
+isolation.
+
+The architecture restricts direct transmission of arbitrary
+untrusted content and limits unauthorised tool execution.
+
+It does not guarantee factual accuracy, prevent all malicious
+influence or eliminate the risks of unrestricted Allow permissions.
