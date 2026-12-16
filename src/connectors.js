@@ -641,8 +641,18 @@ export function validateOutput(c, call) {
     'calendar.create': 'end,start,title,tool',
     'email.send': 'body,title,to,tool'
   }
-  if (!outputs[c.type].includes(call.tool) || Object.keys(call).sort().join() !== schemas[call.tool])
-    throw Error('Unknown output or parameters')
+  if (!outputs[c.type].includes(call.tool)) throw Error('Unknown output for this connection')
+  if (Object.keys(call).sort().join() !== schemas[call.tool])
+    throw Error(
+      'Invalid output parameters; ' +
+        call.tool +
+        ' expects ' +
+        schemas[call.tool]
+          .split(',')
+          .filter((k) => k !== 'tool')
+          .join(', ') +
+        '.'
+    )
   const oneLine = (v) => typeof v === 'string' && /^[^\x00-\x1f]{1,200}$/.test(v)
   const text = (v) => typeof v === 'string' && v.length <= 65536
   if (c.type === 'watcher') {

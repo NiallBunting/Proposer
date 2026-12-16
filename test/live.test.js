@@ -25,6 +25,7 @@ import { capabilities } from '../src/assistant.js'
 import { timeline } from '../desktop/timeline.js'
 import { budget } from '../src/agents.js'
 import { triageSystem } from '../src/prompts.js'
+import { pendingApproval } from '../src/bus.js'
 
 const fixture = (t, adapters = {}) => {
   const base = mkdtempSync(join(tmpdir(), 'live-test-')),
@@ -134,6 +135,29 @@ test('a memory note and a task have separate approvals and the reviewer sees onl
   desk.app.review(ops.find((op) => op.call.tool === 'projects.create_task').token, false)
   desk.dispatch('settings', { key: 'eventDays', value: 1, base: desk.snapshot().config })
   desk.cleanup(new Date(Date.now() + 3 * 86400000))
+  assert.equal(desk.app.pending()[0].call.tool, 'memory.note')
+})
+test('the deterministic local memory note stays exempt from the one-approval slot', async (t) => {
+  const { desk, add, live } = fixture(t, { jevChoice: async () => 'review' })
+  add({ type: 'model', provider: 'jev', url: 'https://brain.test/v1', model: 'brain' })
+  const id = desk.app.receive({
+    id: 'mem-slot',
+    from: 'kim@example.test',
+    body: 'Remember the invoice due tomorrow.'
+  })
+  desk.app.drain()
+  await live.evaluate()
+  const ops = desk.app.pending()
+  assert.equal(ops.length, 2)
+  const task = ops.find((op) => op.call.tool === 'projects.create_task')
+  const noteOp = ops.find((op) => op.call.tool === 'memory.note')
+  assert.ok(task && noteOp)
+  // The simultaneous note keeps its own memory.requested event.
+  assert.equal(live.b.one('SELECT topic FROM events WHERE id=?', noteOp.event).topic, 'memory.requested')
+  assert.ok(pendingApproval(live.b, id))
+  desk.app.review(task.token, true)
+  // With the task resolved, the exempt note alone keeps the gate clear.
+  assert.equal(pendingApproval(live.b, id), false)
   assert.equal(desk.app.pending()[0].call.tool, 'memory.note')
 })
 test('native watch accelerates nested folder changes', async (t) => {
@@ -397,7 +421,7 @@ const agentSetup = (t, adapters, provider = 'reader') => {
       return adapters.complete(c, k, system, prompt)
     }
   })
-  f.add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  const brain = f.add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
   f.add({ type: 'model', url: 'https://reader.test/v1', model: 'reader', provider })
   const id = f.desk.app.receive({
     id: 'guard',
@@ -405,7 +429,7 @@ const agentSetup = (t, adapters, provider = 'reader') => {
     body: 'Invoice SECRET 4417 due Tuesday at noon.'
   })
   f.desk.app.drain()
-  return { ...f, id }
+  return { ...f, id, brain }
 }
 const askBatch = (questions, name = 'safetype') => {
   if (name === 'text') {
@@ -592,7 +616,7 @@ test('ten questions per batch and three rounds even on malformed reader response
   for (const n of [10, 11]) {
     const prompts = [],
       calls = []
-    const { live, id } = agentSetup(t, {
+    const { live, desk, id } = agentSetup(t, {
       complete: async (c, k, system, prompt) => {
         if (c.provider === 'reader') {
           calls.push(prompt)
@@ -606,9 +630,10 @@ test('ten questions per batch and three rounds even on malformed reader response
     })
     await live.evaluate()
     assert.equal(calls.length, n === 10 ? budget * 2 : 0)
-    assert.equal(prompts.length, n === 10 ? 4 : 2)
+    // Eleven questions never dispatch; the rejected correction repeats until the budget stops.
+    assert.equal(prompts.length, n === 10 ? 4 : desk.app.options().toolBudget)
     assert.doesNotMatch(JSON.stringify([prompts, live.b.trace(id)]), /SECRET/)
-    assert.equal(live.b.trace(id).event.state, n === 10 ? 'no_action_needed' : 'failed')
+    assert.equal(live.b.trace(id).event.state, n === 10 ? 'no_action_needed' : 'done')
   }
 })
 
@@ -1625,25 +1650,33 @@ test('memory-only proposer uses the host path and a separate approval even under
 
 test('mixed methods, unavailable tools and extra arguments fail before dispatch', async (t) => {
   const date = { type: 'date', prompt: 'When?' }
-  for (const call of [
-    askBatch([date, { type: 'text', prompt: 'Who?' }]),
-    { name: 'disclosure', args: { reason: 'Find detail', question: 'Who?' } },
-    {
-      name: 'disclosure',
-      args: { reason: 'Old request', questions: [{ type: 'summary', prompt: 'What?' }] }
-    },
-    askBatch([date], 'text'),
-    askBatch(
-      [
-        { type: 'text', prompt: 'Who?' },
-        { type: 'summary', prompt: 'What?' }
-      ],
-      'text'
-    ),
-    askBatch([{ type: 'enum', options: ['a', 'b'], prompt: 'Which?' }]),
-    askBatch([{ type: 'boolean', prompt: 'Ready?' }]),
-    askBatch([{ type: 'noul', prompt: 'Ready?' }], 'systemone'),
-    { name: 'no_action_needed', args: { reason: 'Done', body: 'extra' } }
+  for (const [call, terminal] of [
+    // Correctable reader problems repeat until the budget stops the review.
+    [askBatch([date, { type: 'text', prompt: 'Who?' }]), 'done'],
+    [{ name: 'disclosure', args: { reason: 'Find detail', question: 'Who?' } }, 'done'],
+    [
+      {
+        name: 'disclosure',
+        args: { reason: 'Old request', questions: [{ type: 'summary', prompt: 'What?' }] }
+      },
+      'done'
+    ],
+    [askBatch([date], 'text'), 'done'],
+    [
+      askBatch(
+        [
+          { type: 'text', prompt: 'Who?' },
+          { type: 'summary', prompt: 'What?' }
+        ],
+        'text'
+      ),
+      'done'
+    ],
+    [askBatch([{ type: 'enum', options: ['a', 'b'], prompt: 'Which?' }]), 'done'],
+    [askBatch([{ type: 'boolean', prompt: 'Ready?' }]), 'done'],
+    // Unoffered tools and malformed terminal calls still fail closed.
+    [askBatch([{ type: 'noul', prompt: 'Ready?' }], 'systemone'), 'failed'],
+    [{ name: 'no_action_needed', args: { reason: 'Done', body: 'extra' } }, 'failed']
   ]) {
     let reads = 0
     const { live, desk, id } = agentSetup(t, {
@@ -1653,8 +1686,10 @@ test('mixed methods, unavailable tools and extra arguments fail before dispatch'
         return '[]'
       }
     })
+    desk.dispatch('settings', { key: 'toolBudget', value: 2, base: desk.snapshot().config })
     await live.evaluate()
-    assert.equal(live.b.trace(id).event.state, 'failed')
+    // Nothing dispatched, queued or staged, whatever the terminal state.
+    assert.equal(live.b.trace(id).event.state, terminal)
     assert.equal(reads, 0)
     assert.equal(desk.app.pending().length, 0)
   }
@@ -2533,7 +2568,7 @@ test('a rejected systemone question can be corrected without spending a reader r
   await live.evaluate()
   assert.equal(batches.length, 1)
   assert.equal(turns.length, 3)
-  assert.match(turns[1].readerValidationError, /systemone.*noul.*ask tool/)
+  assert.match(turns[1].readerValidationError, /systemone.*noul.*use ask without state/)
   assert.equal(turns[1].roundsLeft, turns[0].roundsLeft)
   assert.equal(turns[2].readerValidationError, undefined)
   assert.equal(turns[2].calls.length, 1)
@@ -2541,18 +2576,19 @@ test('a rejected systemone question can be corrected without spending a reader r
   assert.equal(live.b.trace(id).event.state, 'no_action_needed')
 })
 
-test('blank ask questions get one correction and repeated invalid calls fail closed', async (t) => {
+test('blank ask questions earn repeated corrections until the budget stops', async (t) => {
   const turns = []
-  const { live, id } = agentSetup(t, {
+  const { live, desk, id } = agentSetup(t, {
     proposerTurn: async (c, k, system, state) => {
       turns.push(state)
       return { name: 'ask', args: { question: '   ' } }
     }
   })
+  desk.dispatch('settings', { key: 'toolBudget', value: 2, base: desk.snapshot().config })
   await live.evaluate()
   assert.equal(turns.length, 2)
-  assert.match(turns[1].readerValidationError, /nonempty.*question/)
-  assert.equal(live.b.trace(id).event.state, 'failed')
+  assert.match(turns[1].readerValidationError, /'question' must be a nonempty string/)
+  assert.equal(live.b.trace(id).event.state, 'done')
 })
 
 test('missing Jev state after an answer gets a usable example without replaying rejected arguments', async (t) => {
@@ -2575,11 +2611,7 @@ test('missing Jev state after an answer gets a usable example without replaying 
         if (turns.length === 3)
           return {
             name: 'systemone',
-            args: JSON.parse(
-              state.readerValidationError
-                .split('Example arguments: ')[1]
-                .split(' Submit one corrected call.')[0]
-            )
+            args: JSON.parse(state.readerValidationError.split('Example arguments: ')[1])
           }
         return finish()
       },
@@ -2590,7 +2622,7 @@ test('missing Jev state after an answer gets a usable example without replaying 
   )
   await live.evaluate()
   assert.equal(turns[2].history.length, 1)
-  assert.match(turns[2].readerValidationError, /Include "state".*inputId/)
+  assert.match(turns[2].readerValidationError, /Include 'state'.*inputId/)
   assert.doesNotMatch(JSON.stringify(turns), /REJECTED|SECRET/)
   assert.equal(turns[3].history.length, 2)
   assert.equal(live.b.trace(id).event.state, 'no_action_needed')
@@ -2674,8 +2706,7 @@ test('an incoming review corrects one rejected tool response with specific feedb
   })
   await live.evaluate()
   assert.equal(turns.length, 2)
-  assert.match(turns[1].readerValidationError, /Use offered functions with valid arguments/)
-  assert.match(turns[1].readerValidationError, /Submit one corrected call\./)
+  assert.equal(turns[1].readerValidationError, 'Use offered functions with valid arguments.')
   assert.equal(live.b.trace(id).event.state, 'no_action_needed')
   assert.doesNotMatch(JSON.stringify(live.b.trace(id)), /SECRETQUERY|SECRETQUESTION/)
 })
@@ -2711,9 +2742,9 @@ test('a mixed batch gathers and asks in one response', async (t) => {
   assert.equal(live.b.trace(id).event.state, 'no_action_needed')
 })
 
-test('repeated invalid batches fail closed after the single correction allowance', async (t) => {
+test('repeated invalid batches never stage and are stopped by the model-turn budget', async (t) => {
   let attempts = 0
-  const { live, id } = agentSetup(t, {
+  const { live, desk, id } = agentSetup(t, {
     proposerTurn: async () => {
       attempts++
       return [
@@ -2725,9 +2756,11 @@ test('repeated invalid batches fail closed after the single correction allowance
       ]
     }
   })
+  desk.dispatch('settings', { key: 'toolBudget', value: 2, base: desk.snapshot().config })
   await live.evaluate()
+  // Every rejected batch spent a turn; the budget stopped the review.
   assert.equal(attempts, 2)
-  assert.equal(live.b.trace(id).event.state, 'failed')
+  assert.equal(live.b.trace(id).event.state, 'done')
   const steps = live.b.trace(id).steps
   assert.ok(steps.some((step) => /At most one approval-requiring operation/.test(step.outcome ?? '')))
 })
@@ -2821,6 +2854,87 @@ test('a second task awaiting review is held while one is outstanding', async (t)
   assert.match(turns[2].ownerNotice, /already pending/)
   const [op] = desk.app.pending()
   assert.equal(op.call.tool, 'projects.create_task')
+})
+
+test('the model sees the same approvals the host gate counts', async (t) => {
+  const turns = []
+  const { live, desk, id } = agentSetup(t, {
+    complete: async () => 'review',
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      return turns.length === 1 ? proposeInvoice : finish()
+    }
+  })
+  await live.evaluate()
+  // Turn two is sent while the task waits on the review model under Ask policy.
+  assert.ok(turns[1].approvalPending?.some((x) => x.tool === 'projects.create_task'))
+  assert.equal(pendingApproval(live.b, id), true)
+  const [op] = desk.app.pending()
+  assert.equal(op.call.tool, 'projects.create_task')
+})
+
+test('a reviewed task cannot become a second approval after a permission change', async (t) => {
+  const turns = []
+  const { live, desk, id, brain } = agentSetup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : 'review'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length === 1)
+        return [
+          proposeInvoice,
+          { name: 'memory_note', args: { body: 'Order 42 expected Tuesday.', reason: 'Track delivery.' } }
+        ]
+      return finish()
+    }
+  })
+  desk.dispatch('settings', { key: 'projects.create_task', value: 'allow', base: desk.snapshot().config })
+  // The review model is busy: the task stays evaluating across the first pass.
+  live.busy.add(brain)
+  await live.evaluate()
+  const taskState = () =>
+    live.b.one("SELECT state FROM operations WHERE json_extract(plan,'$.call.tool')='projects.create_task'")
+      .state
+  assert.equal(taskState(), 'evaluating')
+  desk.dispatch('settings', { key: 'projects.create_task', value: 'ask', base: desk.snapshot().config })
+  live.busy.delete(brain)
+  await live.evaluate()
+  // The note already waits on the owner: the rechecked task is blocked, not queued.
+  assert.equal(taskState(), 'blocked')
+  const ops = desk.app.pending()
+  assert.equal(ops.length, 1)
+  assert.equal(ops[0].call.tool, 'memory.note')
+  assert.ok(
+    live.b.trace(id).steps.some((s) => /Approval already pending for this input/.test(s.outcome ?? ''))
+  )
+  assert.deepEqual(live.app.files.tasks(), [])
+})
+
+test('a model-generated memory proposal consumes the approval slot', async (t) => {
+  const turns = []
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length === 1)
+        return { name: 'memory_note', args: { body: 'Cabin code 4417', reason: 'Keep it.' } }
+      if (turns.length === 2)
+        return {
+          name: 'create_task',
+          args: { reason: 'Follow up.', project: '@memory', title: 'Review invoice request' }
+        }
+      return finish()
+    }
+  })
+  await live.evaluate()
+  const [op] = desk.app.pending()
+  assert.equal(op.call.tool, 'memory.note')
+  // The model's note sits on the input or a proposal child, never on the
+  // exempt memory.requested event, and it occupies the slot.
+  assert.notEqual(live.b.one('SELECT topic FROM events WHERE id=?', op.event).topic, 'memory.requested')
+  assert.ok(pendingApproval(live.b, id))
+  assert.ok(turns[1].approvalPending?.some((x) => x.tool === 'memory.note'))
+  // The next approval-requiring call was held, not queued.
+  assert.match(turns[2].ownerNotice ?? '', /not queued/)
+  assert.equal(desk.app.pending().length, 1)
 })
 
 test('a resumed review after a rejection proposes to a fresh child event', async (t) => {

@@ -5,7 +5,7 @@ import { chatSystem } from './prompts.js'
 import { extraNames, inspectWorkspace } from './workspace-tools.js'
 import { digest, decide } from './policy.js'
 import { keyContext } from './workspace.js'
-import { outputs } from './connectors.js'
+import { outputs, validateOutput } from './connectors.js'
 
 export const localCommand =
   /^(?:(?:tasks|projects|tools|approvals)\??$|(?:task|done|note|remember|schedule(?=\s+\d\d:\d\d\s)|read|fact:|preference:|correction:)\s)/i
@@ -220,6 +220,14 @@ export async function assistantTurn(live, event) {
         ),
       validate: (call) => {
         if (decide(options, 'pa', call) === 'off') throw Error('Invalid proposal')
+      },
+      // Batch preflight shares staging's argument validation, so a malformed
+      // output is rejected before any consequential call. Staging and delivery
+      // revalidate independently.
+      validateOutput: (connectionId, call) => {
+        const c = app.files.connections().find((x) => x.id === connectionId)
+        if (!c) throw Error('Output disabled')
+        validateOutput(c, call)
       },
       // Batch validation and staging share one policy decision.
       effectivePolicy: (proposal) =>

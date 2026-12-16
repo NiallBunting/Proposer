@@ -682,6 +682,13 @@ export class App {
             })
           if (policy === 'off') return transition('blocked')
           if (policy === 'ask' && !op.approved) {
+            // A permission change can turn an authorised operation into an
+            // approval requirement. One decision per input: never queue a
+            // second approval behind an outstanding one.
+            if (this.approvalBlocked(event)) {
+              b.log(event.id, { outcome: 'Approval already pending for this input · not queued' })
+              return transition('blocked')
+            }
             b.run('DELETE FROM versions WHERE event=?', event.id)
             return transition('pending')
           }

@@ -124,17 +124,21 @@ rejections feed back too: a rejection during a run reaches the next turn as host
 feedback naming only the rejected tools, and a resumed or retried review sees earlier
 proposal outcomes for the input, so neither repeats rejected work. At most one
 approval may be pending per input, and a model response may submit at most one
-approval-requiring operation. The host enforces the slot at staging across every
-approval type — held answers, full disclosures, Ask inspections, internal
-proposals and Ask outputs. Responses that stack a second approval, or one on top
-of an already-pending approval, are rejected whole before any dispatch, with
-host feedback. Allow-mode outputs and structured reader answers never consume the
+approval-requiring operation. The host enforces the slot at staging and at any
+later transition that creates an approval requirement — an authorised or
+evaluating operation rechecked after a permission change never queues a second
+decision — across every approval type: held answers, full disclosures, Ask
+inspections, internal proposals and Ask outputs. The approval state shown to
+models is derived from the same gate. Responses that stack a second approval, or
+one on top of an already-pending approval, are rejected whole before any
+dispatch, with host feedback. Allow-mode outputs and structured reader answers never consume the
 slot, so evidence gathering continues while a decision waits. Independent
 non-blocking calls batch freely: searches, structured
 reader batches and allowed inspections run before the approval-requiring call,
 because that call can pause the review. A call may only reference input IDs or
 results an earlier response returned; dependent calls belong in later turns. Each
-reader call consumes one of the three rounds, even inside a batch. The local
+reader call consumes one of the three rounds, even inside a batch; a request
+malformed before dispatch consumes no round. The local
 fallback path is exempt: its fixed note and task pair stay separate approvals.
 Every model response counts as one turn against **Maximum model turns per review**
 (`toolBudget`, default 32, Settings → Proposer → General); the model sees the
@@ -143,11 +147,12 @@ workers still end after one action or reply, though they may batch
 information-gathering calls.
 
 A response containing invalid, duplicate, unavailable or over-budget calls, or
-combining a terminal call (`reply`, `no_action_needed`) with others, earns one
-correction per review run before it fails. Host-written feedback never echoes the
-rejected arguments. The proposal limit counts actions, not information-gathering
-calls. PA chat and incoming events share this single allowance; a repeated
-violation fails the review.
+combining a terminal call (`reply`, `no_action_needed`) with others, is rejected
+whole with host-authored correction feedback naming the failing call, why it is
+invalid and the expected format. Corrections repeat throughout the run and the
+model-turn budget limits retries; a response rejected by the connector also
+spends a turn. Host-written feedback never echoes the rejected arguments. The
+proposal limit counts actions, not information-gathering calls.
 
 The journal keeps the first proposal on the input and links each additional
 proposal through a `proposal.requested` child. Both privileged roles stage through
@@ -177,18 +182,23 @@ the event ends done, otherwise it settles without an operation.
 The host chooses the memory path. A malformed call fails the review.
 
 The host reserves each of three rounds in SQLite before dispatch.
-Once per Proposer run, a malformed batch on an offered reader tool gets one
-correction before dispatch. The trace and next turn receive host-written guidance
-in place of the rejected arguments. For example, a free-text question on
-`systemone` gets a structured Jev example and directions for using `ask`.
-The host places the correction after prior answers in the conversation. Missing
-Jev context gets a complete example with top-level `state` and the selected
-search match ID when applicable. A rejected batch spends no reader round. The replacement goes through the same
-tool, permission and disclosure checks. A second invalid batch fails the review.
+A malformed batch on an offered reader tool gets a correction before dispatch;
+corrections repeat until the model-turn budget stops the review. The trace and
+next turn receive host-written guidance in place of the rejected arguments. For
+example, a free-text question on `systemone` gets a structured Jev example and
+directions for using `ask`. The host places the correction after prior answers
+in the conversation. Missing Jev context gets a complete example with top-level
+`state` and the selected search match ID when applicable. A rejected batch
+spends no reader round. The replacement goes through the same tool, permission
+and disclosure checks.
 
 Ask calls request one item. The reader returns plain text, including on correction.
 The host wraps the literal reply in the answer array before validation and owner review.
-SafeType and Jev accept up to ten questions per call. SafeType readers return an ordered JSON array. A failed check gets one correction per
+Question prompts allow up to 3,000 characters and Jev context up to 5,000;
+choice options and score levels up to 200 characters each; reasons up to 500.
+Prompts and context may span lines; other control characters stay rejected.
+These limits are ceilings, not targets. SafeType and Jev accept up to ten questions per call.
+SafeType readers return an ordered JSON array. A failed check gets one correction per
 answer within that round. The host batches only failed positions and sends its own
 validation messages. If the array cannot be aligned, the entire remote batch gets one
 retry. Original indices identify the corrected answers. The one-word hint also has

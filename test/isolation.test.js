@@ -528,17 +528,19 @@ test('invalid or duplicate batches never partially execute', async (t) => {
     }
   })
   connId = s.add({ ...s.watch, 'files.create': 'allow' })
+  s.desk.dispatch('settings', { key: 'toolBudget', value: 2, base: s.desk.snapshot().config })
   const first = s.receive('ev1', 'First')
   await s.live.evaluate()
   assert.equal(s.seen.deliver.length, 0)
   assert.equal(s.desk.app.pending().length, 0)
-  assert.equal(stateOf(s.live, first), 'failed')
+  // Invalid corrections repeat until the model-turn budget stops the review.
+  assert.equal(stateOf(s.live, first), 'done')
   mode = 'rollback'
   const second = s.receive('ev2', 'Second')
   await s.live.evaluate()
-  // A valid item staged beside an invalid one is rolled back with the batch.
+  // A valid item beside an invalid one never reaches staging.
   assert.equal(s.seen.deliver.length, 0)
-  assert.equal(stateOf(s.live, second), 'failed')
+  assert.equal(stateOf(s.live, second), 'done')
   mode = 'valid'
   const third = s.receive('ev3', 'Third')
   await s.live.evaluate()

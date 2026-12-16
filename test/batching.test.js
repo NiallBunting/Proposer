@@ -136,13 +136,15 @@ test('each reader call in a batch consumes its own round', async (t) => {
       return [safe('Third?'), safe('Fourth?')]
     }
   })
+  s.set('toolBudget', 3)
   const id = s.receive('ev1', 'Flight to paris confirmed.')
   await s.live.evaluate()
   // Two rounds in the first batch; the next two-call batch would overflow the last round.
+  // The rejected correction repeats until the model-turn budget stops the review.
   assert.equal(turns.length, 3)
   assert.equal(turns[1].roundsLeft, 1)
   assert.match(guidanceOf(turns[2]), /more reader rounds than remain/)
-  assert.equal(s.stateOf(id), 'failed')
+  assert.equal(s.stateOf(id), 'done')
 })
 
 test('systemone and safetype batch together on a Jev reader', async (t) => {
@@ -391,6 +393,315 @@ test('the proposal limit counts proposals, not information-gathering calls', asy
   assert.equal(s.stateOf(id), 'no_action_needed')
 })
 
+test('malformed external output arguments fail the batch before any consequential call', async (t) => {
+  let n = 0
+  for (const [bad, guidance] of [
+    [
+      { name: 'report.md', reason: 'Save it.' },
+      /files_create: Invalid output parameters; files\.create expects body, name\./
+    ],
+    [
+      { name: 'nested/report.md', body: 'text', reason: 'Save it.' },
+      /^files_create: Choose a new plain name\./
+    ]
+  ]) {
+    const turns = []
+    let connId
+    const s = setup(t, {
+      deliver: async () => {},
+      proposerTurn: async (c, k, system, state) => {
+        turns.push(state)
+        if (turns.length === 1)
+          return [
+            { name: 'read', args: { project: '@memory', path: 'USER.md', reason: 'Check' } },
+            { name: 'files_create', args: { connection: connId, ...bad } }
+          ]
+        return finish()
+      }
+    })
+    s.set('workspaceRead', 'allow')
+    connId = s.add({ ...s.watch, 'files.create': 'allow' })
+    const id = s.receive('bad-' + ++n, 'Flight confirmed.')
+    await s.live.evaluate()
+    // The malformed output rejected the whole batch before the inspection ran,
+    // with host guidance naming the tool and the expected parameters.
+    assert.match(guidanceOf(turns[1]), guidance)
+    assert.equal(turns[1].workspaceResults.length, 0)
+    assert.equal(s.seen.deliver.length, 0)
+    assert.equal(s.stateOf(id), 'no_action_needed')
+  }
+})
+
+// ------------------------------------------------- reader validation feedback
+
+test('reader questions missing required fields get specific guidance', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1)
+        return {
+          name: 'safetype',
+          args: {
+            reason: 'Extract.',
+            questions: [
+              { type: 'integer', min: 0, max: 10 },
+              { type: 'date', prompt: 'Deadline?', min: 0 }
+            ]
+          }
+        }
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  // Every problem is reported together: which question, why, and the fix.
+  const guidance = guidanceOf(turns[1])
+  assert.match(
+    guidance,
+    /^safetype: Question 1 is missing the required 'prompt' property\. Every question needs type, prompt and its own fields\./
+  )
+  assert.match(
+    guidance,
+    /Question 2 has unexpected properties; date and datetime questions accept only type and prompt\./
+  )
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+test('corrections repeat within one run and guidance never echoes the call', async (t) => {
+  const canary = 'zzcan' + Date.now().toString(36)
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length <= 2)
+        return {
+          name: 'safetype',
+          args: {
+            reason: 'Extract.',
+            questions: [
+              {
+                type: 'integer',
+                prompt: 'How many ' + canary + '?',
+                ...(turns.length === 1 ? { min: 'zero', max: 10 } : {})
+              }
+            ]
+          }
+        }
+      if (turns.length === 3)
+        return {
+          name: 'safetype',
+          args: { reason: 'Extract.', questions: [{ type: 'integer', prompt: 'How many?', min: 0, max: 10 }] }
+        }
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  // Two corrections were accepted before the valid call ran.
+  assert.equal(turns.length, 4)
+  assert.match(guidanceOf(turns[1]), /missing usable 'min' and 'max' bounds/)
+  assert.match(guidanceOf(turns[2]), /missing usable 'min' and 'max' bounds/)
+  assert.ok(!guidanceOf(turns[1]).includes(canary))
+  assert.ok(!guidanceOf(turns[2]).includes(canary))
+  assert.ok(!JSON.stringify(s.live.b.trace(id)).includes(canary))
+  assert.deepEqual(
+    turns[3].history.map((batch) => batch.map((x) => x.answer)),
+    [[4]]
+  )
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+test('long multiline prompts and Jev context are accepted', async (t) => {
+  const seenJev = []
+  const s = setup(
+    t,
+    {
+      complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+      jevBatch: async (c, k, state, specs) => {
+        seenJev.push({ state, specs })
+        return { q0: { choice: 'Refund request' } }
+      },
+      proposerTurn: async (c, k, system, state) => {
+        return seenJev.length
+          ? finish()
+          : {
+              name: 'systemone',
+              args: {
+                reason: 'Classify.',
+                state: 'line one\n' + 'x'.repeat(4900) + '\nline three',
+                questions: [
+                  {
+                    type: 'choice',
+                    prompt: 'What is this email about?\n' + 'Details follow.\n'.repeat(170),
+                    // Redundant Unknown is removed automatically before checking.
+                    options: ['Unknown', 'Refund request', 'Delivery notice']
+                  }
+                ]
+              }
+            }
+      }
+    },
+    'reader-jev'
+  )
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  const [{ state, specs }] = seenJev
+  assert.ok(state.context.length > 4900 && state.context.includes('\n'))
+  assert.deepEqual(Object.keys(specs.q0.criteria), ['Refund request', 'Delivery notice', 'Unknown', 'Other'])
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+test('over-length prompts and control characters are rejected', async (t) => {
+  const cases = [
+    [
+      'reader',
+      {
+        name: 'safetype',
+        args: { reason: 'Extract.', questions: [{ type: 'date', prompt: 'a'.repeat(3001) }] }
+      },
+      /up to 3000 characters/
+    ],
+    [
+      'reader',
+      {
+        name: 'safetype',
+        args: { reason: 'Extract.', questions: [{ type: 'date', prompt: 'Deadline?\rOver?' }] }
+      },
+      /ordinary whitespace/
+    ],
+    [
+      'reader',
+      {
+        name: 'safetype',
+        args: { reason: 'Extract.', questions: [{ type: 'date', prompt: 'Deadline?\u0000?' }] }
+      },
+      /ordinary whitespace/
+    ],
+    [
+      'reader-jev',
+      {
+        name: 'systemone',
+        args: {
+          reason: 'Classify.',
+          state: 'x'.repeat(5001),
+          questions: [{ type: 'noul', prompt: 'Urgent?' }]
+        }
+      },
+      /up to 5000 characters/
+    ]
+  ]
+  for (const [provider, call, guidance] of cases) {
+    const turns = []
+    const s = setup(
+      t,
+      {
+        complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+        jevBatch: async () => ({ q0: { noul: 0.5 } }),
+        proposerTurn: async (c, k, system, state) => {
+          turns.push(state)
+          return turns.length === 1 ? call : finish()
+        }
+      },
+      provider
+    )
+    const id = s.receive('ev1', 'Flight confirmed.')
+    await s.live.evaluate()
+    assert.match(guidanceOf(turns[1]), guidance)
+    assert.equal(s.stateOf(id), 'no_action_needed')
+  }
+})
+
+test('an invalid preflight reader call consumes no reader round', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length === 1)
+        return {
+          name: 'safetype',
+          args: { reason: 'Extract.', questions: [{ type: 'integer', prompt: 'How many?' }] }
+        }
+      if (turns.length === 2) return safe('How many?')
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  // The rejected call was never dispatched: no round was reserved.
+  assert.equal(turns[1].roundsLeft, 3)
+  assert.deepEqual(turns[1].history, [])
+  // The corrected call consumed the single round it used.
+  assert.equal(turns[2].roundsLeft, 2)
+  assert.deepEqual(
+    turns[2].history.map((batch) => batch.map((x) => x.answer)),
+    [[4]]
+  )
+  assert.equal(s.seen.reader.filter(({ c }) => c.provider === 'reader').length, 2)
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+test('a corrected response can batch independent calls', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length === 1)
+        return [
+          safe('How many?'),
+          {
+            name: 'safetype',
+            args: { reason: 'Bad.', questions: [{ type: 'integer', prompt: 'How many?' }] }
+          }
+        ]
+      if (turns.length === 2) return [search('paris'), safe('How many?')]
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Flight to paris confirmed.')
+  await s.live.evaluate()
+  // The invalid call rejected the whole batch before any call ran.
+  assert.match(guidanceOf(turns[1]), /^safetype: Question 1 is missing usable 'min' and 'max' bounds/)
+  assert.deepEqual(turns[1].history, [])
+  assert.equal(turns[1].inputSearch.length, 0)
+  // The correction batched the search with the fixed reader call.
+  assert.equal(turns[2].inputSearch.length, 1)
+  assert.deepEqual(
+    turns[2].history.map((batch) => batch.map((x) => x.answer)),
+    [[4]]
+  )
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+test('connector-rejected responses spend model turns until the budget stops', async (t) => {
+  let rejected = 0
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+    proposerTurn: async () => {
+      rejected++
+      throw Object.assign(Error('Expected one offered proposer tool'), {
+        reviewCalls: [{ name: 'bogus', args: '{}' }]
+      })
+    }
+  })
+  s.set('toolBudget', 2)
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  // Each malformed response spent a turn; the budget stopped the review.
+  assert.equal(rejected, 2)
+  const steps = s.live.b.trace(id).steps
+  assert.equal(
+    steps.filter((step) => /Use offered functions with valid arguments\./.test(step.outcome ?? '')).length,
+    2
+  )
+  assert.ok(steps.some((step) => /turn budget of 2 reached/.test(step.outcome ?? '')))
+  assert.equal(s.stateOf(id), 'done')
+})
+
 // ------------------------------------------------------------ turn budgets
 
 test('every response spends one turn of the budget', async (t) => {
@@ -432,13 +743,14 @@ test('a rejected response still spends its turn', async (t) => {
   s.set('toolBudget', 2)
   const id = s.receive('ev1', 'Flight confirmed.')
   await s.live.evaluate()
-  // The rejected response spent turn one; the correction spent turn two, then the review failed.
+  // The rejected response spent turn one; the correction spent turn two, then
+  // the model-turn budget stopped the review instead of failing it.
   assert.equal(turns.length, 2)
   assert.equal(turns[1].turnsUsed, 1)
   const steps = s.live.b.trace(id).steps
   assert.ok(steps.some((step) => /At most one approval-requiring operation/.test(step.outcome ?? '')))
-  assert.ok(steps.some((step) => /Review failed/.test(step.outcome ?? '')))
-  assert.equal(s.stateOf(id), 'failed')
+  assert.ok(steps.some((step) => /turn budget of 2 reached/.test(step.outcome ?? '')))
+  assert.equal(s.stateOf(id), 'done')
 })
 
 test('inspection batches respect the inspection limit', async (t) => {
@@ -485,10 +797,12 @@ test('PA chat batches independent calls and keeps one proposal', async (t) => {
     }
   })
   s.set('workspaceRead', 'allow')
+  s.set('toolBudget', 3)
   s.receive('ev1', 'Flight to paris confirmed.')
   await s.live.evaluate()
   await s.live.chat('Check the workspace')
-  // The information batch ran together; the two-proposal batch exceeded the chat limit of one.
+  // The information batch ran together; the two-proposal batch exceeded the chat
+  // limit of one, and the repeated correction ran out of model turns.
   const chatTurns = turns.filter((state) => state.worker === 'chat.received')
   assert.equal(chatTurns.length, 3)
   assert.equal(chatTurns[1].workspaceResults.length, 1)

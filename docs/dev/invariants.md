@@ -267,6 +267,9 @@ Non-approval operations must not consume the approval slot.
 Models may continue gathering permitted evidence and performing
 permitted non-blocking work while an approval is pending.
 
+The approval state shown to models is derived from the same
+gate, so the two cannot disagree.
+
 Enforce this invariant at staging and at any subsequent transition
 that creates a new approval requirement.
 

@@ -6,7 +6,7 @@ import { memoryNote } from './mail.js'
 import { validate, vocabulary } from './guard.js'
 import { searchLimit, searchRequestValid } from './input-search.js'
 import { digest, flightConfirmationTask } from './policy.js'
-import { pendingApproval } from './bus.js'
+import { pendingApproval, approvalRows } from './bus.js'
 import {
   inspections,
   actionTools,
@@ -50,47 +50,124 @@ const delivery = (state) =>
         : 'Delivery failed'
 
 const bounded = (s, n) => typeof s === 'string' && s.trim() && s.length <= n && !/[\x00-\x1f]/.test(s)
+// Question prompts and Jev context may span lines; other control characters stay rejected.
+const multiline = (s, n) =>
+  typeof s === 'string' && s.trim() && s.length <= n && !/[\x00-\x08\x0b-\x1f]/.test(s)
 const only = (args, ...keys) => Object.keys(args).every((k) => keys.includes(k))
-function validQuestion(q, backend, fields) {
-  if (!bounded(q?.prompt, 300)) return false
+// Returns host-authored descriptions of every problem with one submitted
+// question, or an empty array when the question is valid. Never echoes the
+// model's own text into guidance.
+function questionProblems(q, index, backend, fields) {
+  const at = 'Question ' + (index + 1) + ' '
+  if (!q || typeof q !== 'object' || Array.isArray(q))
+    return [at + 'must be an object with type, prompt and the fields its type requires.']
+  const problems = []
   const { type, min, max } = q
-  const shape = (...keys) => only(q, 'type', 'prompt', ...keys)
-
-  if (backend === 'text')
-    return (
-      type === 'text' && (shape() || (shape('field') && q.field === 'full' && Object.hasOwn(fields, q.field)))
+  if (!Object.hasOwn(q, 'prompt'))
+    problems.push(
+      at +
+        "is missing the required 'prompt' property. Every question needs type, prompt and its own fields. Add a question describing what the reader should classify."
     )
-
+  else if (!multiline(q.prompt, 3000))
+    problems.push(
+      at + "'prompt' must be a nonempty string of up to 3000 characters using only ordinary whitespace."
+    )
+  if (backend === 'text') {
+    if (type !== 'text') problems.push(at + "must use type 'text' for a free-text answer.")
+    if (Object.hasOwn(q, 'field') && (q.field !== 'full' || !Object.hasOwn(fields, 'full')))
+      problems.push(
+        at + "the optional 'field' property is only 'full', and only when a full excerpt was requested."
+      )
+    if (!only(q, 'type', 'prompt', ...(Object.hasOwn(q, 'field') ? ['field'] : [])))
+      problems.push(
+        at +
+          'has unexpected properties; a text question accepts only type, prompt and an optional full field.'
+      )
+    return problems
+  }
   if (backend === 'safetype') {
-    if (['date', 'datetime'].includes(type)) return shape()
+    if (!['integer', 'decimal', 'date', 'datetime'].includes(type)) {
+      problems.push(
+        at +
+          "has an unsupported 'type'. SafeType accepts integer, decimal, date or datetime; use systemone for classification."
+      )
+      return problems
+    }
+    if (type === 'date' || type === 'datetime') {
+      if (!only(q, 'type', 'prompt'))
+        problems.push(
+          at + 'has unexpected properties; date and datetime questions accept only type and prompt.'
+        )
+      return problems
+    }
     const number = type === 'integer' ? Number.isSafeInteger : Number.isFinite
-    return (
-      ['integer', 'decimal'].includes(type) && shape('min', 'max') && number(min) && number(max) && min <= max
-    )
+    if (!number(min) || !number(max))
+      problems.push(
+        at +
+          'is missing usable \'min\' and \'max\' bounds. Numeric questions need finite numbers, e.g. {"type":"integer","prompt":"How many items are missing?","min":0,"max":10}.'
+      )
+    else if (min > max) problems.push(at + 'has min greater than max; bounds must satisfy min <= max.')
+    if (!only(q, 'type', 'prompt', 'min', 'max'))
+      problems.push(
+        at + 'has unexpected properties; numeric questions accept only type, prompt, min and max.'
+      )
+    return problems
   }
-
-  if (type === 'noul') return shape()
+  if (!['choice', 'score', 'noul'].includes(type)) {
+    problems.push(
+      at +
+        "has an unsupported 'type'. Jev accepts choice, score or noul; for a free-text summary use ask without state."
+    )
+    return problems
+  }
+  if (type === 'noul') {
+    if (!only(q, 'type', 'prompt'))
+      problems.push(at + 'has unexpected properties; a noul question accepts only type and prompt.')
+    return problems
+  }
   const key = type === 'choice' ? 'options' : 'levels'
-
-  if (type === 'choice' && Array.isArray(q.options)) {
-    q.options = q.options.filter(
-      (x) =>
-        typeof x !== 'string' ||
-        !['unknown', 'other'].includes(x.trim().toLowerCase())
+  const submitted = q[key]
+  if (!Array.isArray(submitted)) {
+    problems.push(
+      type === 'choice'
+        ? at +
+            'is missing the required \'options\' property. Every choice question must contain type, prompt and options: 2–10 unique labels of up to 200 characters each. Example: {"type":"choice","prompt":"What is this email about?","options":["Refund request","Delivery notice"]}.'
+        : at +
+            'is missing the required \'levels\' property. Every score question must contain type, prompt and levels: 2–10 unique labels ordered lowest first, up to 200 characters each. Example: {"type":"score","prompt":"How urgent is this?","levels":["low","medium","high"]}.'
     )
+    return problems
   }
-
-  const options = q[key]
-
-  return (
-    ['choice', 'score'].includes(type) &&
-    shape(key) &&
-    Array.isArray(options) &&
-    options.length >= 2 &&
-    options.length <= 10 &&
-    options.every((x) => bounded(x, 80) && !['Unknown', 'Other'].includes(x)) &&
-    new Set(options).size === options.length
-  )
+  if (type === 'choice')
+    // Redundant Unknown/Other labels are removed automatically before checking.
+    q.options = submitted.filter(
+      (x) => typeof x !== 'string' || !['unknown', 'other'].includes(x.trim().toLowerCase())
+    )
+  const kept = q[key]
+  submitted.forEach((x, i) => {
+    if (!bounded(x, 200))
+      problems.push(
+        at +
+          (type === 'choice' ? 'option ' : 'level ') +
+          (i + 1) +
+          ' must be a nonempty single-line label of up to 200 characters.'
+      )
+  })
+  if (kept.length < 2 || kept.length > 10)
+    problems.push(
+      at +
+        (type === 'choice' ? 'options' : 'levels') +
+        ' must number 2–10; the question has ' +
+        kept.length +
+        (kept.length === 1 ? ' label' : ' labels') +
+        (kept.length === submitted.length ? '.' : ' after removing redundant Unknown/Other labels.')
+    )
+  if (new Set(kept).size !== kept.length)
+    problems.push(at + 'has duplicate labels; each label must be unique.')
+  if (!only(q, 'type', 'prompt', key))
+    problems.push(
+      at + 'has unexpected properties; a ' + type + ' question accepts only type, prompt and ' + key + '.'
+    )
+  return problems
 }
 
 async function answer(api, model, key, text, questions, correction, backend, context, sender) {
@@ -334,19 +411,17 @@ export async function runAgents({
         )
         .map(({ tool, n }) => [tool ?? 'an action', n])
     )
-  // Mirrors the host approval gate: inspections count too, so the model sees
-  // every outstanding decision and stops queueing further approvals.
-  const pendingApprovals = () =>
-    bus
-      .all(
-        `SELECT json_extract(plan,'$.call.tool') AS tool, count(*) AS n FROM operations
-         WHERE state='pending'
-           AND (event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic!='memory.requested'))
-         GROUP BY tool`,
-        id,
-        id
-      )
-      .map(({ tool, n }) => ({ tool, count: n }))
+  // Mirrors the host approval gate: the same rows decide both, so the model
+  // sees every outstanding decision and stops queueing further approvals.
+  // Allow-mode externals need no decision, evaluating tasks with Ask policy
+  // and held text answers count exactly as the host gate counts them.
+  const pendingApprovals = () => {
+    const { operations, heldAnswers } = approvalRows(bus, id)
+    const counts = new Map()
+    for (const { tool } of operations) counts.set(tool, (counts.get(tool) ?? 0) + 1)
+    if (heldAnswers) counts.set('held_answer', (counts.get('held_answer') ?? 0) + heldAnswers)
+    return [...counts].map(([tool, count]) => ({ tool, count }))
+  }
   // Pre-run rejections belong to priorProposals; the notice covers deltas during the run.
   let seenRejected = rejectedTools()
   let ownerNotice
@@ -426,12 +501,10 @@ export async function runAgents({
     delete params.reason
     if (Object.hasOwn(internal, name)) {
       const schedule = name === 'schedule'
-      if (
-        !projects.includes(schedule ? params.target : params.project) ||
-        'tool' in params ||
-        (schedule && 'project' in params)
-      )
-        throw Error('Unavailable project')
+      if ('tool' in params || (schedule && 'project' in params))
+        throw Error(name + ": unexpected arguments; supply only this tool's fields.")
+      if (!projects.includes(schedule ? params.target : params.project))
+        throw Error(name + ': unavailable project; choose one of the offered projects.')
       const call = { ...params, tool: internal[name], ...(schedule ? { project: '@config' } : {}) }
       actions.validate(call)
       return {
@@ -452,34 +525,39 @@ export async function runAgents({
     )
     if (output) {
       const { connection, ...values } = params
-      if ('tool' in values) throw Error('Invalid output')
+      if ('tool' in values)
+        throw Error(name + ': unexpected arguments; supply only the connection, its fields and a reason.')
+      const call = { ...values, tool: output.tool }
+      // Full argument validation at preflight, so a malformed batch is
+      // rejected before any consequential tool runs. Staging and delivery
+      // revalidate the call independently.
+      actions.validateOutput(connection, call)
       return {
         connection,
-        call: { ...values, tool: output.tool },
+        call,
         step: { ...decision, tool: output.tool, outcome: 'Propose output' }
       }
     }
   }
   function checkedTask(args) {
-    if (
-      !only(args, 'reason', 'project', 'title') ||
-      !projects.includes(args.project) ||
-      !bounded(args.title, 200) ||
-      vagueTitle.test(args.title.trim())
-    )
-      throw Error('Invalid task')
+    if (!only(args, 'reason', 'project', 'title'))
+      throw Error('create_task takes only project, title and a reason.')
+    if (!projects.includes(args.project))
+      throw Error('create_task: unavailable project; choose one of the offered projects.')
+    if (!bounded(args.title, 200))
+      throw Error('create_task: title must be a nonempty single-line string of up to 200 characters.')
+    if (vagueTitle.test(args.title.trim()))
+      throw Error(
+        "create_task: the title is too generic; describe the specific action, e.g. 'Review invoice request'."
+      )
     const title = args.title.trim()
     const task = { tool: 'projects.create_task', project: args.project, title }
     return { ...task, ...(titles.includes(title) && !meta.ownerCommand ? {} : { draft: true }) }
   }
   function checkedNote(args) {
-    if (
-      !only(args, 'reason', 'body') ||
-      typeof args.body !== 'string' ||
-      !args.body.trim() ||
-      args.body.length > 4000
-    )
-      throw Error('Invalid memory note')
+    if (!only(args, 'reason', 'body')) throw Error('memory_note takes only body and a reason.')
+    if (typeof args.body !== 'string' || !args.body.trim() || args.body.length > 4000)
+      throw Error('memory_note: body must be a nonempty string of up to 4000 characters.')
     return memoryNote(worker ? { source: meta.worker, name: meta.name || meta.job?.id } : meta, args.body)
   }
   // Classify a batched response under current host policy. Returns host-authored
@@ -496,6 +574,7 @@ export async function runAgents({
           return reject('Do not repeat an identical call within one response.')
     const plans = []
     const effects = []
+    const readerFailures = []
     let readerCalls = 0
     let inspectionCalls = 0
     let searchCalls = 0
@@ -504,7 +583,7 @@ export async function runAgents({
     for (const item of calls) {
       const { name, args } = item
       const reason = name === 'ask' ? 'Ask the reader for a specific answer.' : args?.reason
-      if (!offered.some((t) => t.function.name === name) || !bounded(reason, 280))
+      if (!offered.some((t) => t.function.name === name) || !bounded(reason, 500))
         return reject('Use offered functions with valid arguments and a short reason.')
       if (name === 'search_inputs') {
         if (!searchRequestValid(args)) return reject('Invalid input search request.')
@@ -521,14 +600,13 @@ export async function runAgents({
             blocking: name === 'ask' || name === 'disclosure',
             prep: readerPrep({ name, args, text, fields, jev: !!readers.jev, search })
           })
+          if (name === 'ask' || name === 'disclosure') blocking++
         } catch (error) {
-          return reject(
-            name +
-              ' rejected. ' +
-              (error instanceof ReaderBatchError ? error.guidance : 'Invalid reader request.')
+          // Report every invalid reader call in the response together.
+          readerFailures.push(
+            error instanceof ReaderBatchError ? error.guidance : name + ': invalid reader request.'
           )
         }
-        if (plans.at(-1).blocking) blocking++
         continue
       }
       if (inspect.includes(name)) {
@@ -551,10 +629,10 @@ export async function runAgents({
       let proposal
       try {
         proposal = checkedProposal(item)
-      } catch {
-        return reject('Invalid proposal.')
+      } catch (error) {
+        return reject(name + ': ' + (error?.message || 'Invalid proposal'))
       }
-      if (!proposal) return reject('Invalid proposal.')
+      if (!proposal) return reject(name + ': unavailable or invalid for this review.')
       const effect = name === 'memory_note' ? args.body : [proposal.connection, proposal.call]
       if (effects.some((previous) => isDeepStrictEqual(previous, effect)) || repeated(effect))
         return reject('Invalid proposal.')
@@ -566,6 +644,7 @@ export async function runAgents({
       plans.push({ kind: 'proposal', call: item, proposal, effect, policy })
       if (policy === 'ask') blocking++
     }
+    if (readerFailures.length) return reject(readerFailures.join(' '))
     if (readerCalls + history.length > budget)
       return reject(
         'The response needs more reader rounds than remain. Split the reader questions across turns.'
@@ -695,13 +774,12 @@ export async function runAgents({
       }
     return acted
   }
-  let correctionUsed = false
   let readerValidationError
   function correct(guidance) {
-    if (correctionUsed || !eligible()) return false
-    correctionUsed = true
-    readerValidationError = guidance + ' Submit one corrected call.'
-    log({ actor, outcome: readerValidationError })
+    // Corrections repeat throughout the run; the model-turn budget limits retries.
+    if (!eligible()) return false
+    readerValidationError = guidance
+    log({ actor, outcome: guidance })
     return true
   }
   // Terminal calls end the response by themselves and are never batched.
@@ -814,6 +892,8 @@ export async function runAgents({
         return request()
       })
     } catch (error) {
+      // A response rejected by the connector still spends one model turn.
+      toolTurns += 1
       // Never echo model-authored content; guidance is host-authored.
       if (error.reviewCalls && correct('Use offered functions with valid arguments.')) continue
       throw error
@@ -840,7 +920,7 @@ export async function runAgents({
     }
     const { name, args } = toolCall
     const reason = name === 'ask' ? 'Ask the reader for a specific answer.' : args?.reason
-    if (!tools.some((t) => t.function.name === name) || !bounded(reason, 280))
+    if (!tools.some((t) => t.function.name === name) || !bounded(reason, 500))
       throw Error('Invalid proposer call')
     const decision = { actor, agent: chat.name, reason, toolCall }
     if (name === 'search_inputs') {
@@ -910,6 +990,13 @@ export async function runAgents({
       continue
     }
     const proposal = checkedProposal(toolCall)
+    if (!proposal && !Object.hasOwn(readerTools, name) && name !== 'no_action_needed') {
+      // A proposal-shaped call matched nothing, e.g. an output without an eligible
+      // connection. Reader calls and abstentions are handled below, not here.
+      if (!correct(name + ': unavailable for this review; choose an offered tool or finish.'))
+        throw Error('Invalid proposal')
+      continue
+    }
     if (proposal) {
       const { call, connection, step } = proposal
       const effect = name === 'memory_note' ? args.body : [connection, call]
@@ -977,7 +1064,8 @@ export async function runAgents({
       if (!answered) return takenActions.length
       calls.push(toolCall)
     } catch (error) {
-      if (!(error instanceof ReaderBatchError) || !correct(name + ' rejected. ' + error.guidance)) throw error
+      // Reader guidance already names the failing tool.
+      if (!(error instanceof ReaderBatchError) || !correct(error.guidance)) throw error
     }
   }
   return takenActions.length
@@ -992,42 +1080,45 @@ class ReaderBatchError extends Error {
 }
 
 // Host-authored pre-checks for one reader call. Single calls and batches share
-// these checks, so a batch can be validated before any dispatch.
+// these checks, so a batch can be validated before any dispatch. Problems are
+// collected and reported together; guidance never echoes the model's content.
 function readerPrep({ name, args, text, fields, jev, search }) {
-  if (
-    !args ||
-    !['safetype', 'ask', 'disclosure', 'systemone'].includes(name) ||
-    (name === 'systemone' && !jev) ||
-    (name !== 'ask' && !bounded(args.reason, 280))
-  )
-    throw Error('Invalid reader request')
+  const problems = []
+  if (!args || typeof args !== 'object' || Array.isArray(args))
+    throw new ReaderBatchError('Submit reader arguments as an object with reason and questions.')
+  if (!['safetype', 'ask', 'disclosure', 'systemone'].includes(name))
+    throw new ReaderBatchError(name + ': unavailable reader tool.')
+  if (name === 'systemone' && !jev)
+    problems.push('a Jev reader is required for systemone; use ask or safetype for this review.')
+  if (name !== 'ask' && !bounded(args.reason, 500))
+    problems.push("Add a short 'reason' of up to 500 characters explaining what this reader call checks.")
   let source = text
   let sourceFields = fields
   if (Object.hasOwn(args, 'inputId')) {
     // Retained-search validation: only IDs an earlier search returned, and only
     // while still available, resolve. Fabricated or dependent IDs fail closed.
-    let match
     try {
-      match = search.source(args.inputId)
+      const match = search.source(args.inputId)
+      source = match.text
+      sourceFields = match.fields
     } catch {
-      throw new ReaderBatchError('Include an inputId returned by an earlier search_inputs result.')
+      throw new ReaderBatchError(name + ': inputId must be an earlier search_inputs result ID.')
     }
-    source = match.text
-    sourceFields = match.fields
   }
-  if (source === undefined) throw new ReaderBatchError('Include an inputId returned by search_inputs.')
+  if (source === undefined)
+    throw new ReaderBatchError(name + ': include an inputId returned by search_inputs.')
   const backend = name === 'disclosure' || name === 'ask' ? 'text' : name
   let questions = args.questions
   if (name === 'ask') {
-    if (!bounded(args.question, 300) || !only(args, 'question', 'inputId'))
-      throw new ReaderBatchError(
-        'Supply one nonempty question string up to 300 characters and inputId only for a search match.'
-      )
+    if (!multiline(args.question, 3000))
+      problems.push("'question' must be a nonempty string of up to 3000 characters; newlines are allowed.")
+    if (!only(args, 'question', 'inputId'))
+      problems.push("ask takes only 'question' and an optional search 'inputId'.")
     questions = [{ type: 'text', prompt: args.question }]
   } else if (name === 'disclosure') {
     if (!only(args, 'reason', 'inputId'))
-      throw new ReaderBatchError(
-        'Use ask for every question. Disclosure takes only a reason and optional search inputId.'
+      problems.push(
+        "disclosure takes only 'reason' and an optional search 'inputId'; use ask for every question."
       )
     // Share only the selected reader snapshot, never the entire quarantine record.
     const full =
@@ -1038,45 +1129,27 @@ function readerPrep({ name, args, text, fields, jev, search }) {
           : source
     sourceFields = { full }
     questions = [{ type: 'text', field: 'full', prompt: 'Share the entire reader input?' }]
-  } else if (
-    !only(args, 'inputId', 'reason', 'questions', 'state') ||
-    (name !== 'systemone' && Object.hasOwn(args, 'state'))
-  )
-    throw new ReaderBatchError('Remove extra arguments. Only systemone accepts state.')
-  const structured = backend === 'systemone'
-  if (structured && !bounded(args.state, 2000))
-    throw new ReaderBatchError(
-      'Include "state" alongside "reason" and "questions", even with inputId. Use one nonempty line of context (up to 2000 characters). Example arguments: ' +
-        JSON.stringify({
-          state: 'Checking a file change for follow-up.',
-          ...(Number.isSafeInteger(args.inputId) && { inputId: args.inputId }),
-          reason: 'Determine whether a task is needed.',
-          questions: [
-            {
-              type: 'choice',
-              prompt: 'What does the change contain?',
-              options: ['Action request', 'Reference information']
-            }
-          ]
-        })
-    )
-  const limit = structured || backend === 'safetype' ? 10 : 1
-  if (!Array.isArray(questions) || questions.length < 1 || questions.length > limit)
-    throw new ReaderBatchError(
-      'Supply questions as an array with ' + (limit === 1 ? 'one item.' : '1–10 items.')
-    )
-  const index = questions.findIndex((q) => !validQuestion(q, backend, sourceFields))
-  if (index !== -1) {
-    const at = 'Question ' + (index + 1) + ' requires '
-    if (!bounded(questions[index]?.prompt, 300))
-      throw new ReaderBatchError(at + 'a nonempty single-line prompt (up to 300 characters).')
-    const format = structured
-      ? 'choice with options, score with levels (2–10 unique labels), or noul, e.g. {"type":"noul","prompt":"Does this require action?"}. For a summary use the ask tool without state.'
-      : backend === 'text'
-        ? 'one plain-language question.'
-        : 'type integer or decimal with numeric min <= max, or date or datetime without bounds.'
-    throw new ReaderBatchError(at + format)
+  } else {
+    if (!only(args, 'inputId', 'reason', 'questions', 'state'))
+      problems.push(
+        'Remove extra arguments; a reader call accepts only reason, questions, state for Jev and a search inputId.'
+      )
+    if (name !== 'systemone' && Object.hasOwn(args, 'state'))
+      problems.push("'state' is only accepted by systemone; remove it from this safetype call.")
+    if (name === 'systemone' && !multiline(args.state, 5000))
+      problems.push(
+        "Include 'state' alongside reason and questions, even with inputId: up to 5000 characters of context (newlines allowed) describing what is already known and what you are investigating. Example arguments: " +
+          JSON.stringify({
+            state: 'Checking a file change for follow-up.',
+            reason: 'Determine whether a task is needed.',
+            questions: [{ type: 'noul', prompt: 'Does this require action?' }]
+          })
+      )
+    if (!Array.isArray(questions) || questions.length < 1 || questions.length > 10)
+      problems.push(name + ": 'questions' must be an array with 1–10 questions.")
+    else questions.forEach((q, i) => problems.push(...questionProblems(q, i, backend, sourceFields)))
   }
+  if (problems.length) throw new ReaderBatchError(name + ': ' + problems.join(' '))
   return { backend, questions, text: source, fields: sourceFields }
 }
 
@@ -1098,7 +1171,11 @@ export async function askBatch({
   const binding = digest(JSON.stringify(models))
   const log = (detail) => bus.log(id, detail)
   const { name, args } = decision.toolCall
-  if (history.length >= budget) throw Error('Invalid reader request')
+  if (history.length >= budget)
+    throw new ReaderBatchError(
+      name +
+        ': the reader round budget is exhausted. Finish without reader answers or use the remaining non-reader tools.'
+    )
   const {
     backend,
     questions,

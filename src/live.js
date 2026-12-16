@@ -27,6 +27,7 @@ import {
   mailboxIdle
 } from './connectors.js'
 import { digest, decide } from './policy.js'
+import { pendingApproval } from './bus.js'
 
 const signature = (c) => digest(JSON.stringify(c))
 const identity = (c) =>
@@ -774,6 +775,14 @@ export class Live {
                   if (decide(this.app.options(), 'proposer', call, meta.worker) === 'off')
                     throw Error('Invalid proposal')
                 },
+                // Batch preflight shares staging's argument validation, so a
+                // malformed output is rejected before any consequential call.
+                // Staging and delivery revalidate independently.
+                validateOutput: (connectionId, call) => {
+                  const c = this.find(connectionId)
+                  if (!c) throw Error('Output disabled')
+                  validateOutput(c, call)
+                },
                 // Batch validation and staging share one policy decision.
                 effectivePolicy: (proposal) =>
                   proposal.connection
@@ -993,8 +1002,17 @@ export class Live {
             this.busy.delete(model.id)
           }
         }
-        this.b.run("UPDATE operations SET state=? WHERE token=? AND state='evaluating'", state, op.token)
-        this.b.log(op.event, { state })
+        this.b.transaction(() => {
+          // A review can turn an evaluating task into an approval requirement
+          // after a permission change. One decision per input: never queue a
+          // second approval behind an outstanding one. Exclude this operation.
+          if (state === 'pending' && pendingApproval(this.b, op.event, op.token)) {
+            this.b.log(op.event, { outcome: 'Approval already pending for this input · not queued' })
+            state = 'blocked'
+          }
+          this.b.run("UPDATE operations SET state=? WHERE token=? AND state='evaluating'", state, op.token)
+          this.b.log(op.event, { state })
+        })
         if (state === 'authorised') {
           const latest = JSON.stringify({ ...plan, ...this.app.files.plan(plan.call, op.event) })
           const token = digest(latest)

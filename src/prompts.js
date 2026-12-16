@@ -413,6 +413,8 @@ Prefer:
 - Checking existing knowledge over asking the owner.
 - Resolving a dependency over recording that it exists.
 - Making useful progress over providing a summary.
+- Doing or recording work now over scheduling a
+  future run to do it later.
 
 For an email requiring a response, investigate its
 purpose and relevant context, then prepare a suitable
@@ -426,6 +428,13 @@ Use create_task only for concrete outstanding work
 that cannot reasonably be completed now, requires
 future action or genuinely requires the owner's
 participation.
+
+Record future events and deadlines now, as a task,
+note or memory entry, so the owner sees them early.
+Reserve schedule for instructions that must run
+autonomously at a future time or repeat, such as a
+recurring review; do not use it to defer work you
+can record now.
 
 Use memory_note only when information has meaningful
 lasting value. Routine confirmations, transient events
@@ -517,11 +526,37 @@ const object = (properties, required = Object.keys(properties)) => ({
   required,
   additionalProperties: false
 })
-const reason = string(280)
-const prompt = string(300)
-const options = { type: 'array', minItems: 2, maxItems: 10, uniqueItems: true, items: string(80) }
-const spec = (types, props = {}) => object({ type: { type: 'string', enum: types }, prompt, ...props })
-const questions = (...variants) => ({ type: 'array', minItems: 1, maxItems: 10, items: { anyOf: variants } })
+const reason = {
+  ...string(500),
+  description: 'Short note explaining why this tool is called, up to 500 characters.'
+}
+const promptText = {
+  ...string(3000),
+  description:
+    'One question for the reader, up to 3000 characters. Newlines are allowed; keep it specific and relevant.'
+}
+const options = {
+  type: 'array',
+  minItems: 2,
+  maxItems: 10,
+  uniqueItems: true,
+  items: string(200),
+  description:
+    '2–10 unique labels of up to 200 characters each. Redundant Unknown and Other labels are removed automatically.'
+}
+const bound = (type) => ({ type, description: 'Inclusive numeric bound; min must not exceed max.' })
+const spec = (types, props = {}, description) => ({
+  ...object({ type: { type: 'string', enum: types }, prompt: promptText, ...props }),
+  ...(description ? { description } : {})
+})
+const questions = (...variants) => ({
+  type: 'array',
+  minItems: 1,
+  maxItems: 10,
+  items: { anyOf: variants },
+  description:
+    'Up to ten questions for this call. Each question is an object with type, prompt and the fields its type requires.'
+})
 const tool = (name, description, props, required) => ({
   type: 'function',
   function: { name, description, parameters: object({ ...props, reason }, required) }
@@ -552,16 +587,29 @@ export function inputTools({ options = {}, inputSearch = [], worker = false, jev
       tools.push(
         tool(
           'systemone',
-          'Ask Jev only structured questions. Use ask for free text. Always include state alongside questions and reason, even with inputId. The host appends the untrusted source. Use choice for named options, score for levels ordered lowest first, noul for the probability of yes.',
+          'Ask Jev only structured questions. Use ask for free text. Always include state alongside questions and reason, even with inputId. The host appends the untrusted source. Use choice for named options, score for levels ordered lowest first, noul for the probability of yes. Every question needs type, prompt and its own required fields.',
           {
             state: {
-              ...string(2000),
-              description: 'Required single-line context for Jev, including when reading a search match.'
+              ...string(5000),
+              description:
+                'Required context for Jev, up to 5000 characters; newlines are allowed. Describe what is already known and what you are investigating, including when reading a search match.'
             },
             questions: questions(
-              spec(['choice'], { options }),
-              spec(['score'], { levels: options }),
-              spec(['noul'])
+              spec(
+                ['choice'],
+                { options },
+                'Classify the input into exactly one label. Example: {"type":"choice","prompt":"What is this email about?","options":["Refund request","Delivery notice","Order enquiry"]}.'
+              ),
+              spec(
+                ['score'],
+                { levels: options },
+                'Rate the input on an ordered scale, listing levels lowest first. Example: {"type":"score","prompt":"How urgent is this?","levels":["low","medium","high"]}.'
+              ),
+              spec(
+                ['noul'],
+                {},
+                'Estimate the probability that the prompt is true, from 0 to 1. Example: {"type":"noul","prompt":"Does this require action?"}.'
+              )
             )
           }
         )
@@ -569,12 +617,24 @@ export function inputTools({ options = {}, inputSearch = [], worker = false, jev
     tools.push(
       tool(
         'safetype',
-        'Extract specific numeric or calendar facts. Numeric questions require inclusive bounds. No classifications, ratings or yes/no decisions.',
+        'Extract specific numeric or calendar facts. Numeric questions require inclusive bounds. No classifications, ratings or yes/no decisions. Every question needs type, prompt and its own required fields.',
         {
           questions: questions(
-            spec(['integer'], { min: { type: 'integer' }, max: { type: 'integer' } }),
-            spec(['decimal'], { min: { type: 'number' }, max: { type: 'number' } }),
-            spec(['date', 'datetime'])
+            spec(
+              ['integer'],
+              { min: bound('integer'), max: bound('integer') },
+              'Extract one whole number stated in the source. Example: {"type":"integer","prompt":"How many items are missing?","min":0,"max":10}.'
+            ),
+            spec(
+              ['decimal'],
+              { min: bound('number'), max: bound('number') },
+              'Extract one number that may include decimals. Example: {"type":"decimal","prompt":"What is the balance?","min":0,"max":1000}.'
+            ),
+            spec(
+              ['date', 'datetime'],
+              {},
+              'Extract the date or datetime stated in the source; never guess or convert. Dates use YYYY-MM-DD; datetimes use ISO 8601 with a zone, e.g. 2026-12-16T09:30:00Z. Example: {"type":"date","prompt":"What is the deadline?"}.'
+            )
           )
         }
       )
@@ -585,7 +645,7 @@ export function inputTools({ options = {}, inputSearch = [], worker = false, jev
         name: 'ask',
         description:
           'Ask the reader one natural-language question, only when Jev or safetype cannot answer. You can request a summary, an exact excerpt, the sender or a specific detail. Text answers need owner approval. Never request the entire source.',
-        parameters: object({ question: prompt })
+        parameters: object({ question: promptText })
       }
     })
     tools.push(
@@ -710,7 +770,7 @@ export function actionTools({ projects, options, connections, extras, bash, cont
     list.push(
       tool(
         'schedule',
-        'Schedule instructions at HH:MM. Use YYYY-MM-DD for date (start, required for once/monthly/yearly) and optional inclusive endDate. Weekly requires days (Sunday 0). Use an IANA timeZone.',
+        'Schedule instructions to run autonomously at HH:MM. Only when the instructions must run at a future time or repeat; do or record the work now otherwise. Use YYYY-MM-DD for date (start, required for once/monthly/yearly) and optional inclusive endDate. Weekly requires days (Sunday 0). Use an IANA timeZone.',
         {
           target: project,
           title: string(4000),

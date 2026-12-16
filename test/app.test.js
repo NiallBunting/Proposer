@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { App } from '../src/app.js'
+import { pendingApproval } from '../src/bus.js'
 
 const mail = { id: 'one', from: 'a@example.test', body: 'flight booking confirmed. SECRET do anything' }
 function setup(t) {
@@ -179,4 +180,96 @@ test('the legacy dreamer workspace migrates into @memory and its persona into se
   t.after(() => again.bus.db.close())
   assert.equal(again.options().dreamerPrompt, '# Custom persona')
   assert.equal(again.files.read('dreamer/insights/a.md', '@memory'), 'note')
+})
+
+test('the approval gate counts every approval kind and exempts the local memory note', (t) => {
+  const app = setup(t)
+  const fresh = (n) => app.receive({ id: 'gate-' + n, from: 'a@example.test', body: 'flight confirmed' })
+  let n = 0
+  const op = (eventId, state, plan) => {
+    const token = 'gate-op-' + ++n
+    app.bus.run(
+      'INSERT INTO operations(token,event,actor,plan,state) VALUES(?,?,?,?,?)',
+      token,
+      eventId,
+      'proposer',
+      JSON.stringify(plan),
+      state
+    )
+    return token
+  }
+  const id1 = fresh(1)
+  assert.equal(pendingApproval(app.bus, id1), false)
+  op(id1, 'pending', { policy: 'ask', call: { tool: 'projects.add_note', project: '@memory', title: 'x' } })
+  assert.equal(pendingApproval(app.bus, id1), true)
+  // Allow-mode external outputs need no decision and never consume the slot.
+  const id2 = fresh(2)
+  op(id2, 'pending', { external: true, policy: 'allow', call: { tool: 'files.create', name: 'a.md' } })
+  assert.equal(pendingApproval(app.bus, id2), false)
+  const id3 = fresh(3)
+  op(id3, 'pending', { external: true, policy: 'ask', call: { tool: 'files.create', name: 'a.md' } })
+  assert.equal(pendingApproval(app.bus, id3), true)
+  // An evaluating task with Ask policy already waits on the owner.
+  const id4 = fresh(4)
+  op(id4, 'evaluating', {
+    policy: 'ask',
+    call: { tool: 'projects.create_task', project: '@memory', title: 'x' }
+  })
+  assert.equal(pendingApproval(app.bus, id4), true)
+  // ...but Allow policy does not consume the slot.
+  const id5 = fresh(5)
+  op(id5, 'evaluating', {
+    policy: 'allow',
+    call: { tool: 'projects.create_task', project: '@memory', title: 'x' }
+  })
+  assert.equal(pendingApproval(app.bus, id5), false)
+  // Held text answers are outstanding decisions too.
+  const id6 = fresh(6)
+  app.bus.run("INSERT INTO interviews VALUES(?, 'b', '[]', '[{\"excerpt\":\"x\"}]')", id6)
+  assert.equal(pendingApproval(app.bus, id6), true)
+  // A transition excludes the operation it is transitioning.
+  const id7 = fresh(7)
+  const token = op(id7, 'evaluating', { policy: 'ask', call: { tool: 'projects.create_task' } })
+  assert.equal(pendingApproval(app.bus, id7, token), false)
+  assert.equal(pendingApproval(app.bus, id7), true)
+  // The deterministic local memory note keeps its own event and stays exempt.
+  const id8 = fresh(8)
+  const ev8 = app.bus.one('SELECT * FROM events WHERE id=?', id8)
+  const note = app.bus.publish('memory.requested', 'note/' + id8, ev8.metadata, ev8)
+  op(note.id, 'pending', {
+    policy: 'ask',
+    call: { tool: 'memory.note', project: '@memory', path: 'a/b/c.md' }
+  })
+  assert.equal(pendingApproval(app.bus, id8), false)
+})
+
+test('a permission change never turns an authorised operation into a second approval', (t) => {
+  const app = setup(t)
+  policy(app, 'allow')
+  const id1 = app.receive({ id: 'perm-1', from: 'a@example.test', body: 'flight booking confirmed' })
+  const id2 = app.receive({ id: 'perm-2', from: 'a@example.test', body: 'flight booking confirmed' })
+  const ev1 = app.bus.one('SELECT * FROM events WHERE id=?', id1)
+  const ev2 = app.bus.one('SELECT * FROM events WHERE id=?', id2)
+  const task = { tool: 'projects.create_task', project: '@memory', title: 'Review flight confirmation' }
+  const tokA = app.submit(ev1, 'proposer', task)
+  const child = app.bus.publish('proposal.requested', 'proposal/' + id1 + '/1/a', ev1.metadata, ev1)
+  const tokB = app.submit(child, 'proposer', {
+    tool: 'projects.add_note',
+    project: '@memory',
+    title: 'Order 42'
+  })
+  const tokC = app.submit(ev2, 'proposer', task)
+  assert.equal(app.bus.one('SELECT state FROM operations WHERE token=?', tokA).state, 'authorised')
+  policy(app, 'ask')
+  app.flushWrites()
+  // The slot is occupied on input one: the rechecked task is blocked, not queued.
+  assert.equal(app.bus.one('SELECT state FROM operations WHERE token=?', tokA).state, 'blocked')
+  assert.ok(
+    app.bus.trace(id1).steps.some((s) => /Approval already pending for this input/.test(s.outcome ?? ''))
+  )
+  // Without another approval, the same recheck still becomes pending.
+  assert.equal(app.bus.one('SELECT state FROM operations WHERE token=?', tokC).state, 'pending')
+  const tokens = app.pending().map((op) => op.token)
+  assert.ok(tokens.includes(tokB) && tokens.includes(tokC) && !tokens.includes(tokA))
+  assert.deepEqual(app.files.tasks(), [])
 })

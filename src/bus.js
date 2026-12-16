@@ -152,24 +152,37 @@ export class Bus {
 // need no decision and structured reader answers are never held, so neither
 // consumes a slot. The simultaneous local-rule note keeps its own
 // memory.requested event by design and is excluded.
-export function pendingApproval(bus, eventId) {
+//
+// The host gate and the model-facing approval view read these same rows, so
+// what the model is told cannot drift from what staging enforces. A
+// transition that would create an approval passes exceptToken to exclude the
+// operation it is transitioning.
+export function approvalRows(bus, eventId, exceptToken = null) {
   const anchor = bus.one('SELECT parent FROM events WHERE id=?', eventId)?.parent ?? eventId
-  return (
-    !!bus.one(
-      `SELECT 1 FROM operations
+  return {
+    operations: bus.all(
+      `SELECT json_extract(plan,'$.call.tool') AS tool FROM operations
        WHERE (event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic!='memory.requested'))
+       AND (? IS NULL OR token<>?)
        AND (
          (state='pending'
            AND NOT coalesce(json_extract(plan,'$.external')=1 AND json_extract(plan,'$.policy')='allow', 0))
          OR (state='evaluating' AND coalesce(json_extract(plan,'$.policy')='ask', 0))
        )`,
       anchor,
-      anchor
-    ) ||
-    !!bus.one(
-      "SELECT 1 FROM interviews WHERE pending!='[]' AND (event=? OR event IN (SELECT id FROM events WHERE parent=?))",
+      anchor,
+      exceptToken,
+      exceptToken
+    ),
+    heldAnswers: bus.one(
+      "SELECT count(*) AS n FROM interviews WHERE pending!='[]' AND (event=? OR event IN (SELECT id FROM events WHERE parent=?))",
       anchor,
       anchor
-    )
-  )
+    ).n
+  }
+}
+
+export function pendingApproval(bus, eventId, exceptToken = null) {
+  const { operations, heldAnswers } = approvalRows(bus, eventId, exceptToken)
+  return operations.length > 0 || heldAnswers > 0
 }
