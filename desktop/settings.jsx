@@ -881,7 +881,7 @@ export default function Settings({ app }) {
                 </Row>
                 <Row
                   title="Agent prompt"
-                  desc="The persona that leads the Dreamer's prompts, stored in settings. Its private files live under dreamer/ inside @memory."
+                  desc="The persona that leads the Dreamer's prompts, stored in settings. Dreamer maintains supporting knowledge under dreamer/ inside @memory."
                 >
                   <button onClick={() => setPromptDraft(o.dreamerPrompt)}>Edit prompt</button>
                 </Row>

@@ -30,9 +30,10 @@ itself works like a project page. New installations open the **Sample workspace*
    immediately, Off hides the form and fails execution. Each connection has its own Tools tab
    with the same three modes for its agent tools (email.send, files.create, folders.create,
    calendar.create): Ask waits in Approvals, Allow runs the validated call straight away and Off
-   removes the tool from the agent. One-time triggers such as backfilling history live under the
-   connection's Triggers tab. Proposer requests from guarded inputs always require
-   approval for external outputs, even on Allow connections. Connection outputs exist
+   removes the tool from the agent. Every privileged agent — Proposer, PA, scheduled runs and
+   the Dreamer — obeys the same per-connection mode, so an Allow output can execute without a
+   separate decision. One-time triggers such as backfilling history live under the
+   connection's Triggers tab. Connection outputs exist
    only as agent tool calls. **Settings → System → Prompts** shows the model-backed prompts
    and tool schemas. The fixed WebAssembly reader has no prompt.
 4. Mail reads IMAP read-only with an IDLE stream pushing arrivals between interval polls, and

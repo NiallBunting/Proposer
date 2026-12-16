@@ -166,7 +166,8 @@ remain private until you share them.
 Proposer can request task creation or completion, notes, schedules, workspace edits
 and enabled email, calendar or file outputs. Off removes the relevant tool. Review
 the exact destination and content before approving. A command never approves its
-own change. Proposer connection outputs need approval even when set to Allow.
+own change. Proposer, PA, scheduled agents and the Dreamer all obey the connection
+mode, so an Allow output can run without a separate decision.
 
 ### Workspace tools
 

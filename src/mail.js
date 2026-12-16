@@ -29,22 +29,22 @@ const segment = (part) =>
 
 // The data worth keeping, bounded, for an approval-gated memory note.
 export function memoryNote(meta, sourceText) {
-  const user =
-    meta.source === 'mail' || meta.source === 'fixture' ? meta.sender?.split('@')[0] : meta.connection
-  // Dreamer notes file under the Dreamer's own folder; other sources keep their prefix.
+  // Notes group under their connection. Mail nests further by the sender's
+  // pseudonymous domain and user codes, so no folder ever reveals a real address.
+  // Dreamer notes keep their own folder; other sources have no sender to nest by.
+  const name = segment(meta.name || meta.connection || 'source')
   const folders =
     meta.source === 'dream.run'
-      ? ['dreamer', 'memories']
-      : [noteFolders[meta.source] || 'sources', segment(user)]
+      ? ['dreamer', 'memories', name]
+      : [noteFolders[meta.source] || 'sources', name]
+  if (meta.source === 'mail' || meta.source === 'fixture') {
+    const [user, domain] = (meta.sender || '').split('@')
+    if (domain && user) folders.push(segment(domain), segment(user))
+  }
   return {
     tool: 'memory.note',
     project: '@memory',
-    path: folders
-      .concat(
-        segment(meta.name || 'source'),
-        `${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.md`
-      )
-      .join('/'),
+    path: folders.concat(`${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.md`).join('/'),
     body: `# Memory note\n\nsource: ${meta.source}\nfrom: ${meta.sender || meta.name || meta.connection}\nsaved: ${new Date().toISOString()}\n\n${sourceText.slice(0, 4000)}`
   }
 }

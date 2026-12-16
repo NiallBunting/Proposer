@@ -71,7 +71,11 @@ export class App {
         anchor
       )
       .some(({ state, actor, plan }) => {
-        if (state === 'pending') return true
+        if (state === 'pending') {
+          // An Allow output needs no decision, so it never occupies the one-approval slot.
+          const entry = JSON.parse(plan)
+          return !(entry.external && entry.policy === 'allow')
+        }
         const { call, worker } = JSON.parse(plan)
         return decide(config, actor, call, worker) === 'ask'
       })

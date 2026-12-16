@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { validate, interrogate } from '../src/guard.js'
-import { decide, mode, project } from '../src/policy.js'
-import { metadata, propose } from '../src/mail.js'
+import { decide, mode, project, tools } from '../src/policy.js'
+import { memoryNote, metadata, propose } from '../src/mail.js'
 
 for (const [type, good, bad] of [
   ['hint', 'flight', ['Flight', 'flight ', 'flight\n', 'Other', 'Unknown', 'flіght', 'flight now']],
@@ -12,7 +12,8 @@ for (const [type, good, bad] of [
   ['enum', 'a', [['a'], 'A', 'c']],
   ['choice', 'b', [{ choice: 'a' }, 'b\n']],
   ['multiple', ['a', 'b'], [[], ['a', 'a'], ['a', 'c'], ['a', 'b', 'd']]],
-  ['number', 1.25, [NaN, -1, '1.25', 3, true, '2', Infinity]],
+  ['integer', 2, [2.1, true, '2', -1, Infinity, 3]],
+  ['decimal', 1.25, [NaN, -1, '1.25', 3]],
   ['date', '2028-02-29', ['2027-02-29', '2026-04-31', '2026-4-3']],
   [
     'datetime',
@@ -28,10 +29,22 @@ for (const [type, good, bad] of [
   })
 }
 
-test('number accepts integers and decimals within bounds', () => {
-  const q = { type: 'number', min: 0, max: 10 }
-  for (const v of [0, 3, 10, 3.5, 0.25]) assert.equal(validate(q, v), v)
-  for (const v of [-1, 11, '3', NaN, Infinity, true]) assert.throws(() => validate(q, v))
+test('memory notes nest under the connection, with sender codes for mail only', () => {
+  const notes = {
+    mail: memoryNote({ source: 'mail', name: 'Zoho', connection: 'c1', sender: 'user@domain' }, 'body'),
+    // Calendar and file notes carry no sender, so they group by connection alone.
+    calendar: memoryNote({ source: 'calendar', name: 'Work', connection: 'c2' }, 'b'),
+    watcher: memoryNote({ source: 'watcher', name: 'Docs', connection: 'c3' }, 'b'),
+    // Dreamer notes keep their own folder.
+    dreamer: memoryNote({ source: 'dream.run', name: 'assimilation' }, 'b')
+  }
+  assert.equal(notes.mail.project, '@memory')
+  assert.match(notes.mail.path, /^emailtool\/Zoho\/domain\/user\/[\dT-]+\.md$/)
+  assert.match(notes.calendar.path, /^caltool\/Work\/[\dT-]+\.md$/)
+  assert.match(notes.watcher.path, /^filetool\/Docs\/[\dT-]+\.md$/)
+  assert.match(notes.dreamer.path, /^dreamer\/memories\/assimilation\/[\dT-]+\.md$/)
+  // Every produced path must clear the memory.note validation gate.
+  for (const note of Object.values(notes)) assert.ok(tools['memory.note'].valid(note), note.path)
 })
 
 test('rejections consume budget and quarantine invalid wire data', () => {

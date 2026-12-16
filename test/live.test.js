@@ -24,6 +24,7 @@ import { mailbox, deliver, endpoint } from '../src/connectors.js'
 import { capabilities } from '../src/assistant.js'
 import { timeline } from '../desktop/timeline.js'
 import { budget } from '../src/agents.js'
+import { triageSystem } from '../src/prompts.js'
 
 const fixture = (t, adapters = {}) => {
   const base = mkdtempSync(join(tmpdir(), 'live-test-')),
@@ -104,7 +105,7 @@ test('reader memory question proposes an approval-gated memory note', async (t) 
   assert.doesNotMatch(JSON.stringify(live.b.trace(id)), /4417/)
   const [op] = desk.app.pending()
   assert.equal(op.call.tool, 'memory.note')
-  assert.match(op.call.path, /^emailtool\/[0-9a-f]{32}\/source\/[\dT-]+\.md$/)
+  assert.match(op.call.path, /^emailtool\/source\/[0-9a-f]{32}\/[0-9a-f]{32}\/[\dT-]+\.md$/)
   assert.match(op.call.body, /lake cabin code 4417/)
   assert.equal(await desk.app.review(op.token, true), 'executed')
   assert.match(readFileSync(join(desk.app.files.root, 'memory', op.call.path), 'utf8'), /4417/)
@@ -438,7 +439,7 @@ test('Jev batches choice, noul and score without sharing the source with the pro
     {
       complete: async (c, k, system, prompt) => {
         prompts.push(prompt)
-        if (!system.includes('triage')) return 'review'
+        if (system !== triageSystem) return 'review'
         if (prompts.length === 1)
           return askBatch(
             [
@@ -476,8 +477,8 @@ test('Jev batches choice, noul and score without sharing the source with the pro
 test('typed values cross only after validation and Ask answers require independent owner decisions', async (t) => {
   const prompts = []
   const questions = [
-    { type: 'number', min: 0, max: 500 },
-    { type: 'number', min: 1, max: 3 },
+    { type: 'decimal', min: 0, max: 500 },
+    { type: 'integer', min: 1, max: 3 },
     { type: 'datetime' },
     { type: 'date' },
     { type: 'excerpt' },
@@ -651,8 +652,8 @@ test('after three rounds a final proposal is allowed and a fourth reader call is
   const { live, desk } = agentSetup(t, {
     complete: async (c, key, system, prompt) => {
       if (c.provider === 'reader')
-        return JSON.stringify(JSON.parse(prompt).questions.map((q) => (q.type === 'number' ? 1 : true)))
-      if (!system.includes('triage')) return 'review'
+        return JSON.stringify(JSON.parse(prompt).questions.map((q) => (q.type === 'integer' ? 1 : true)))
+      if (system !== triageSystem) return 'review'
       const state = JSON.parse(prompt)
       if (state.roundsLeft === 0) {
         if (state.takenActions?.length) return finish()
@@ -660,7 +661,7 @@ test('after three rounds a final proposal is allowed and a fourth reader call is
         return proposeInvoice
       }
       remaining.push(state.roundsLeft)
-      return askBatch([{ type: 'number', min: 0, max: 10, prompt: 'How many invoices?' }])
+      return askBatch([{ type: 'integer', min: 0, max: 10, prompt: 'How many invoices?' }])
     }
   })
   await live.evaluate()
@@ -726,7 +727,7 @@ test('over-cap memory updates error visibly and force a read-and-condense turn',
 })
 function syntheticReview(system) {
   if (system.includes('dictionary word')) return 'invoice'
-  if (system.includes('triage')) return proposeInvoice
+  if (system === triageSystem) return proposeInvoice
   if (system.includes('one JSON array')) return '[true,"request"]'
 }
 test('model sees bounded context only, invalid decisions cannot execute', async (t) => {
@@ -734,7 +735,7 @@ test('model sees bounded context only, invalid decisions cannot execute', async 
     prompt
   const { live, add, desk, folder, watch } = fixture(t, {
     complete: async (c, key, system, text) => {
-      if (system.includes('triage')) return JSON.parse(text).takenActions?.length ? finish() : proposeInvoice
+      if (system === triageSystem) return JSON.parse(text).takenActions?.length ? finish() : proposeInvoice
       const reply = syntheticReview(system)
       if (reply) return reply
       prompt = text
@@ -868,8 +869,7 @@ test('review model only sees permitted options and cannot inject JSON or bypass 
     wire = 'review'
   const { desk, live, add } = fixture(t, {
     complete: async (c, k, system, prompt) => {
-      if (system.includes('triage'))
-        return JSON.parse(prompt).takenActions?.length ? finish() : proposeInvoice
+      if (system === triageSystem) return JSON.parse(prompt).takenActions?.length ? finish() : proposeInvoice
       const reply = syntheticReview(system)
       if (reply) return reply
       calls++
@@ -917,7 +917,7 @@ test('PA cannot add a newly enabled option mid-turn or execute arbitrary model t
   assert.equal(desk.app.files.tasks().length, 0)
 })
 
-test('a model can only draft an external output, including when connection mode is Allow', async (t) => {
+test('a model can only draft an external output; Ask stages it for review', async (t) => {
   let response,
     deliveries = 0
   const { desk, live, watch, add } = fixture(t, {
@@ -1252,10 +1252,10 @@ test('each round repairs only failed slots once and keeps validated answers', as
       if (!state.roundsLeft) return finish()
       return askBatch(
         [
-          { type: 'number', min: 0, max: 10 },
-          { type: 'number', min: 0, max: 500 },
+          { type: 'integer', min: 0, max: 10 },
+          { type: 'decimal', min: 0, max: 500 },
           { type: 'date' },
-          { type: 'number', min: 0, max: 10 },
+          { type: 'integer', min: 0, max: 10 },
           { type: 'date' },
           { type: 'date' }
         ].map((q, i) => ({ ...q, prompt: 'Field ' + i }))
@@ -1665,7 +1665,7 @@ test('24-hour disclosure deadline survives restart and resumes with only shared 
   const { live, desk, id } = agentSetup(t, {
     complete: async (c, k, system, prompt) => {
       if (c.provider === 'reader') return turns.length === 1 ? 'shared' : 'withheld'
-      if (!system.includes('triage')) return 'review'
+      if (system !== triageSystem) return 'review'
       turns.push(JSON.parse(prompt))
       if (turns.length <= 2)
         return askBatch([{ type: 'text', prompt: turns.length === 1 ? 'First?' : 'Second?' }], 'text')
@@ -1705,7 +1705,7 @@ test('a timed out proposer turn retries once with the approved answer and unchan
   const { live, desk, id } = agentSetup(t, {
     complete: async (c, k, system, prompt) => {
       if (c.provider === 'reader') return '4417'
-      if (!system.includes('triage')) return 'review'
+      if (system !== triageSystem) return 'review'
       turns.push(JSON.parse(prompt))
       if (turns.length === 1) return askBatch([{ type: 'text', prompt: 'Reference?' }], 'text')
       if (turns.length === 2) throw new DOMException('private detail', 'TimeoutError')
@@ -1873,25 +1873,40 @@ test('command answers remember only the matching input and never copy a held dis
   assert.equal(desk.app.pending().length, 0)
 })
 
-test('Proposer output drafts require a decision even on Allow and recheck the destination', async (t) => {
-  let destination
+test('Proposer outputs obey the connection mode and recheck the destination', async (t) => {
+  let connection,
+    file = 'draft.txt'
   const { live, desk, id, add, watch, folder } = agentSetup(t, {
     proposerTurn: async (c, k, system, state) =>
       state.takenActions?.length
         ? finish()
         : {
             name: 'files_create',
-            args: { connection: destination, name: 'draft.txt', body: 'draft', reason: 'Save the draft.' }
+            args: { connection, name: file, body: 'draft', reason: 'Save the draft.' }
           }
   })
-  destination = add({ ...watch, 'files.create': 'allow' })
+  // Allow delivers the validated output without a separate owner decision.
+  connection = add({ ...watch, 'files.create': 'allow' })
+  await live.evaluate()
+  assert.equal(desk.app.pending().length, 0)
+  assert.equal(readFileSync(join(folder, 'draft.txt'), 'utf8'), 'draft')
+  // Ask waits for the owner, and a changed connection mode invalidates the decision.
+  add({ ...live.find(connection), 'files.create': 'ask' })
+  file = 'second.txt'
+  const second = desk.app.receive({
+    id: 'second',
+    from: 'private@example.test',
+    body: 'Save another draft.'
+  })
+  desk.app.drain()
   await live.evaluate()
   const [request] = desk.app.pending()
-  assert.equal(request.event, id)
-  assert.equal(existsSync(join(folder, 'draft.txt')), false)
-  add({ ...live.find(destination), 'files.create': 'off' })
+  assert.equal(request.call.tool, 'files.create')
+  assert.equal(request.event, second)
+  assert.equal(existsSync(join(folder, 'second.txt')), false)
+  add({ ...live.find(connection), 'files.create': 'off' })
   assert.equal(await live.decision(request.token, true), 'blocked')
-  assert.equal(existsSync(join(folder, 'draft.txt')), false)
+  assert.equal(existsSync(join(folder, 'second.txt')), false)
 })
 
 test('workspace tool switches exclude unavailable calls and reject fabricated writes', async (t) => {
@@ -3086,13 +3101,14 @@ test('Dreamer avoids recursive prioritisation and preserves concurrent owner edi
 })
 
 test('order reply and memory have independent approvals even with Allow', async (t) => {
-  let connection
+  let connection,
+    deliveries = 0
   const { live, desk, add, mail, id } = agentSetup(t, {
+    deliver: async () => {
+      deliveries++
+    },
     proposerTurn: async (c, k, system, state) => {
       if (state.takenActions?.length >= 2) return finish()
-      const [op] = desk.app.pending()
-      // One approval at a time: resolve the outstanding decision before the next action.
-      if (op?.call.tool === 'email.send') await live.review(op.token, false)
       if (state.takenActions?.length)
         return {
           name: 'memory_note',
@@ -3115,6 +3131,8 @@ test('order reply and memory have independent approvals even with Allow', async 
     'secret'
   )
   await live.evaluate()
+  // Allow delivered the email without a decision; the memory note still needs one.
+  assert.equal(deliveries, 1)
   const [note] = desk.app.pending()
   assert.equal(note.call.tool, 'memory.note')
   assert.equal(live.b.trace(note.event).event.parent, id)
@@ -3256,7 +3274,7 @@ test('Dreamer receives opted-in PA turns and model-bound checked answers without
         return finish()
       }
       if (state.history.length) return finish()
-      return askBatch([{ type: 'number', prompt: 'How many days?', min: 0, max: 10 }])
+      return askBatch([{ type: 'integer', prompt: 'How many days?', min: 0, max: 10 }])
     },
     complete: async () => '[3]'
   })

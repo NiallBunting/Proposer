@@ -774,9 +774,10 @@ export class Live {
                   if (decide(this.app.options(), 'proposer', call, meta.worker) === 'off')
                     throw Error('Invalid proposal')
                 },
-                submit: (proposals) => {
+                submit: async (proposals) => {
+                  let staged
                   try {
-                    this.stageProposals(boundEvent, proposals)
+                    staged = this.stageProposals(boundEvent, proposals)
                     // Auto-approved actions execute now, as in a chat turn.
                     this.app.flushWrites()
                   } catch (error) {
@@ -784,6 +785,10 @@ export class Live {
                     // One owner decision per input: the action is not queued.
                     return 'held'
                   }
+                  // Allow-mode outputs are delivered only after the batch transaction commits.
+                  for (const entry of staged)
+                    if (entry?.policy === 'allow') entry.result = await this.review(entry.token, true)
+                  return staged
                 }
               },
               api: this.api,
@@ -1069,8 +1074,10 @@ export class Live {
 
   // Attach every action to an event without an operation: the input's primary slot is
   // used only while free, so resumes and batches never stack two operations on one event.
+  // Returns one entry per proposal; external outputs carry their token and connection mode.
   stageProposals(event, proposals) {
     const writes = []
+    const staged = []
     this.b.transaction(() => {
       let index = 0
       for (const { call, connection, step } of proposals) {
@@ -1084,10 +1091,11 @@ export class Live {
                 event
               )
         if (call.tool === 'memory.note') call.path = call.path.replace(/\.md$/, '-' + target.id + '.md')
-        if (connection) this.stageOutput(connection, call, target, true)
+        if (connection) staged.push(this.stageOutput(connection, call, target, true))
         else {
           const token = this.app.submit(target, 'proposer', call)
           if (token && call.tool.startsWith('workspace.')) writes.push(token)
+          staged.push(null)
         }
         this.b.log(event.id, target === event ? step : { ...step, child: target.id })
         index++
@@ -1095,6 +1103,7 @@ export class Live {
     })
     // Never execute a write until the entire model response has passed validation.
     for (const token of writes) this.app.execute(token)
+    return staged
   }
 
   async proposeOutput(id, call, chatEvent = null, proposer = false) {
@@ -1108,11 +1117,10 @@ export class Live {
     if (!c || !outputs[c.type].includes(call.tool) || !c.enabled) throw Error('Output disabled')
     if (this.busy.has(id)) throw Error('Connection busy. Try again shortly.')
     validateOutput(c, call)
-    // Guarded Proposer drafts always require approval, including on Allow connections.
-    const mode = c[call.tool] || 'ask'
-    if (mode === 'off') throw Error('Output is off for this connection')
+    // Every privileged role obeys the same per-connection mode.
+    const policy = c[call.tool] || 'ask'
+    if (policy === 'off') throw Error('Output is off for this connection')
     const origin = proposer ? JSON.parse(chatEvent.metadata) : null
-    const policy = proposer ? 'ask' : mode
     const e =
       chatEvent || this.b.publish('output.requested', randomUUID(), { connection: c.name, tool: call.tool })
     // At most one owner decision per input; outputs join the same queue.
@@ -1123,6 +1131,7 @@ export class Live {
     this.b.run("UPDATE events SET state='done' WHERE id=?", e.id)
     const plan = JSON.stringify({
       external: true,
+      policy,
       ...(proposer
         ? {
             source: origin,
@@ -1176,7 +1185,7 @@ export class Live {
     try {
       b.log(op.event, {
         gate: 'execution',
-        actor: model || c[plan.call.tool] === 'ask' ? 'owner' : 'policy',
+        actor: c[plan.call.tool] === 'ask' ? 'owner' : 'policy',
         state: 'dispatching'
       })
       await this.api.deliver(c, this.vault.read(c), this.home, plan.call, plan.uid)

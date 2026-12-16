@@ -8,11 +8,47 @@ SQLite journal with operational data. The local owner account and renderer are t
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Source → event       | Derive trust from the entry point. Keep raw input and rejected replies out of ordinary events, logs, non-reader prompts and error messages. Commit input before advancing its cursor.                                                                                                                                                                                                                | A watched file with a distinctive private name and body exposes neither in event metadata. Redelivery creates no duplicate work.                                                                                                              |
 | Reader → proposer    | Supply minimal context. Keep the reader isolated from tools, credentials and workspace access. Validate each domain and reply independently within a finite budget.                                                                                                                                                                                                                                  | Malformed answers consume budget. Unknown or Other must never open a free-text channel. Check [batched questions](input-flow.md#batched-questions) for raw text in proposer requests, rejected replies, disclosure replay and changed models. |
-| Worker → tool        | Validate actor, scope, output and arguments in host code. Internal writes default to Ask except [bounded Dreamer maintenance](../../README.md#scheduled-and-dreamer). Hide and reject Off without prompting; Allow still requires scope, sandbox and information-flow checks. Connection outputs are agent tool calls gated by a per-connection mode: Ask waits for owner approval, Allow can execute a PA call immediately, Proposer still needs approval, Off removes the tool; there is no manual form. | Direct calls and PA requests cannot bypass Off. Disabling a model blocks its pending writes.                                                                                                                                                  |
+| Worker → tool        | Validate actor, scope, output and arguments in host code. Internal writes default to Ask except [bounded Dreamer maintenance](../../README.md#scheduled-and-dreamer). Hide and reject Off without prompting; Allow still requires scope, sandbox and information-flow checks. Connection outputs are agent tool calls gated by a per-connection mode that every privileged role obeys: Off removes and rejects the tool, Ask waits for owner approval, Allow executes immediately once the proposal transaction commits; there is no manual form. | Direct calls and PA requests cannot bypass Off. Disabling a model blocks its pending writes.                                                                                                                                                  |
 | Approval → execution | Bind the exact plan and destination. Recheck policy and preconditions at dispatch. A token identifies a plan and grants no owner identity.                                                                                                                                                                                                                                                           | Altered arguments, a stale file or a changed connection cannot reuse an old approval.                                                                                                                                                         |
 | Workspace → history  | Restrict managed targets, preserve provenance and record before/after images. Keep worker data separate from executable code and owner controls.                                                                                                                                                                                                                                                     | Restart after a rename records one task. A conflicting edit survives.                                                                                                                                                                         |
 | External effects     | Keep historical synthesis separate from live actions. Never blindly retry an uncertain delivery.                                                                                                                                                                                                                                                                                                     | Historical input cannot silently send a reply. Interrupted dispatch requires reconciliation.                                                                                                                                                  |
 | Memory and dreaming  | Keep evidence and corrections. Repetition or approval to store a claim cannot turn it into an owner instruction. Bound recurring work and deduplicate scheduled runs.                                                                                                                                                                                                                                | A second run on the same scheduled day cannot duplicate the job. A correction retains attribution. Dreamer model turns are logged tainted and never treated as owner instructions.                                                            |
+
+## Information boundary
+
+Two trust zones exist. The **quarantined zone** holds raw external inputs and
+unrestricted reader-generated responses. The **privileged zone** holds the Proposer,
+PA, scheduled agents, the Dreamer and their shared knowledge, memory and conversation
+histories.
+
+> Unrestricted external input or unrestricted reader-generated output must never enter
+> a privileged model request unless explicitly released by the owner.
+
+Information leaves quarantine only through these channels, each validated by ordinary
+host code rather than another model:
+
+1. A validated single lowercase English dictionary word.
+2. A validated structured Jev response.
+3. A validated structured SafeType response.
+4. An explicitly approved text answer or disclosure.
+5. Deliberately exposed and validated source metadata.
+
+Invalid reader responses never enter privileged prompts, conversation histories, tool
+results, retry guidance or shared knowledge; corrections are host-authored instructions
+that never echo a rejected value. Once information passes an authorised channel,
+privileged agents may use, transform, retain and share it within the configured
+permissions — there is no permanent taint tracking. Released information is permitted
+for use, but is not guaranteed to be factually correct and does not itself grant
+authority to act. The reader may receive context and questions from privileged agents
+but has no action tools and no privileged workspace access.
+
+This is the **information boundary**: what privileged agents may receive. The
+**action boundary** — registry policy, connection output modes, sandbox and owner
+approvals — controls what they may execute. Setting an external output to Allow permits
+automatic execution by every privileged agent that has access to that tool; dispatch is
+then recorded as policy, not as an owner decision. See the
+[isolation tests](../../test/isolation.test.js), which trace randomly generated canaries
+through both sides of the boundary.
 
 ## When expanding a boundary
 

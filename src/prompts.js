@@ -690,20 +690,29 @@ export function actionTools({ projects, options, connections, extras, bash, cont
       )
     )
   const outputs = {
-    'email.send': { to: string(320), title, body: string(65536) },
-    'calendar.create': { title, start: string(30), end: string(30) },
-    'files.create': { name: string(200), body: string(65536) },
-    'folders.create': { name: string(200) }
+    'email.send': {
+      description: 'Send an email through the selected connection.',
+      fields: { to: string(320), title, body: string(65536) }
+    },
+    'calendar.create': {
+      description:
+        'Create a calendar event through the selected connection. Times use UTC ISO with milliseconds.',
+      fields: { title, start: string(30), end: string(30) }
+    },
+    'files.create': {
+      description: 'Create a file in the selected watched folder.',
+      fields: { name: string(200), body: string(65536) }
+    },
+    'folders.create': {
+      description: 'Create a folder in the selected watched folder.',
+      fields: { name: string(200) }
+    }
   }
-  for (const [name, fields] of Object.entries(outputs)) {
+  for (const [name, { description, fields }] of Object.entries(outputs)) {
     const ids = connections.filter((c) => c.tool === name).map((c) => c.connection)
     if (ids.length)
       list.push(
-        tool(
-          name.replace('.', '_'),
-          'Request owner approval for ' + name + '. Calendar times use UTC ISO with milliseconds.',
-          { connection: { type: 'string', enum: ids }, ...fields }
-        )
+        tool(name.replace('.', '_'), description, { connection: { type: 'string', enum: ids }, ...fields })
       )
   }
   return list

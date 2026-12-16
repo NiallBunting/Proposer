@@ -120,6 +120,26 @@ The proposer chooses the question and candidate. The host narrows the response d
 
 Custom schedules use versioned JSON. As in Pine's timers, the clock publishes work. The desktop controls map to calendar fields and Intl time zones without a cron parser. A per-job local date key deduplicates repeated hours. Each model-backed run uses Proposer’s action loop with zero reader rounds. The host binds pending actions to the saved schedule digest. The project is routing context. The model has the same workspace visibility as an unpinned Proposer. One operation per event keeps approval and recovery unambiguous, so a Dreamer tool proposal takes precedence over local maintenance. The fixed project-summary worker is retired. File edits in Finder bypass the broker. Cleanup preserves event identities for cursor safety and separates file history from chat and input payloads. See [storage and testing](README.md#events-storage-and-testing).
 
+## Security boundaries
+
+Proposer separates two boundaries that are easy to confuse. The **information boundary**
+controls what privileged agents may receive: raw inputs and unrestricted reader output
+stay in quarantine and cross only through a validated dictionary hint, a validated Jev
+or SafeType response, an owner-approved text answer or disclosure, or deliberately
+exposed source metadata — always checked by host code, never by another model. The
+**action boundary** controls what they may execute: registry policy, per-connection
+output modes, sandboxed tools and owner approvals.
+
+Once information passes an authorised release it may circulate freely inside the
+privileged zone, within the owner's sharing and access settings; there is no permanent
+taint tracking, and released information is not guaranteed to be true and confers no
+authority to act. Every privileged agent — Proposer, PA, scheduled runs and the Dreamer
+— obeys the same per-connection output mode, so Allow means automatic execution for
+whoever holds that tool, recorded as a policy dispatch rather than an owner decision.
+The [quarantine-release invariant](docs/dev/invariants.md#information-boundary) states
+the rule; [isolation tests](test/isolation.test.js) trace randomly generated canaries
+through both sides of the boundary.
+
 ## Event conversations
 
 Input triage accepts a [bounded group of proposals](docs/dev/input-flow.md) from a single model response. The prompt describes goals and leaves tool selection to the assistant. Linked child events preserve one operation per event and independent approval decisions. A single journal transaction keeps malformed batches from leaving partial requests. Reader calls remain sequential so the proposer can use checked answers before choosing an action.

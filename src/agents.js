@@ -35,6 +35,15 @@ const generic = new Set([
 ])
 const vagueTitle =
   /^review (?:the )?(?:file|document|message|note|input)(?: (?:update|change|request|confirmation|cancellation))?[.!]?$/i
+// Model-facing summaries of executed external outputs, mirroring the journal state.
+const delivery = (state) =>
+  state === 'executed'
+    ? 'Delivered'
+    : state === 'blocked'
+      ? 'Blocked by policy'
+      : state === 'uncertain'
+        ? 'Delivery uncertain'
+        : 'Delivery failed'
 
 const bounded = (s, n) => typeof s === 'string' && s.trim() && s.length <= n && !/[\x00-\x1f]/.test(s)
 const only = (args, ...keys) => Object.keys(args).every((k) => keys.includes(k))
@@ -50,8 +59,9 @@ function validQuestion(q, backend, fields) {
 
   if (backend === 'safetype') {
     if (['date', 'datetime'].includes(type)) return shape()
+    const number = type === 'integer' ? Number.isSafeInteger : Number.isFinite
     return (
-      type === 'number' && shape('min', 'max') && Number.isFinite(min) && Number.isFinite(max) && min <= max
+      ['integer', 'decimal'].includes(type) && shape('min', 'max') && number(min) && number(max) && min <= max
     )
   }
 
@@ -152,8 +162,9 @@ function expected(q) {
       return 'Expected a probability from 0 to 1.'
     case 'score':
       return 'Expected a numeric score within the defined levels.'
-    case 'number':
-      return 'Return a JSON number between ' + q.min + ' and ' + q.max + '.'
+    case 'integer':
+    case 'decimal':
+      return 'Return a JSON ' + q.type + ' between ' + q.min + ' and ' + q.max + '.'
     case 'date':
       return 'Use a real calendar date in YYYY-MM-DD format.'
     case 'datetime':
@@ -437,7 +448,7 @@ export async function runAgents({
       return {
         connection,
         call: { ...values, tool: output.tool },
-        step: { ...decision, tool: output.tool, outcome: 'Requested owner approval' }
+        step: { ...decision, tool: output.tool, outcome: 'Propose output' }
       }
     }
   }
@@ -637,16 +648,22 @@ export async function runAgents({
         effects.push(effect)
         return proposal
       })
-      if (actions.submit(proposals) === 'held')
+      const staged = await actions.submit(proposals)
+      if (staged === 'held')
         ownerNotice =
           'This response contains more than one approval-requiring action, or an approval is already pending. At most one approval may be pending per input. Keep a single action or finish.'
       else {
         takenEffects.push(...effects)
-        for (const { call, connection } of proposals)
+        proposals.forEach(({ call, connection }, i) =>
           takenActions.push({
             tool: call.tool,
-            outcome: connection ? 'Requested owner approval' : 'Recorded'
+            outcome: !connection
+              ? 'Recorded'
+              : staged[i]?.policy === 'allow'
+                ? delivery(staged[i].result)
+                : 'Requested owner approval'
           })
+        )
       }
       continue
     }
@@ -721,26 +738,31 @@ export async function runAgents({
       const { call, connection, step } = proposal
       const effect = name === 'memory_note' ? args.body : [connection, call]
       if (repeated(effect)) throw Error('Invalid proposal')
-      // Outputs and internal actions share the slot-aware submission path. Chat keeps
-      // PA output semantics, where Allow delivers immediately.
+      // Every privileged role obeys the connection mode: Allow delivers once the batch
+      // transaction commits, Ask waits for the owner.
       let held
+      let outcome = 'Recorded'
       if (connection && chatTurn) {
         try {
-          await actions.output(connection, call)
+          // proposeOutput reports 'pending' for Ask mode, otherwise the delivery state.
+          const result = await actions.output(connection, call)
+          outcome = result === 'pending' ? 'Requested owner approval' : delivery(result)
         } catch (error) {
           if (!error.approvalPending) throw error
           held = true
         }
-      } else held = actions.submit([proposal]) === 'held'
+      } else {
+        const staged = await actions.submit([proposal])
+        if (staged === 'held') held = true
+        else if (connection)
+          outcome = staged?.[0]?.policy === 'allow' ? delivery(staged[0].result) : 'Requested owner approval'
+      }
       if (held)
         ownerNotice =
           'An approval is already pending for this input. This action was not queued. Wait for the owner decision or finish; do not queue further approval-requiring actions.'
       else {
         if (connection && chatTurn) log(step)
-        takenActions.push({
-          tool: call.tool,
-          outcome: connection ? 'Requested owner approval' : 'Recorded'
-        })
+        takenActions.push({ tool: call.tool, outcome })
         takenEffects.push(effect)
       }
       if (chatTurn || worker) return takenActions.length
@@ -887,7 +909,7 @@ export async function askBatch({
       ? 'choice with options, score with levels (2–10 unique labels), or noul, e.g. {"type":"noul","prompt":"Does this require action?"}. For a summary use the ask tool without state.'
       : backend === 'text'
         ? 'one plain-language question.'
-        : 'type number with numeric min <= max, or date or datetime without bounds.'
+        : 'type integer or decimal with numeric min <= max, or date or datetime without bounds.'
     throw new ReaderBatchError(at + format)
   }
   const model = jev ? readers.jev : readers.normal

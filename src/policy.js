@@ -78,7 +78,8 @@ export const tools = Object.freeze({
       Object.keys(c).sort().join() === 'body,path,project,tool' &&
       c.project === '@memory' &&
       typeof c.path === 'string' &&
-      /^[\w.-]+(?:\/[\w.-]+){3}\.md$/.test(c.path) &&
+      // 3-5 segments; mail nests sender domain and user, other sources do not.
+      /^[\w.-]+(?:\/[\w.-]+){2,4}\.md$/.test(c.path) &&
       !c.path.includes('..') &&
       typeof c.body === 'string' &&
       c.body.length > 0 &&

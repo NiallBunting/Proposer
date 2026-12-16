@@ -39,8 +39,11 @@ problem, check the source pin, then the validated hint and owner description aga
 project files, then the fallback project. Inspect the recorded reason in Inputs.
 
 An incoming item can lead to a review task. Sending mail, creating a calendar item
-or writing to a connected folder uses a separate live operation and approval path.
-See [security invariants](invariants.md) before changing either executor.
+or writing to a connected folder uses a separate live operation path: every privileged
+agent obeys the connection's mode, and Allow delivers without a separate decision.
+See [security invariants](invariants.md) — including the
+[information boundary](invariants.md#information-boundary) that keeps raw input and
+unreleased reader output out of privileged requests — before changing either executor.
 
 ## File snapshots
 
@@ -147,7 +150,7 @@ Chat and scheduled workers still call one tool per turn.
 - `systemone` requires an enabled Jev reader. The host constructs `state` with the
   proposer's context string and a separate `untrusted` source. Only an exact choice,
   score within the ordered levels or noul probability from zero to one crosses the guard.
-- `safetype` accepts bounded numbers, dates and datetimes.
+- `safetype` accepts bounded integers and decimals, dates and datetimes.
 - `ask` takes one question string, for example `{"question":"What is the invoice number?"}`.
   The host forwards the question unchanged. For email it supplies a fresh masked
   sender address and resolves that alias in the answer locally before owner review.
