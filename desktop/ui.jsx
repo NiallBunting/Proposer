@@ -894,7 +894,7 @@ function Trace({ id, initialChat = false }) {
   )
   const [chat, showChat] = useState(initialChat)
   const worker = event?.topic === 'task.due' ? 'Schedule' : event?.topic === 'dream.run' ? 'Dreamer' : null
-  const decide = (token, approve, reuse) => run('disclose', { id, token, approve, reuse })
+  const decide = (token, approve) => run('disclose', { id, token, approve })
   const [trace, set] = useState(),
     [raw, reveal] = useState()
   useEffect(() => {

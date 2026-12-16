@@ -97,14 +97,14 @@ selecting one opens the input. **Decline all** declines held answers without sha
 In **Inputs**, open **Review disclosure** and use the button at the top to jump to the
 pending decisions.
 Compare each answer against the original. A generated answer may be wrong. Check the
-destination before sharing. Each **Share** button releases only the displayed answer for
+destination before sharing. **Share answer** releases only the displayed answer for
 this input. **Decline** gives the proposer Unknown. Processing resumes after the final
 decision, including after a restart. Changing models invalidates the session.
 
-Choose **Share answer** for this review alone. For a short answer that works as a
-summary, **Share as a summary for future searches with these models** lets the
-same models see it again when they find the input. This option is unavailable
-for full disclosures and answers containing the masked sender address.
+**Share answer** approves the answer for this review. A short answer (up to 500
+characters, without the masked sender address) also becomes a reusable summary,
+so the same models can see it again when they find the input. Full disclosures
+never become summaries.
 
 Sharing does not approve a task, save a memory or make the quote trustworthy. A source
 memory note has its own approval in **Approvals**. Check its full contents before saving.

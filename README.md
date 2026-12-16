@@ -95,8 +95,8 @@ Open the input history to inspect the query and matching input numbers. The mode
 can ask a reader about a match. Dates and other validated answers can come back
 directly. For free text, open **Review disclosure** to check the source number,
 answer and destination. **Share answer** approves the answer for this review.
-**Share as a summary for future searches with these models** also lets other workers
-using the same model configuration see that summary when they find the input.
+Short approved answers also become reusable summaries, letting other workers
+using the same model configuration see them when they find the input.
 Declining leaves the answer unknown. Sharing grants no permission to act.
 
 ## Models
@@ -224,7 +224,7 @@ editor with Save and Discard.
 **Review PA conversations** is off by default. When enabled, the chat model can review up to
 16 recent PA turns across threads (including archived threads, up to 1,200 characters per side)
 and up to eight checked answers from each of 12 recent Proposer interviews. Model and source
-checks still apply. Free-text answers require permission to reuse them. The feed excludes raw
+checks still apply. Free-text answers join the feed only after the owner approves them. The feed excludes raw
 inputs and pending disclosures. Treat replies and inferred preferences as unverified.
 One model proposal can be made per job. When the slot is free, the local rules above run,
 including declaration and correction scans of up to 500 owner messages when review is enabled.

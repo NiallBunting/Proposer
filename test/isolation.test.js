@@ -359,8 +359,8 @@ test('input search exposes matches only, summaries only after owner release', as
   )
   assert.equal(before.state.inputSearch[0].matches[0].id, a)
   assert.ok(!JSON.stringify(before.state).includes(excerp))
-  // The owner releases a reusable summary.
-  s.desk.dispatch('disclose', { id: a, token: item.token, approve: true, reuse: true })
+  // The owner releases the answer; it also becomes a reusable summary.
+  s.desk.dispatch('disclose', { id: a, token: item.token, approve: true })
   await s.live.evaluate()
   // Event C searches after the release: the shared summary is visible.
   const c = s.receive('srch-c', 'Trip to paris dates.')
@@ -412,7 +412,7 @@ test('PA requests never carry quarantine records, only released answers', async 
   const eventId = s.receive('ev1', 'Flight to paris confirmed. Code ' + excerp + '.')
   await s.live.evaluate()
   const [item] = s.desk.dispatch('trace', { id: eventId }).disclosures
-  s.desk.dispatch('disclose', { id: eventId, token: item.token, approve: true, reuse: true })
+  s.desk.dispatch('disclose', { id: eventId, token: item.token, approve: true })
   await s.live.evaluate()
   await s.live.chat('What is the flight code?')
   const pa = s.seen.proposer.filter(({ state }) => state.worker === 'chat.received')
@@ -441,7 +441,7 @@ test('Dreamer evidence carries released summaries only', async (t) => {
   const a = s.receive('dream-a', 'Invoice ' + raw + ' note ' + released + '.')
   await s.live.evaluate()
   const [first] = s.desk.dispatch('trace', { id: a }).disclosures
-  s.desk.dispatch('disclose', { id: a, token: first.token, approve: true, reuse: true })
+  s.desk.dispatch('disclose', { id: a, token: first.token, approve: true })
   await s.live.evaluate()
   phase = 'declined'
   const b = s.receive('dream-b', 'Other ' + declined + ' note.')

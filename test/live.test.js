@@ -2394,38 +2394,37 @@ test('PA input search returns IDs and checked flight times, never raw mail or gu
   assert.doesNotMatch(JSON.stringify(turns), /secret/i)
 })
 
-test('PA input search pauses for text and only reuses summaries with separate consent', async (t) => {
-  for (const reuse of [false, true]) {
-    const turns = []
-    const { live, desk, add } = fixture(t, {
-      complete: async (c) => (c.provider === 'reader' ? 'Cup final on Tuesday' : 'football'),
-      proposerTurn: async (c, k, system, state) => {
-        if (state.worker !== 'chat.received') return finish()
-        turns.push(structuredClone(state))
-        if (!state.inputSearch.length)
-          return { name: 'search_inputs', args: { query: 'related to football', reason: 'Review events' } }
-        if (!state.history.length && state.input === 'Find games')
-          return {
-            name: 'ask',
-            args: { inputId: source, question: 'Summarise the game details.' }
-          }
-        return { name: 'reply', args: { message: 'Done', reason: 'Checked' } }
-      }
-    })
-    add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
-    add({ type: 'model', provider: 'reader', url: 'https://reader.test/v1', model: 'reader' })
-    const source = desk.app.receive({ id: 'a', from: 'secret@example.test', body: 'SECRET soccer' })
-    const id = await live.chat('Find games')
-    const [item] = desk.dispatch('trace', { id }).disclosures
-    assert.equal(item.inputId, source)
-    assert.doesNotMatch(JSON.stringify(turns), /Cup final|SECRET/)
-    desk.dispatch('disclose', { id, token: item.token, approve: true, reuse })
-    await live.evaluate()
-    assert.equal(turns.at(-1).history[0][0].answer, 'Cup final on Tuesday')
-    await live.chat('Search again')
-    assert.equal(turns.at(-1).inputSearch[0].matches[0].summary, reuse ? 'Cup final on Tuesday' : undefined)
-    assert.doesNotMatch(JSON.stringify(turns), /SECRET/)
-  }
+test('PA input search pauses for text and reuses the approved summary', async (t) => {
+  const turns = []
+  const { live, desk, add } = fixture(t, {
+    complete: async (c) => (c.provider === 'reader' ? 'Cup final on Tuesday' : 'football'),
+    proposerTurn: async (c, k, system, state) => {
+      if (state.worker !== 'chat.received') return finish()
+      turns.push(structuredClone(state))
+      if (!state.inputSearch.length)
+        return { name: 'search_inputs', args: { query: 'related to football', reason: 'Review events' } }
+      if (!state.history.length && state.input === 'Find games')
+        return {
+          name: 'ask',
+          args: { inputId: source, question: 'Summarise the game details.' }
+        }
+      return { name: 'reply', args: { message: 'Done', reason: 'Checked' } }
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  add({ type: 'model', provider: 'reader', url: 'https://reader.test/v1', model: 'reader' })
+  const source = desk.app.receive({ id: 'a', from: 'secret@example.test', body: 'SECRET soccer' })
+  const id = await live.chat('Find games')
+  const [item] = desk.dispatch('trace', { id }).disclosures
+  assert.equal(item.inputId, source)
+  assert.doesNotMatch(JSON.stringify(turns), /Cup final|SECRET/)
+  desk.dispatch('disclose', { id, token: item.token, approve: true })
+  await live.evaluate()
+  assert.equal(turns.at(-1).history[0][0].answer, 'Cup final on Tuesday')
+  await live.chat('Search again')
+  // Approval also registers the short answer as a reusable summary for this binding.
+  assert.equal(turns.at(-1).inputSearch[0].matches[0].summary, 'Cup final on Tuesday')
+  assert.doesNotMatch(JSON.stringify(turns), /SECRET/)
 })
 
 test('Dreamer and scheduled work search file changes and ask Jev by match ID', async (t) => {

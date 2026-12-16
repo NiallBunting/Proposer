@@ -189,7 +189,7 @@ export function disclosures(bus, id) {
   }))
 }
 
-export function disclose(bus, { id, token, approve, reuse = false }) {
+export function disclose(bus, { id, token, approve }) {
   bus.expireApprovals()
   bus.transaction(() => {
     const items = disclosures(bus, id)
@@ -202,8 +202,10 @@ export function disclose(bus, { id, token, approve, reuse = false }) {
       throw Error('Disclosure request changed. Reopen the input.')
     const history = JSON.parse(bus.one('SELECT history FROM interviews WHERE event=?', id).history)
     if (approve) history.at(-1)[item.index].answer = item.excerpt
+    // Approval is the owner's consent step: an eligible short answer also
+    // becomes a reusable summary for future searches of the same input.
     const reusableSummary =
-      approve && reuse === true && !!item.inputId && (item.type === 'summary' || item.canSummarize === true)
+      approve && !!item.inputId && (item.type === 'summary' || item.canSummarize === true)
     if (reusableSummary)
       bus.run('INSERT INTO shared_summaries VALUES(?,?,?,?)', item.inputId, id, item.round, item.index)
     const remaining = items.filter((x) => x !== item).map(({ token, ...rest }) => rest)

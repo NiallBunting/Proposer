@@ -192,7 +192,7 @@ do not retry. Failed answers remain Unknown. An interrupted reservation counts a
 the budget. Only the checked history reaches the next proposer turn.
 
 Pending text stays outside the transcript, ordinary trace and snapshot. Generated answers
-allow 4,000 characters. Owners can explicitly designate answers up to 500 characters as reusable summaries, excluding replies containing the sender alias. Full disclosures use the captured
+allow 4,000 characters. Approved answers up to 500 characters automatically become reusable summaries, excluding replies containing the sender alias. Full disclosures use the captured
 source length. The owner trace fetches them separately. Decisions bind the event, model
 configuration, round, question, position and exact answer. Approval adds only that text
 to unverified history. Declining removes it. Free-form tasks still require separate
@@ -253,9 +253,9 @@ Only full disclosure bypasses the reader model. Both Ask and Disclosure count to
 interview and pending decisions. After a decision the host resumes that event
 in its original role. Search results never authorize an output.
 
-Only explicit future sharing creates a `shared_summaries` reference to an approved
-answer. Search resolves the latest such reference for the same model binding.
-Expiry of either event removes the reference. A one-review approval, pending text,
-rejected answer or raw snippet never becomes a search result. The reader still
+Approving an eligible answer creates a `shared_summaries` reference. Search
+resolves the latest such reference for the same model binding. Expiry of either
+event removes the reference. Pending text, a declined answer or a raw snippet
+never becomes a search result. The reader still
 receives the source under the configured reader policy. Match membership can
 reveal whether a term occurs, so IDs are evidence and are not anonymous.

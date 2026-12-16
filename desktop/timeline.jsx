@@ -129,11 +129,6 @@ function Disclosure({ item, decide }) {
       <button className="primary" onClick={() => decide(item.token, true)}>
         Share {kind}
       </button>
-      {(item.type === 'summary' || item.canSummarize) && item.inputId && (
-        <button className="secondary" onClick={() => decide(item.token, true, true)}>
-          Share as a summary for future searches with these models
-        </button>
-      )}
     </div>
   )
 }
@@ -383,8 +378,8 @@ export function ProposerChat({ name, trace, close, app, decision, fileKey }) {
             trace={turn}
             fileKey={!turn.event.parent && fileKey}
             retry={() => app.run('retryReview', { id: turn.event.id }, null, setError)}
-            decide={(token, approve, reuse) =>
-              app.run('disclose', { id: turn.event.id, token, approve, reuse }, null, setError)
+            decide={(token, approve) =>
+              app.run('disclose', { id: turn.event.id, token, approve }, null, setError)
             }
           />
           {decision(turn.event.id)}
