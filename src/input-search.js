@@ -36,6 +36,21 @@ export function inputAllowed(row, connections, config, project) {
   )
 }
 
+// A review retains at most this many searches; the model sees the remainder.
+export const searchLimit = 3
+
+// Argument shape only; the retained-search count is checked where results live.
+export function searchRequestValid(args) {
+  return (
+    !!args &&
+    Object.keys(args).sort().join() === 'query,reason' &&
+    typeof args.query === 'string' &&
+    args.query.length <= 180 &&
+    !!args.query.trim() &&
+    !/[\x00-\x1f]/.test(args.query)
+  )
+}
+
 export function inputSearch(app, id, models, project) {
   const bus = app.bus
   const binding = digest(JSON.stringify(models))
@@ -61,15 +76,7 @@ export function inputSearch(app, id, models, project) {
     for (const inputId of new Set(ids())) lookup(inputId, connections, config)
   }
   function search(args) {
-    if (
-      results.length >= 3 ||
-      Object.keys(args).sort().join() !== 'query,reason' ||
-      typeof args.query !== 'string' ||
-      args.query.length > 180 ||
-      !args.query.trim() ||
-      /[\x00-\x1f]/.test(args.query)
-    )
-      throw Error('Invalid input search')
+    if (results.length >= searchLimit || !searchRequestValid(args)) throw Error('Invalid input search')
     const query = terms(args.query)
     const ranked = []
     const connections = app.files.connections(),

@@ -54,7 +54,7 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
         const request = JSON.parse(data)
         if (request.tools) {
           assert.equal(request.tool_choice, 'required')
-          assert.equal(request.parallel_tool_calls, request.messages[0].content === 'memory_note')
+          assert.equal(request.parallel_tool_calls, true)
           if (request.messages[0].content === 'no_action_needed') {
             assert.deepEqual(request.messages.pop(), { role: 'user', content: 'Include state.' })
             assert.doesNotMatch(JSON.stringify(request.messages), /Include state/)
@@ -74,7 +74,19 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
           const calls = {
             plain: [],
             multiple: [fn, fn],
-            memory_note: [fn, { ...fn, id: 'two', function: { ...fn.function, name: 'create_task' } }]
+            memory_note: [fn, { ...fn, id: 'two', function: { ...fn.function, name: 'create_task' } }],
+            batch: [
+              {
+                type: 'function',
+                id: 'one',
+                function: { name: 'memory_note', arguments: '{"reason":"Finished"}' }
+              },
+              {
+                type: 'function',
+                id: 'two',
+                function: { name: 'create_task', arguments: '{"reason":"Finished"}' }
+              }
+            ]
           }[fn.function.name] ?? [fn]
           return res.end(
             JSON.stringify({ choices: [{ message: { content: '{"next":"propose"}', tool_calls: calls } }] })
@@ -159,6 +171,11 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
     )
   assert.deepEqual(
     (await turn('memory_note')).map((call) => call.name),
+    ['memory_note', 'create_task']
+  )
+  // Parallel calls are available regardless of the proposal limit.
+  assert.deepEqual(
+    (await turn('batch')).map((call) => call.name),
     ['memory_note', 'create_task']
   )
   for (const bad of ['plain', 'multiple', 'email_send'])

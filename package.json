@@ -13,7 +13,8 @@
     "reader": "wat2wasm src/reader.wat -o src/reader.wasm",
     "mac": "npm run build && node scripts/mac.js",
     "smoke": "npm run build && node scripts/smoke.js",
-    "protocols": "node scripts/protocols.js"
+    "protocols": "node scripts/protocols.js",
+    "memory-eval": "node scripts/memory-eval.js"
   },
   "devDependencies": {
     "electron": "^45.7.0",

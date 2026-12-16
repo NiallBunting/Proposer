@@ -511,7 +511,7 @@ test('reader and Jev connections cannot acquire workspace or output tools', asyn
 
 test('invalid or duplicate batches never partially execute', async (t) => {
   let connId,
-    phase = 0
+    mode = 'duplicate'
   const call = () => ({
     name: 'files_create',
     args: { reason: 'Save it.', connection: connId, name: 'report.md', body: 'text' }
@@ -520,24 +520,25 @@ test('invalid or duplicate batches never partially execute', async (t) => {
     deliver: async () => {},
     proposerTurn: async (c, k, system, state) => {
       if (state.takenActions?.length) return finish()
-      phase++
-      if (phase === 1) return [call(), call()] // duplicate effects fail before dispatch
-      if (phase === 2) return [call(), { name: 'files_create', args: { ...call().args, body: undefined } }]
+      if (mode === 'duplicate') return [call(), call()] // identical calls fail validation
+      if (mode === 'rollback')
+        return [call(), { name: 'files_create', args: { ...call().args, body: undefined } }]
       return call()
     }
   })
   connId = s.add({ ...s.watch, 'files.create': 'allow' })
   const first = s.receive('ev1', 'First')
   await s.live.evaluate()
-  assert.equal(phase, 1)
   assert.equal(s.seen.deliver.length, 0)
   assert.equal(s.desk.app.pending().length, 0)
   assert.equal(stateOf(s.live, first), 'failed')
+  mode = 'rollback'
   const second = s.receive('ev2', 'Second')
   await s.live.evaluate()
   // A valid item staged beside an invalid one is rolled back with the batch.
   assert.equal(s.seen.deliver.length, 0)
   assert.equal(stateOf(s.live, second), 'failed')
+  mode = 'valid'
   const third = s.receive('ev3', 'Third')
   await s.live.evaluate()
   // Only the fully valid batch executes.

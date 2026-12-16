@@ -1,0 +1,536 @@
+// Batched tool-call regression tests: independent calls combine, at most one
+// approval-requiring operation is submitted per response, dependent references
+// are rejected, and every model response spends one turn of the budget.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { Desktop } from '../src/desktop.js'
+import { Live } from '../src/live.js'
+
+const codec = {
+  isEncryptionAvailable: () => true,
+  encryptString: (s) => Buffer.from(s),
+  decryptString: (b) => b.toString()
+}
+
+// Captures every outbound model call so tests can assert what was executed and
+// what the next turn saw. proposerTurn receives the fields the transport
+// serialises into the request.
+const setup = (t, adapters = {}, provider = 'reader') => {
+  const base = mkdtempSync(join(tmpdir(), 'batch-test-')),
+    home = join(base, 'data')
+  mkdirSync(home)
+  const desk = new Desktop(join(home, 'workspace'))
+  desk.dispatch('settings', { key: 'watcherDelay', value: 0, base: desk.snapshot().config })
+  const seen = { reader: [], jev: [], proposer: [], deliver: [] }
+  const api = {
+    complete: async (c, k, system, prompt) => {
+      seen.reader.push({ c, system, prompt })
+      return adapters.complete?.(c, k, system, prompt)
+    },
+    jevBatch: async (c, k, state, specs) => {
+      seen.jev.push({ c, state, specs })
+      return adapters.jevBatch?.(c, k, state, specs)
+    },
+    proposerTurn: async (c, k, system, state, tools) => {
+      seen.proposer.push({ c, system, state, tools: tools?.map((x) => x.function.name) })
+      return adapters.proposerTurn?.(c, k, system, state, tools)
+    },
+    deliver: async (c, secret, root, call, uid) => {
+      seen.deliver.push({ c, call, uid })
+      return adapters.deliver?.(c, secret, root, call, uid)
+    }
+  }
+  const live = new Live(desk.app, home, codec, api)
+  t.after(() => {
+    live.stop()
+    desk.app.bus.db.close()
+    rmSync(base, { recursive: true })
+  })
+  const add = (value, password) =>
+    live.configure({
+      base: live.snapshot().connectionBase,
+      value: {
+        name: 'Test',
+        description: 'Accounts payable',
+        project: '',
+        enabled: true,
+        interval: 60,
+        ...value
+      },
+      password
+    })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  add({ type: 'model', url: 'https://reader.test/v1', model: 'reader', provider })
+  const watch = { type: 'watcher', path: join(base, 'watch') }
+  const mail = { type: 'mail', host: 'example.test', port: 993, smtpPort: 465, user: 'me', mailbox: 'INBOX' }
+  const receive = (id, body) => {
+    const eventId = desk.app.receive({ id, from: 'private@example.test', body })
+    desk.app.drain()
+    return eventId
+  }
+  const set = (key, value) => desk.dispatch('settings', { key, value, base: desk.snapshot().config })
+  const stateOf = (id) => live.b.one('SELECT state FROM events WHERE id=?', id).state
+  return { base, home, desk, live, api, add, watch, mail, seen, receive, set, stateOf }
+}
+
+const safe = (prompt = 'How many?', min = 0, max = 10) => ({
+  name: 'safetype',
+  args: { reason: 'Count it.', questions: [{ type: 'integer', prompt, min, max }] }
+})
+const search = (query = 'paris') => ({ name: 'search_inputs', args: { query, reason: 'Find it.' } })
+const task = (title, reason = 'Needed.') => ({
+  name: 'create_task',
+  args: { project: '@memory', title, reason }
+})
+const note = (body) => ({ name: 'memory_note', args: { body, reason: 'Keep it.' } })
+const finish = () => ({ name: 'no_action_needed', args: { reason: 'Nothing actionable.' } })
+const guidanceOf = (state) => state.readerValidationError
+
+// ------------------------------------------------- non-blocking combinations
+
+test('a batch combines a search and a reader question without extra rounds', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system, prompt) => {
+      if (system.includes('dictionary word')) return 'invoice'
+      return '[4]'
+    },
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      return turns.length === 1 ? [search(), safe()] : finish()
+    }
+  })
+  const id = s.receive('ev1', 'Flight to paris confirmed.')
+  await s.live.evaluate()
+  // Both calls ran; one reader round was consumed and the results are attributed.
+  assert.equal(turns.length, 2)
+  // The host exposes turn and limit accounting on every turn.
+  assert.equal(turns[0].turnBudget, 32)
+  assert.equal(turns[0].turnsUsed, 0)
+  assert.equal(turns[0].turnsRemaining, 32)
+  assert.equal(turns[0].roundsLeft, 3)
+  assert.equal(turns[0].inspectionsLeft, 8)
+  assert.equal(turns[0].searchesLeft, 3)
+  assert.equal(turns[0].proposalLimit, 2)
+  assert.equal(turns[1].turnsUsed, 1)
+  assert.equal(turns[1].roundsLeft, 2)
+  assert.equal(turns[1].inputSearch.length, 1)
+  assert.deepEqual(
+    turns[1].history.map((batch) => batch.map((x) => x.answer)),
+    [[4]]
+  )
+  assert.equal(s.seen.reader.filter(({ c }) => c.provider === 'reader').length, 2)
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+test('each reader call in a batch consumes its own round', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1) return [safe('First?'), safe('Second?')]
+      return [safe('Third?'), safe('Fourth?')]
+    }
+  })
+  const id = s.receive('ev1', 'Flight to paris confirmed.')
+  await s.live.evaluate()
+  // Two rounds in the first batch; the next two-call batch would overflow the last round.
+  assert.equal(turns.length, 3)
+  assert.equal(turns[1].roundsLeft, 1)
+  assert.match(guidanceOf(turns[2]), /more reader rounds than remain/)
+  assert.equal(s.stateOf(id), 'failed')
+})
+
+test('systemone and safetype batch together on a Jev reader', async (t) => {
+  const turns = []
+  const s = setup(
+    t,
+    {
+      complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+      jevBatch: async (c, k, state) => ({ q0: { choice: 'USD' } }),
+      proposerTurn: async (c, k, system, state) => {
+        turns.push(state)
+        return turns.length === 1
+          ? [
+              {
+                name: 'systemone',
+                args: {
+                  reason: 'Currency?',
+                  state: 'Accounts context',
+                  questions: [{ type: 'choice', prompt: 'Currency?', options: ['USD', 'GBP'] }]
+                }
+              },
+              safe('How many?')
+            ]
+          : finish()
+      }
+    },
+    'reader-jev'
+  )
+  const id = s.receive('ev1', 'Invoice due.')
+  await s.live.evaluate()
+  assert.equal(s.seen.jev.length, 1)
+  assert.deepEqual(
+    turns[1].history.map((batch) => batch.map((x) => x.answer)),
+    [['USD'], [4]]
+  )
+  assert.equal(turns[1].roundsLeft, 1)
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+test('allowed inspections batch and attribute their results', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1)
+        return [
+          { name: 'read', args: { project: '@memory', path: 'USER.md', reason: 'Check' } },
+          { name: 'ls', args: { project: '@memory', path: '.', reason: 'Check' } }
+        ]
+      return finish()
+    }
+  })
+  s.set('workspaceRead', 'allow')
+  s.set('workspaceLs', 'allow')
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  assert.equal(turns.length, 2)
+  assert.deepEqual(
+    turns[1].workspaceResults.map((r) => r.name),
+    ['read', 'ls']
+  )
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+// -------------------------------------------------- mixed approval policies
+
+test('an allowed output executes beside one approval-requiring proposal', async (t) => {
+  let connId
+  const turns = []
+  const s = setup(t, {
+    deliver: async () => {},
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (state.takenActions?.length) return finish()
+      return [
+        {
+          name: 'files_create',
+          args: { connection: connId, name: 'report.md', body: 'text', reason: 'Save it.' }
+        },
+        task('Collect order 42')
+      ]
+    }
+  })
+  connId = s.add({ ...s.watch, 'files.create': 'allow' })
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  // The Allow output delivered without a decision; the Ask task waits.
+  assert.equal(s.seen.deliver.length, 1)
+  const [op] = s.desk.app.pending()
+  assert.equal(op.call.tool, 'projects.create_task')
+  assert.deepEqual(
+    turns[1].takenActions.map((a) => a.outcome),
+    // Internal asks are staged as recorded operations; only the journal holds them.
+    ['Delivered', 'Recorded']
+  )
+  assert.equal(s.live.b.trace(id).event.state, 'done')
+})
+
+test('an Ask inspection pauses after the non-blocking calls ran', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (state.workspaceResults?.length) return finish()
+      return [
+        safe('How many?'),
+        { name: 'read', args: { project: '@memory', path: 'USER.md', reason: 'Check' } }
+      ]
+    }
+  })
+  // The inspection is the batch's single approval-requiring call.
+  s.set('workspaceRead', 'ask')
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  const [op] = s.desk.app.pending()
+  assert.equal(op.actor, 'inspection')
+  assert.equal(turns.length, 1)
+  // The reader round completed before the pause and survives the resume.
+  await s.live.decision(op.token, true)
+  await s.live.evaluate()
+  assert.equal(turns.length, 2)
+  assert.deepEqual(
+    turns[1].workspaceResults.map((r) => r.name),
+    ['read']
+  )
+  assert.deepEqual(
+    turns[1].history.map((batch) => batch.map((x) => x.answer)),
+    [[4]]
+  )
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+test('an approval pending rejects further approval-requiring batches', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1) return task('Collect order 42')
+      if (turns.length === 2) return [task('Email the supplier', 'Second.'), safe('How many?')]
+      if (turns.length === 3) return safe('How many?')
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  // Turn two stacked a second approval on the pending one: rejected whole.
+  assert.match(guidanceOf(turns[2]), /approval is already pending/)
+  assert.equal(s.desk.app.pending().length, 1)
+  // The non-blocking retry ran and the review finished.
+  assert.deepEqual(
+    turns[3].history.map((batch) => batch.map((x) => x.answer)),
+    [[4]]
+  )
+  assert.equal(s.stateOf(id), 'done')
+})
+
+test('dependent references to unreturned input IDs are rejected', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1)
+        return [search(), { name: 'ask', args: { question: 'Details?', inputId: 12345 } }]
+      if (turns.length === 2) return search()
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Flight to paris confirmed.')
+  await s.live.evaluate()
+  assert.match(guidanceOf(turns[1]), /not yet returned|later turns/)
+  // The dependent call belongs in a later turn: the search ran alone.
+  assert.equal(turns[2].inputSearch.length, 1)
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+// ---------------------------------------------------------- invalid batches
+
+test('terminal calls are never combined with other calls', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      return turns.length === 1 ? [finish(), task('Collect order 42')] : finish()
+    }
+  })
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  assert.match(guidanceOf(turns[1]), /end the response by themselves/)
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+test('identical, unknown and reason-less calls are rejected before dispatch', async (t) => {
+  for (const [batch, guidance] of [
+    [[safe('How many?'), safe('How many?')], /identical call/],
+    [[{ name: 'bogus', args: { reason: 'x' } }, safe()], /offered functions/],
+    [
+      [
+        {
+          name: 'safetype',
+          args: { questions: [{ type: 'integer', prompt: 'How many?', min: 0, max: 10 }] }
+        },
+        safe()
+      ],
+      /short reason/
+    ]
+  ]) {
+    const turns = []
+    const s = setup(t, {
+      complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+      proposerTurn: async (c, k, system, state) => (turns.push(state), turns.length === 1 ? batch : finish())
+    })
+    const id = s.receive('ev1', 'Flight confirmed.')
+    await s.live.evaluate()
+    assert.match(guidanceOf(turns[1]), guidance)
+    assert.equal(s.stateOf(id), 'no_action_needed')
+  }
+})
+
+test('the proposal limit counts proposals, not information-gathering calls', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1)
+        return [
+          task('Collect order 42'),
+          task('Email the supplier'),
+          task('Book the courier'),
+          safe('How many?')
+        ]
+      return finish()
+    }
+  })
+  s.set('projects.create_task', 'allow')
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  // Three proposals exceed the default limit of two; the reader call cannot rescue the batch.
+  assert.match(guidanceOf(turns[1]), /proposal limit/)
+  assert.equal(s.live.app.files.tasks().length, 0)
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+// ------------------------------------------------------------ turn budgets
+
+test('every response spends one turn of the budget', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1) return [safe('First?'), safe('Second?')]
+      if (turns.length === 2) return safe('Third?')
+      return finish()
+    }
+  })
+  s.set('toolBudget', 2)
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  // The two-call batch spent one turn; the single call spent the second. The next response stops.
+  assert.equal(turns.length, 2)
+  assert.equal(turns[0].turnsUsed, 0)
+  assert.equal(turns[0].turnsRemaining, 2)
+  assert.equal(turns[1].turnsUsed, 1)
+  assert.equal(turns[1].turnsRemaining, 1)
+  // The batch's two reader rounds are already spent.
+  assert.equal(turns[1].roundsLeft, 1)
+  const steps = s.live.b.trace(id).steps
+  assert.ok(steps.some((step) => /Stopped: turn budget of 2 reached/.test(step.outcome ?? '')))
+  assert.equal(s.stateOf(id), 'done')
+})
+
+test('a rejected response still spends its turn', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      return [task('Collect order 42'), task('Email the supplier')]
+    }
+  })
+  s.set('toolBudget', 2)
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  // The rejected response spent turn one; the correction spent turn two, then the review failed.
+  assert.equal(turns.length, 2)
+  assert.equal(turns[1].turnsUsed, 1)
+  const steps = s.live.b.trace(id).steps
+  assert.ok(steps.some((step) => /At most one approval-requiring operation/.test(step.outcome ?? '')))
+  assert.ok(steps.some((step) => /Review failed/.test(step.outcome ?? '')))
+  assert.equal(s.stateOf(id), 'failed')
+})
+
+test('inspection batches respect the inspection limit', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1)
+        return Array.from({ length: 9 }, (_, i) => ({
+          name: 'read',
+          args: { project: '@memory', path: 'file' + i + '.md', reason: 'Check' }
+        }))
+      if (turns.length === 2)
+        return { name: 'read', args: { project: '@memory', path: 'USER.md', reason: 'Check' } }
+      return finish()
+    }
+  })
+  s.set('workspaceRead', 'allow')
+  const id = s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  assert.match(guidanceOf(turns[1]), /more workspace inspections than remain/)
+  // The corrected single inspection ran within the limit.
+  assert.equal(turns[2].workspaceResults.length, 1)
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+// ------------------------------------------------------- chat and workers
+
+test('PA chat batches independent calls and keeps one proposal', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (state.worker === 'chat.received')
+        return state.workspaceResults?.length
+          ? [task('Collect order 42'), task('Email the supplier')]
+          : [
+              { name: 'search_inputs', args: { query: 'paris', reason: 'Find it.' } },
+              { name: 'read', args: { project: '@memory', path: 'USER.md', reason: 'Check' } }
+            ]
+      return finish()
+    }
+  })
+  s.set('workspaceRead', 'allow')
+  s.receive('ev1', 'Flight to paris confirmed.')
+  await s.live.evaluate()
+  await s.live.chat('Check the workspace')
+  // The information batch ran together; the two-proposal batch exceeded the chat limit of one.
+  const chatTurns = turns.filter((state) => state.worker === 'chat.received')
+  assert.equal(chatTurns.length, 3)
+  assert.equal(chatTurns[1].workspaceResults.length, 1)
+  assert.equal(chatTurns[1].inputSearch.length, 1)
+  assert.match(guidanceOf(chatTurns[2]), /proposal limit/)
+})
+
+test('scheduled workers batch information calls without readers', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (state.workspaceResults?.length)
+        return { name: 'reply', args: { message: 'Done.', reason: 'Finished.' } }
+      return [
+        { name: 'read', args: { project: '@memory', path: 'USER.md', reason: 'Check' } },
+        { name: 'ls', args: { project: '@memory', path: '.', reason: 'Check' } }
+      ]
+    }
+  })
+  s.set('workspaceRead', 'allow')
+  s.set('workspaceLs', 'allow')
+  s.desk.dispatch('job', {
+    title: 'Check',
+    time: '09:00',
+    date: '2027-01-01',
+    repeat: 'once',
+    timeZone: 'UTC',
+    enabled: true,
+    target: '@memory',
+    base: s.desk.snapshot().jobBase
+  })
+  s.desk.schedule(new Date('2027-01-01T09:00:00Z'))
+  await s.live.evaluate()
+  const workerTurns = turns.filter((state) => state.worker === 'task.due')
+  assert.equal(workerTurns.length, 2)
+  assert.deepEqual(
+    workerTurns.at(-1).workspaceResults.map((r) => r.name),
+    ['read', 'ls']
+  )
+  // Workers never receive reader tools.
+  const offered = s.seen.proposer.at(-1).tools
+  for (const name of ['ask', 'safetype', 'systemone', 'disclosure']) assert.ok(!offered.includes(name), name)
+})

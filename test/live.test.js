@@ -2658,7 +2658,7 @@ test('chat corrects one malformed tool response without replaying private output
   assert.doesNotMatch(JSON.stringify(steps), /PRIVATE/)
 })
 
-test('an incoming review corrects one simultaneous tool response with specific feedback', async (t) => {
+test('an incoming review corrects one rejected tool response with specific feedback', async (t) => {
   const turns = []
   const { live, id } = agentSetup(t, {
     proposerTurn: async (c, k, system, state) => {
@@ -2675,15 +2675,16 @@ test('an incoming review corrects one simultaneous tool response with specific f
   })
   await live.evaluate()
   assert.equal(turns.length, 2)
-  assert.match(turns[1].readerValidationError, /You called search_inputs and ask together/)
+  assert.match(turns[1].readerValidationError, /Use offered functions with valid arguments/)
   assert.match(turns[1].readerValidationError, /Submit one corrected call\./)
   assert.equal(live.b.trace(id).event.state, 'no_action_needed')
   assert.doesNotMatch(JSON.stringify(live.b.trace(id)), /SECRETQUERY|SECRETQUESTION/)
 })
 
-test('a mixed evidence batch is corrected before dispatch', async (t) => {
+test('a mixed batch gathers and asks in one response', async (t) => {
   const turns = []
-  const { live, id } = agentSetup(t, {
+  const { live, desk, id } = agentSetup(t, {
+    complete: async (c, k, system, prompt) => (c.provider === 'reader' ? 'Fuel context noted' : 'review'),
     proposerTurn: async (c, k, system, state) => {
       turns.push(structuredClone(state))
       if (turns.length === 1)
@@ -2691,25 +2692,37 @@ test('a mixed evidence batch is corrected before dispatch', async (t) => {
           { name: 'search_inputs', args: { query: 'fuel', reason: 'Find context' } },
           { name: 'ask', args: { question: 'What about fuel?' } }
         ]
-      if (turns.length === 2)
-        return { name: 'search_inputs', args: { query: 'fuel', reason: 'Find context' } }
       return { name: 'no_action_needed', args: { reason: 'Nothing actionable.' } }
     }
   })
   await live.evaluate()
-  assert.equal(turns.length, 3)
-  assert.match(turns[1].readerValidationError, /You called search_inputs and ask together/)
+  // The search ran and the answer is held for the owner; nothing leaked meanwhile.
+  assert.equal(live.b.trace(id).event.state, 'disclosure')
+  const [item] = desk.dispatch('trace', { id }).disclosures
+  assert.equal(item.excerpt, 'Fuel context noted')
+  desk.dispatch('disclose', { id, token: item.token, approve: false })
+  await live.evaluate()
+  assert.equal(turns.length, 2)
+  assert.equal(turns[1].inputSearch.length, 1)
+  assert.equal(turns[1].readerValidationError, undefined)
+  assert.deepEqual(
+    turns[1].history.map((batch) => batch.map((x) => x.answer)),
+    [['Unknown']]
+  )
   assert.equal(live.b.trace(id).event.state, 'no_action_needed')
 })
 
-test('repeated simultaneous calls fail closed after the single correction allowance', async (t) => {
+test('repeated invalid batches fail closed after the single correction allowance', async (t) => {
   let attempts = 0
   const { live, id } = agentSetup(t, {
     proposerTurn: async () => {
       attempts++
       return [
-        { name: 'search_inputs', args: { query: 'fuel', reason: 'Find context' } },
-        { name: 'ask', args: { question: 'What about fuel?' } }
+        { name: 'memory_note', args: { body: 'Order 42', reason: 'Track' } },
+        {
+          name: 'create_task',
+          args: { project: '@memory', title: 'Review invoice request', reason: 'Payment' }
+        }
       ]
     }
   })
@@ -2717,7 +2730,7 @@ test('repeated simultaneous calls fail closed after the single correction allowa
   assert.equal(attempts, 2)
   assert.equal(live.b.trace(id).event.state, 'failed')
   const steps = live.b.trace(id).steps
-  assert.ok(steps.some((step) => /You called search_inputs and ask together/.test(step.outcome ?? '')))
+  assert.ok(steps.some((step) => /At most one approval-requiring operation/.test(step.outcome ?? '')))
 })
 
 test('a review continues after actions until it finishes', async (t) => {
@@ -2854,7 +2867,7 @@ test('a resumed review sees the pending approval and holds a duplicate', async (
   assert.equal(desk.app.pending().length, 1)
 })
 
-test('a tool budget stops the review', async (t) => {
+test('a turn budget stops the review', async (t) => {
   const turns = []
   const { live, desk, id } = agentSetup(t, {
     proposerTurn: async (c, k, system, state) => {
@@ -2865,7 +2878,7 @@ test('a tool budget stops the review', async (t) => {
   desk.dispatch('settings', { key: 'toolBudget', value: 3, base: desk.snapshot().config })
   await live.evaluate()
   assert.equal(turns.length, 3)
-  assert.ok(live.b.trace(id).steps.some((step) => /tool budget of 3 reached/.test(step.outcome ?? '')))
+  assert.ok(live.b.trace(id).steps.some((step) => /turn budget of 3 reached/.test(step.outcome ?? '')))
   assert.deepEqual(desk.app.pending(), [])
 })
 
@@ -3151,11 +3164,11 @@ test('invalid proposal pairs leave no pending operations', async (t) => {
   }
 })
 
-test('two approval-requiring actions in one response are held; a single one proceeds', async (t) => {
+test('two approval-requiring actions are rejected; a single one proceeds', async (t) => {
   const { live, desk } = agentSetup(t, {
     proposerTurn: async (c, k, system, state) => {
       if (state.takenActions?.length) return finish()
-      if (state.ownerNotice)
+      if (state.readerValidationError)
         return { name: 'memory_note', args: { body: 'Order 42', reason: 'Keep reference.' } }
       return [
         { name: 'memory_note', args: { body: 'Order 42', reason: 'Keep reference.' } },

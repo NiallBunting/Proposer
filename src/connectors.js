@@ -164,13 +164,24 @@ export async function proposerTurn(
   c,
   key,
   system,
-  { history, calls, markdown, input, readerValidationError, ownerNotice, proposalLimit = 1, ...context },
+  {
+    history,
+    calls,
+    markdown,
+    input,
+    readerValidationError,
+    ownerNotice,
+    proposalLimit = 1,
+    turnBudget = 32,
+    ...context
+  },
   tools,
   stats
 ) {
   const started = Date.now()
   if ((c.provider ?? 'regular') !== 'regular') throw Error('Expected a regular proposer')
   context.proposalLimit = proposalLimit
+  context.turnBudget = turnBudget
   const documents = Object.entries(markdown).map(([name, body]) => '## ' + name + '\n' + body)
   const prompt = [...documents, '## New input', input, JSON.stringify(context)].join('\n\n')
   const messages = [
@@ -205,7 +216,8 @@ export async function proposerTurn(
     messages,
     tools,
     tool_choice: 'required',
-    parallel_tool_calls: proposalLimit > 1,
+    // Independent calls may be batched regardless of the proposal limit.
+    parallel_tool_calls: true,
     stream: false
   })
   const choice = response?.choices?.[0]
@@ -219,7 +231,7 @@ export async function proposerTurn(
     message?.function_call != null ||
     !Array.isArray(list) ||
     !list.length ||
-    list.length > proposalLimit ||
+    list.length > turnBudget ||
     list.some(
       ({ type, function: fn } = {}) =>
         type !== 'function' ||
@@ -229,7 +241,7 @@ export async function proposerTurn(
     )
   )
     throw Object.assign(
-      Error(proposalLimit > 1 ? 'Invalid proposal' : 'Expected one offered proposer tool'),
+      Error(list.length > turnBudget ? 'Invalid proposal' : 'Expected one offered proposer tool'),
       {
         reviewCalls: (Array.isArray(list) ? list.map((c) => c?.function) : [message?.function_call])
           .filter(Boolean)

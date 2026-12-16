@@ -142,7 +142,7 @@ through both sides of the boundary.
 
 ## Event conversations
 
-Input triage accepts a [bounded group of proposals](docs/dev/input-flow.md) from a single model response. The prompt describes goals and leaves tool selection to the assistant. Linked child events preserve one operation per event and independent approval decisions. A single journal transaction keeps malformed batches from leaving partial requests. Reader calls remain sequential so the proposer can use checked answers before choosing an action.
+Input triage accepts [batched model responses](docs/dev/input-flow.md): independent information-gathering calls run together, validated whole against current policy before any dispatch, with at most one approval-requiring operation per response. The non-blocking calls execute before that operation, which can pause the review; dependent references to not-yet-returned IDs are rejected. The prompt describes goals and leaves tool selection to the assistant. Linked child events preserve one operation per event and independent approval decisions. A single journal transaction keeps malformed batches from leaving partial requests. Reader calls remain sequential and each consumes a round, so the proposer can use checked answers before choosing an action.
 
 PA chat uses the Proposer function-call loop so tool permissions, reader validation and inspection approvals have a single implementation. A chat starts without an input, so [search](docs/dev/input-flow.md#searching-retained-inputs) must supply a checked ID before a reader call. Chat uses `reply` in place of silent triage completion and keeps its own thread history and approval identity. Native tool calls require a function-capable model and return timing and usage after the response completes.
 

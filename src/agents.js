@@ -4,7 +4,8 @@ import { senderAlias, visibleSender } from './contacts.js'
 import { validateInspection } from './workspace-tools.js'
 import { memoryNote } from './mail.js'
 import { validate, vocabulary } from './guard.js'
-import { digest, flightConfirmationTask } from './policy.js'
+import { searchLimit, searchRequestValid } from './input-search.js'
+import { decide, digest, flightConfirmationTask } from './policy.js'
 import {
   inspections,
   actionTools,
@@ -19,6 +20,8 @@ import {
 
 export const budget = 3
 export const textLimit = 8000
+// Workspace inspections and retained searches have their own per-run ceilings.
+const inspectionLimit = 8
 const generic = new Set([
   'file',
   'document',
@@ -300,7 +303,7 @@ export async function runAgents({
   const calls = history.map((_, i) => steps.find((s) => s.decision === 'ask' && s.round === i + 1)?.toolCall)
   const workspaceResults = []
   let readCount = steps.filter((s) => s.workspaceRead).length
-  const toolBudget = actions.options.toolBudget
+  const turnBudget = actions.options.toolBudget
   let toolTurns = 0
   // Actions recorded this run. The model sees them so it can adapt and not repeat itself.
   const takenActions = []
@@ -474,6 +477,231 @@ export async function runAgents({
       throw Error('Invalid memory note')
     return memoryNote(worker ? { source: meta.worker, name: meta.name || meta.job?.id } : meta, args.body)
   }
+  // Classify a batched response under current host policy. Returns host-authored
+  // guidance when the whole response must be rejected, otherwise an ordered plan.
+  function batchPlan(calls, offered, pending) {
+    const reject = (guidance) => ({ guidance })
+    if (calls.some(({ name }) => terminalOnly.has(name)))
+      return reject(
+        'reply and no_action_needed end the response by themselves; never combine them with other calls.'
+      )
+    for (let i = 0; i < calls.length; i++)
+      for (let j = i + 1; j < calls.length; j++)
+        if (isDeepStrictEqual(calls[i], calls[j]))
+          return reject('Do not repeat an identical call within one response.')
+    // A call may only reference IDs a previous response already returned.
+    if (
+      calls.some(({ name }) => name === 'search_inputs') &&
+      calls.some(({ args }) => Object.hasOwn(args ?? {}, 'inputId'))
+    )
+      return reject(
+        'Do not reference input IDs that a call in this same response has not returned yet. Dependent calls belong in later turns.'
+      )
+    const plans = []
+    const effects = []
+    let readerCalls = 0
+    let inspectionCalls = 0
+    let searchCalls = 0
+    let proposalCalls = 0
+    let blocking = 0
+    for (const item of calls) {
+      const { name, args } = item
+      const reason = name === 'ask' ? 'Ask the reader for a specific answer.' : args?.reason
+      if (!offered.some((t) => t.function.name === name) || !bounded(reason, 280))
+        return reject('Use offered functions with valid arguments and a short reason.')
+      if (name === 'search_inputs') {
+        if (!searchRequestValid(args)) return reject('Invalid input search request.')
+        searchCalls++
+        plans.push({ kind: 'search', call: item })
+        continue
+      }
+      if (Object.hasOwn(readerTools, name)) {
+        readerCalls++
+        try {
+          plans.push({
+            kind: 'reader',
+            call: item,
+            blocking: name === 'ask' || name === 'disclosure',
+            prep: readerPrep({ name, args, text, fields, jev: !!readers.jev, search })
+          })
+        } catch (error) {
+          return reject(
+            name +
+              ' rejected. ' +
+              (error instanceof ReaderBatchError ? error.guidance : 'Invalid reader request.')
+          )
+        }
+        if (plans.at(-1).blocking) blocking++
+        continue
+      }
+      if (inspect.includes(name)) {
+        let policy
+        try {
+          policy = validateInspection(
+            actions.options,
+            actions.extras.length ? [...projects, '@extra'] : projects,
+            name,
+            args
+          )
+        } catch {
+          return reject('Unavailable workspace inspection.')
+        }
+        inspectionCalls++
+        plans.push({ kind: 'inspect', call: item, policy })
+        if (policy === 'ask') blocking++
+        continue
+      }
+      let proposal
+      try {
+        proposal = checkedProposal(item)
+      } catch {
+        return reject('Invalid proposal.')
+      }
+      if (!proposal) return reject('Invalid proposal.')
+      const effect = name === 'memory_note' ? args.body : [proposal.connection, proposal.call]
+      if (effects.some((previous) => isDeepStrictEqual(previous, effect)) || repeated(effect))
+        return reject('Invalid proposal.')
+      const output = proposal.connection
+        ? actions.connections.find(
+            (c) => c.tool === proposal.call.tool && c.connection === proposal.connection
+          )
+        : null
+      // Actual host policy decides approval, not the tool name.
+      const policy = proposal.connection
+        ? output?.mode === 'allow'
+          ? 'allow'
+          : 'ask'
+        : decide(actions.options, actor, proposal.call, meta.worker)
+      if (policy === 'off') return reject('Invalid proposal.')
+      effects.push(effect)
+      proposalCalls++
+      plans.push({ kind: 'proposal', call: item, proposal, effect, policy })
+      if (policy === 'ask') blocking++
+    }
+    if (readerCalls + history.length > budget)
+      return reject(
+        'The response needs more reader rounds than remain. Split the reader questions across turns.'
+      )
+    if (readCount + inspectionCalls > inspectionLimit)
+      return reject('The response needs more workspace inspections than remain.')
+    if (searchCalls + search.results.length > searchLimit)
+      return reject('The retained input search limit is reached.')
+    const limit = worker || chatTurn ? 1 : actions.options.proposalLimit
+    if (proposalCalls > limit) return reject('The number of proposals is outside the allowed proposal limit.')
+    if (blocking > 1)
+      return reject(
+        'At most one approval-requiring operation may be submitted per response. Keep one such call or finish.'
+      )
+    if (blocking && pending.length)
+      return reject(
+        'An approval is already pending for this input. Do not queue further approval-requiring calls; gather permitted evidence or finish.'
+      )
+    return { plans }
+  }
+  // Runs one classified batch. Independent, non-blocking work executes first;
+  // approval-requiring calls run last, because they can pause the review.
+  async function dispatchBatch(plans) {
+    let acted = false
+    const decisionFor = (call) => ({
+      actor,
+      agent: chat.name,
+      reason: call.name === 'ask' ? 'Ask the reader for a specific answer.' : call.args?.reason,
+      toolCall: call
+    })
+    const readerRound = async (entry) => {
+      const answered = await askBatch({
+        api,
+        vault,
+        bus,
+        id,
+        models,
+        history,
+        decision: decisionFor(entry.call),
+        eligible,
+        search,
+        text: entry.prep.text,
+        fields: entry.prep.fields,
+        originalId
+      })
+      if (answered) calls.push(entry.call)
+      return answered
+    }
+    // 1. Local searches return immediately.
+    for (const entry of plans) if (entry.kind === 'search') search.search(entry.call.args)
+    // 2. Structured reader batches cross only through validated answers.
+    for (const entry of plans)
+      if (entry.kind === 'reader' && !entry.blocking && !(await readerRound(entry))) return 'paused'
+    // 3. Allowed workspace inspections run on the spot.
+    for (const entry of plans)
+      if (entry.kind === 'inspect' && entry.policy === 'allow') {
+        readCount++
+        const step = {
+          ...decisionFor(entry.call),
+          workspaceRead: true,
+          outcome: 'Requested ' + entry.call.name,
+          policy: entry.policy
+        }
+        log(step)
+        await inspectOnce(entry.call.name, entry.call.args)
+      }
+    // 4. Proposals stage as one batch; Allow executes once it commits.
+    const staged = plans.filter((entry) => entry.kind === 'proposal')
+    if (staged.length) {
+      acted = true
+      const submitted = await actions.submit(staged.map((entry) => entry.proposal))
+      if (submitted === 'held')
+        ownerNotice =
+          'This response contains more than one approval-requiring action, or an approval is already pending. At most one approval may be pending per input. Keep a single action or finish.'
+      else {
+        takenEffects.push(...staged.map((entry) => entry.effect))
+        staged.forEach(({ proposal }, i) => {
+          const { call, connection } = proposal
+          takenActions.push({
+            tool: call.tool,
+            outcome: !connection
+              ? 'Recorded'
+              : submitted[i]?.policy === 'allow'
+                ? delivery(submitted[i].result)
+                : 'Requested owner approval'
+          })
+        })
+      }
+    }
+    // 5. An Ask answer pauses the review on its owner decision.
+    for (const entry of plans)
+      if (entry.kind === 'reader' && entry.blocking && !(await readerRound(entry))) return 'paused'
+    // 6. An Ask inspection pauses the review for the owner decision.
+    for (const entry of plans)
+      if (entry.kind === 'inspect' && entry.policy === 'ask') {
+        const { name, args } = entry.call
+        readCount++
+        const step = {
+          ...decisionFor(entry.call),
+          workspaceRead: true,
+          outcome: 'Requested ' + name,
+          policy: entry.policy
+        }
+        const plan = JSON.stringify({
+          event: id,
+          inspection: true,
+          call: { tool: name, ...args },
+          sequence: readCount,
+          sandbox: actions.options.sandbox,
+          binding: actions.binding,
+          destination:
+            (actions.options.sandbox ? 'Sandbox' : 'Host access') + ' · ' + args.project + ' → ' + chat.name
+        })
+        const token = digest(plan)
+        bus.transaction(() => {
+          log(step)
+          bus.run("INSERT INTO operations VALUES(?,?,'inspection',?,'pending',0)", token, id, plan)
+          bus.run("UPDATE events SET state='done' WHERE id=?", id)
+          log({ state: 'pending', token })
+        })
+        return 'paused'
+      }
+    return acted
+  }
   let correctionUsed = false
   let readerValidationError
   function correct(guidance) {
@@ -483,29 +711,12 @@ export async function runAgents({
     log({ actor, outcome: readerValidationError })
     return true
   }
-  const singleOnly = new Set([
-    ...Object.keys(readerTools),
-    ...Object.keys(inspections),
-    'search_inputs',
-    'reply',
-    'no_action_needed'
-  ])
-  // Specific feedback for simultaneous calls. Names only, never model-authored arguments.
-  function together(names) {
-    const unique = [...new Set(names)]
-    const list =
-      unique.length > 1
-        ? unique.slice(0, -1).join(', ') + ' and ' + unique.at(-1)
-        : (unique[0] ?? 'several tools')
-    return (
-      'You called ' +
-      list +
-      ' together. Information-gathering tools must be called individually. Choose one now, wait for its result, then decide what to do next.'
-    )
-  }
+  // Terminal calls end the response by themselves and are never batched.
+  const terminalOnly = new Set(['reply', 'no_action_needed'])
+  const inspect = Object.keys(inspections)
   while (eligible()) {
-    if (toolTurns >= toolBudget) {
-      log({ actor, outcome: 'Stopped: tool budget of ' + toolBudget + ' reached.' })
+    if (toolTurns >= turnBudget) {
+      log({ actor, outcome: 'Stopped: turn budget of ' + turnBudget + ' reached.' })
       return takenActions.length
     }
     search.check()
@@ -531,7 +742,12 @@ export async function runAgents({
     const state = {
       ...actions.context,
       proposalLimit: worker || chatTurn ? 1 : actions.options.proposalLimit,
-      toolBudget,
+      // Host-calculated accounting for the model's turn planning.
+      turnBudget,
+      turnsUsed: toolTurns,
+      turnsRemaining: turnBudget - toolTurns,
+      inspectionsLeft: inspectionLimit - readCount,
+      searchesLeft: searchLimit - search.results.length,
       ...(takenActions.length && { takenActions }),
       ...(priorProposals.length && { priorProposals }),
       ...(approvalPending.length && { approvalPending }),
@@ -560,8 +776,7 @@ export async function runAgents({
       task,
       jev: !!readers.jev
     })
-    const canInspect = readCount < 8
-    const inspect = Object.keys(inspections)
+    const canInspect = readCount < inspectionLimit
     available.push(
       ...actionTools({ projects, ...actions }).filter((t) => canInspect || !inspect.includes(t.function.name))
     )
@@ -606,65 +821,28 @@ export async function runAgents({
         return request()
       })
     } catch (error) {
-      if (error.reviewCalls) {
-        // Echo offered tool names only; a model-invented name is never safe to repeat.
-        const offered = new Set(tools.map((t) => t.function.name))
-        const names = error.reviewCalls.map((c) => c?.name).filter((n) => offered.has(n))
-        const guidance =
-          names.length > 1 ? together(names) : 'Use exactly one offered function with valid arguments.'
-        if (correct(guidance)) continue
-      }
+      // Never echo model-authored content; guidance is host-authored.
+      if (error.reviewCalls && correct('Use offered functions with valid arguments.')) continue
       throw error
     }
     if (!eligible()) return takenActions.length
     search.check()
     readerValidationError = undefined
-    toolTurns++
     actions.trackCall?.(toolCall)
+    // Every model response spends one turn, however many calls it contains.
+    toolTurns += 1
+    // A one-element batch is an ordinary single call.
+    if (Array.isArray(toolCall) && toolCall.length === 1) toolCall = toolCall[0]
     if (Array.isArray(toolCall)) {
-      // Reject the entire batch before dispatch. Only independent proposals can be grouped.
-      const standalone = toolCall.find(({ name }) => singleOnly.has(name))
-      if (standalone || toolCall.length < 2 || toolCall.length > state.proposalLimit) {
-        const guidance = standalone
-          ? together(toolCall.map(({ name }) => name))
-          : 'The number of calls is outside the allowed proposal limit.'
-        if (correct(guidance)) continue
+      // Validate the entire response against current policy before any dispatch.
+      const plan = batchPlan(toolCall, tools, approvalPending)
+      if (plan.guidance) {
+        if (correct(plan.guidance)) continue
         throw Error('Invalid proposal')
       }
-      const seen = []
-      const effects = []
-      const proposals = toolCall.map((item) => {
-        const { name, args } = item
-        if (!tools.some((t) => t.function.name === name) || !bounded(args?.reason, 280))
-          throw Error('Invalid proposer call')
-        const proposal = checkedProposal(item)
-        if (!proposal) throw Error('Invalid proposal')
-        if (name === 'create_task' || name === 'memory_note') actions.validate(proposal.call)
-        // Compare the proposed effect, ignoring explanations and generated note metadata.
-        const effect = name === 'memory_note' ? args.body : [proposal.connection, proposal.call]
-        if (seen.some((previous) => isDeepStrictEqual(previous, effect)) || repeated(effect))
-          throw Error('Invalid proposal')
-        seen.push(effect)
-        effects.push(effect)
-        return proposal
-      })
-      const staged = await actions.submit(proposals)
-      if (staged === 'held')
-        ownerNotice =
-          'This response contains more than one approval-requiring action, or an approval is already pending. At most one approval may be pending per input. Keep a single action or finish.'
-      else {
-        takenEffects.push(...effects)
-        proposals.forEach(({ call, connection }, i) =>
-          takenActions.push({
-            tool: call.tool,
-            outcome: !connection
-              ? 'Recorded'
-              : staged[i]?.policy === 'allow'
-                ? delivery(staged[i].result)
-                : 'Requested owner approval'
-          })
-        )
-      }
+      const status = await dispatchBatch(plan.plans)
+      // Chat and scheduled runs stay single-action; other reviews keep gathering.
+      if (status === 'paused' || ((chatTurn || worker) && status)) return takenActions.length
       continue
     }
     const { name, args } = toolCall
@@ -819,6 +997,88 @@ class ReaderBatchError extends Error {
   }
 }
 
+// Host-authored pre-checks for one reader call. Single calls and batches share
+// these checks, so a batch can be validated before any dispatch.
+function readerPrep({ name, args, text, fields, jev, search }) {
+  if (
+    !args ||
+    !['safetype', 'ask', 'disclosure', 'systemone'].includes(name) ||
+    (name === 'systemone' && !jev) ||
+    (name !== 'ask' && !bounded(args.reason, 280))
+  )
+    throw Error('Invalid reader request')
+  let source = text
+  let sourceFields = fields
+  if (Object.hasOwn(args, 'inputId')) {
+    const match = search.source(args.inputId)
+    source = match.text
+    sourceFields = match.fields
+  }
+  if (source === undefined) throw new ReaderBatchError('Include an inputId returned by search_inputs.')
+  const backend = name === 'disclosure' || name === 'ask' ? 'text' : name
+  let questions = args.questions
+  if (name === 'ask') {
+    if (!bounded(args.question, 300) || !only(args, 'question', 'inputId'))
+      throw new ReaderBatchError(
+        'Supply one nonempty question string up to 300 characters and inputId only for a search match.'
+      )
+    questions = [{ type: 'text', prompt: args.question }]
+  } else if (name === 'disclosure') {
+    if (!only(args, 'reason', 'inputId'))
+      throw new ReaderBatchError(
+        'Use ask for every question. Disclosure takes only a reason and optional search inputId.'
+      )
+    // Share only the selected reader snapshot, never the entire quarantine record.
+    const full =
+      typeof source !== 'string'
+        ? JSON.stringify(source, null, 2)
+        : sourceFields.sender
+          ? 'From: ' + sourceFields.sender + '\n\n' + source
+          : source
+    sourceFields = { full }
+    questions = [{ type: 'text', field: 'full', prompt: 'Share the entire reader input?' }]
+  } else if (
+    !only(args, 'inputId', 'reason', 'questions', 'state') ||
+    (name !== 'systemone' && Object.hasOwn(args, 'state'))
+  )
+    throw new ReaderBatchError('Remove extra arguments. Only systemone accepts state.')
+  const structured = backend === 'systemone'
+  if (structured && !bounded(args.state, 2000))
+    throw new ReaderBatchError(
+      'Include "state" alongside "reason" and "questions", even with inputId. Use one nonempty line of context (up to 2000 characters). Example arguments: ' +
+        JSON.stringify({
+          state: 'Checking a file change for follow-up.',
+          ...(Number.isSafeInteger(args.inputId) && { inputId: args.inputId }),
+          reason: 'Determine whether a task is needed.',
+          questions: [
+            {
+              type: 'choice',
+              prompt: 'What does the change contain?',
+              options: ['Action request', 'Reference information']
+            }
+          ]
+        })
+    )
+  const limit = structured || backend === 'safetype' ? 10 : 1
+  if (!Array.isArray(questions) || questions.length < 1 || questions.length > limit)
+    throw new ReaderBatchError(
+      'Supply questions as an array with ' + (limit === 1 ? 'one item.' : '1–10 items.')
+    )
+  const index = questions.findIndex((q) => !validQuestion(q, backend, sourceFields))
+  if (index !== -1) {
+    const at = 'Question ' + (index + 1) + ' requires '
+    if (!bounded(questions[index]?.prompt, 300))
+      throw new ReaderBatchError(at + 'a nonempty single-line prompt (up to 300 characters).')
+    const format = structured
+      ? 'choice with options, score with levels (2–10 unique labels), or noul, e.g. {"type":"noul","prompt":"Does this require action?"}. For a summary use the ask tool without state.'
+      : backend === 'text'
+        ? 'one plain-language question.'
+        : 'type integer or decimal with numeric min <= max, or date or datetime without bounds.'
+    throw new ReaderBatchError(at + format)
+  }
+  return { backend, questions, text: source, fields: sourceFields }
+}
+
 export async function askBatch({
   api,
   vault,
@@ -837,82 +1097,14 @@ export async function askBatch({
   const binding = digest(JSON.stringify(models))
   const log = (detail) => bus.log(id, detail)
   const { name, args } = decision.toolCall
-  if (
-    history.length >= budget ||
-    !['safetype', 'ask', 'disclosure', 'systemone'].includes(name) ||
-    (name === 'systemone' && !readers.jev) ||
-    !args ||
-    (name !== 'ask' && !bounded(args.reason, 280))
-  )
-    throw Error('Invalid reader request')
-  if (Object.hasOwn(args, 'inputId')) {
-    const match = search.source(args.inputId)
-    text = match.text
-    fields = match.fields
-  }
-  if (text === undefined) throw new ReaderBatchError('Include an inputId returned by search_inputs.')
-  const backend = name === 'disclosure' || name === 'ask' ? 'text' : name
-  let questions = args.questions
-  if (name === 'ask') {
-    if (!bounded(args.question, 300) || !only(args, 'question', 'inputId'))
-      throw new ReaderBatchError(
-        'Supply one nonempty question string up to 300 characters and inputId only for a search match.'
-      )
-    questions = [{ type: 'text', prompt: args.question }]
-  } else if (name === 'disclosure') {
-    if (!only(args, 'reason', 'inputId'))
-      throw new ReaderBatchError(
-        'Use ask for every question. Disclosure takes only a reason and optional search inputId.'
-      )
-    // Share only the selected reader snapshot, never the entire quarantine record.
-    const full =
-      typeof text !== 'string'
-        ? JSON.stringify(text, null, 2)
-        : fields.sender
-          ? 'From: ' + fields.sender + '\n\n' + text
-          : text
-    fields = { full }
-    questions = [{ type: 'text', field: 'full', prompt: 'Share the entire reader input?' }]
-  } else if (
-    !only(args, 'inputId', 'reason', 'questions', 'state') ||
-    (name !== 'systemone' && Object.hasOwn(args, 'state'))
-  )
-    throw new ReaderBatchError('Remove extra arguments. Only systemone accepts state.')
-  const jev = backend === 'systemone'
-  if (jev && !bounded(args.state, 2000))
-    throw new ReaderBatchError(
-      'Include "state" alongside "reason" and "questions", even with inputId. Use one nonempty line of context (up to 2000 characters). Example arguments: ' +
-        JSON.stringify({
-          state: 'Checking a file change for follow-up.',
-          ...(Number.isSafeInteger(args.inputId) && { inputId: args.inputId }),
-          reason: 'Determine whether a task is needed.',
-          questions: [
-            {
-              type: 'choice',
-              prompt: 'What does the change contain?',
-              options: ['Action request', 'Reference information']
-            }
-          ]
-        })
-    )
-  const limit = jev || backend === 'safetype' ? 10 : 1
-  if (!Array.isArray(questions) || questions.length < 1 || questions.length > limit)
-    throw new ReaderBatchError(
-      'Supply questions as an array with ' + (limit === 1 ? 'one item.' : '1–10 items.')
-    )
-  const index = questions.findIndex((q) => !validQuestion(q, backend, fields))
-  if (index !== -1) {
-    const at = 'Question ' + (index + 1) + ' requires '
-    if (!bounded(questions[index]?.prompt, 300))
-      throw new ReaderBatchError(at + 'a nonempty single-line prompt (up to 300 characters).')
-    const format = jev
-      ? 'choice with options, score with levels (2–10 unique labels), or noul, e.g. {"type":"noul","prompt":"Does this require action?"}. For a summary use the ask tool without state.'
-      : backend === 'text'
-        ? 'one plain-language question.'
-        : 'type integer or decimal with numeric min <= max, or date or datetime without bounds.'
-    throw new ReaderBatchError(at + format)
-  }
-  const model = jev ? readers.jev : readers.normal
+  if (history.length >= budget) throw Error('Invalid reader request')
+  const {
+    backend,
+    questions,
+    text: source,
+    fields: sourceFields
+  } = readerPrep({ name, args, text, fields, jev: !!readers.jev, search })
+  const model = backend === 'systemone' ? readers.jev : readers.normal
 
   const batch = questions.map((question) => ({
     question,
@@ -963,9 +1155,9 @@ export async function askBatch({
       api,
       model,
       vault,
-      text,
+      source,
       requests.map((r) => r.question),
-      fields,
+      sourceFields,
       correction,
       backend,
       args.state
@@ -987,7 +1179,8 @@ export async function askBatch({
       }
       const reject = (issue) => {
         log({ ...step, valid: false, issue, batchError: error })
-        if (attempt === 1 && !jev && !q.field && !unavailable) retry.push({ question: q, index, issue })
+        if (attempt === 1 && backend !== 'systemone' && !q.field && !unavailable)
+          retry.push({ question: q, index, issue })
       }
       if (error) return reject(error)
       if (q.type === 'text' && (q.field || !['Unknown', 'Other'].includes(value))) {
@@ -995,10 +1188,10 @@ export async function askBatch({
           !q.field &&
           typeof value === 'string' &&
           value.trim() &&
-          (typeof text === 'string'
-            ? [text]
-            : [text.file, text.previousFile, JSON.stringify(text), JSON.stringify(text, null, 2)]
-          ).some((source) => typeof source === 'string' && source.trim() === value.trim())
+          (typeof source === 'string'
+            ? [source]
+            : [source.file, source.previousFile, JSON.stringify(source), JSON.stringify(source, null, 2)]
+          ).some((candidate) => typeof candidate === 'string' && candidate.trim() === value.trim())
         )
           return reject('Answer only the question. Do not repeat the entire source. Use Unknown if unsure.')
         if (typeof value !== 'string' || !value.trim() || (!q.field && value.length > 4000))

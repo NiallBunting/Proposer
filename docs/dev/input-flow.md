@@ -123,20 +123,26 @@ tool budget. Repeating an action already recorded this run fails the review. Own
 rejections feed back too: a rejection during a run reaches the next turn as host
 feedback naming only the rejected tools, and a resumed or retried review sees earlier
 proposal outcomes for the input, so neither repeats rejected work. At most one
-approval may be pending per input: while one is outstanding the model may keep
-gathering evidence, but a further approval-requiring action is held with host
-feedback instead of queued, and a response containing two approval-requiring actions
-is rolled back before submission. The local fallback path is exempt: its fixed note
-and task pair stay separate approvals. Every
-search, inspection, reader question and action counts against **Maximum tool calls
-per review** (`toolBudget`, default 32, Settings → Proposer → General). Chat turns
-and scheduled workers still end after one action or reply.
+approval may be pending per input, and a model response may submit at most one
+approval-requiring operation. Responses that stack a second approval — or one on
+top of an already-pending approval — are rejected whole before any dispatch, with
+host feedback. Independent non-blocking calls batch freely: searches, structured
+reader batches and allowed inspections run before the approval-requiring call,
+because that call can pause the review. A call may only reference input IDs or
+results an earlier response returned; dependent calls belong in later turns. Each
+reader call consumes one of the three rounds, even inside a batch. The local
+fallback path is exempt: its fixed note and task pair stay separate approvals.
+Every model response counts as one turn against **Maximum model turns per review**
+(`toolBudget`, default 32, Settings → Proposer → General); the model sees the
+remaining turns and each tool's limit on every turn. Chat turns and scheduled
+workers still end after one action or reply, though they may batch
+information-gathering calls.
 
-A response that calls a separate-turn tool together with another call, or that
-requests invalid or unavailable tools, earns one correction per review run before
-it fails. Host-written feedback names only the offered tools called simultaneously
-— never the rejected arguments — and asks the model to choose one and wait for its
-result. PA chat and incoming events share this single allowance; a repeated
+A response containing invalid, duplicate, unavailable or over-budget calls, or
+combining a terminal call (`reply`, `no_action_needed`) with others, earns one
+correction per review run before it fails. Host-written feedback never echoes the
+rejected arguments. The proposal limit counts actions, not information-gathering
+calls. PA chat and incoming events share this single allowance; a repeated
 violation fails the review.
 
 The journal keeps the first proposal on the input and links each additional
@@ -144,8 +150,6 @@ proposal through a `proposal.requested` child. The host stages the batch in one
 transaction before executing eligible writes. Each operation has its own approval,
 expiry and stale-file checks. Two edits to the same file can require a refresh
 after the first is approved. See [proposal limits](../references/approvals.md#proposal-limit).
-
-Chat and scheduled workers still call one tool per turn.
 
 - `systemone` requires an enabled Jev reader. The host constructs `state` with the
   proposer's context string and a separate `untrusted` source. Only an exact choice,

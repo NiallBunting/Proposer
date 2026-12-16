@@ -37,7 +37,8 @@ export function capabilities(app) {
     for (const tool of outputs[c.type] || []) {
       if (c.type === 'mail' && !c.smtp) continue
       if (c[tool] === 'off') continue
-      list.push({ tool, fields: schemas[tool], connection: c.id, name: c.name })
+      // The mode decides approval: Ask waits for the owner, Allow runs immediately.
+      list.push({ tool, fields: schemas[tool], connection: c.id, name: c.name, mode: c[tool] || 'ask' })
     }
   }
   return list

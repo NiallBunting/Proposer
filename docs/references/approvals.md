@@ -227,8 +227,10 @@ Older failures have no saved details.
 
 Choose **Retry review** to ask Proposer for a fresh decision on the same input.
 Previous attempts remain visible. Current permissions and normal approval rules
-apply. Responses with invalid or simultaneous tool calls usually receive one automatic
-correction before the review fails; the processing history shows that guidance.
+apply. Independent information-gathering calls may be combined in one response, but
+at most one approval-requiring call may be submitted per response. Responses with
+invalid calls usually receive one automatic correction before the review fails; the
+processing history shows that guidance.
 Retry is unavailable after the original expires or when an operation already exists.
 Resolve any outstanding approval or uncertain delivery separately.
 
@@ -237,6 +239,9 @@ Resolve any outstanding approval or uncertain delivery separately.
 Under **Settings → Proposer → General**, set **Maximum proposals per input**
 from 1 to 10. The default is 2. Choose 1 for a single proposal at a time.
 The limit is a ceiling. The assistant may propose fewer actions or none.
+The limit counts proposed actions, not information-gathering calls: searches,
+reader questions and allowed workspace reads may still be combined in one
+response, with at most one approval-requiring call.
 
 For example, an order change might warrant a draft reply and a calendar update.
 A receipt might only merit a memory note. Review each proposal separately.
@@ -244,8 +249,9 @@ If two proposals change the same file, review the refreshed contents of the seco
 after approving the first. Reader questions, direct chat and scheduled jobs have
 their own limits.
 
-In the same settings, **Maximum tool calls per review** (default 32, range 1–100)
-bounds one review: searches, workspace reads, reader questions and actions all
-count. A review continues after an action is recorded so the assistant can gather
-more evidence or act again until the goal is met or the budget runs out. Recorded
-actions keep their own approvals; a stopped review leaves them for you to review.
+In the same settings, **Maximum model turns per review** (default 32, range 1–100)
+bounds one review. Every model response counts as one turn, however many
+independent calls it contains, and each tool has its own smaller limit. A review
+continues after an action is recorded so the assistant can gather more evidence
+or act again until the goal is met or the budget runs out. Recorded actions keep
+their own approvals; a stopped review leaves them for you to review.

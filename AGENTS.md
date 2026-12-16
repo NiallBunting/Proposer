@@ -55,6 +55,7 @@ synthetic data. **Live connections in either workspace can have real effects.**
 | `npm run reader` | Rebuild after WAT changes, before testing. |
 | `npm run protocols` | Check connector changes against loopback servers with OpenSSL. |
 | `npm run smoke` | Build and exercise the Electron workflow after desktop changes. |
+| `npm run memory-eval` | Run the deterministic memory baseline; add `-- --real` for a configured model evaluation. |
 | `npm start` | Build and open the desktop app for manual checks. |
 | `npm run mac` then `node scripts/smoke.js --packaged` | Build and verify the Mac bundle when changing packaging. |
 

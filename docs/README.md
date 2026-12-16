@@ -17,6 +17,7 @@ The [coverage review](SPEC-REVIEW.md) shows which parts of the brief work today.
 - [Working rules and commands](../AGENTS.md) maps features to code and checks.
 - [Follow an input](dev/input-flow.md) traces a fixture from receipt to a versioned task.
 - [Security invariants](dev/invariants.md) describes what each boundary must enforce and where to check it.
+- [Memory evaluation](dev/memory-eval.md) describes the reproducible ingestion/retrieval/reasoning baseline and the optional real-model run.
 - [Testing](dev/testing.md) covers isolated runs, failure cases and verification by subsystem.
 
 ## Design and scope

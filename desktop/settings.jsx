@@ -1087,11 +1087,11 @@ export default function Settings({ app }) {
                         </select>
                       </Row>
                       <Row
-                        title="Maximum tool calls per review"
-                        desc="Searches, reads, reader questions and actions all count. A continuing review stops when the budget runs out."
+                        title="Maximum model turns per review"
+                        desc="Every model response counts as one turn, however many independent calls it contains. Each tool has its own smaller limit. A continuing review stops when the budget runs out."
                       >
                         <input
-                          aria-label="Maximum tool calls per review"
+                          aria-label="Maximum model turns per review"
                           type="number"
                           min="1"
                           max="100"
