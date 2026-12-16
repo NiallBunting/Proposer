@@ -1145,7 +1145,11 @@ export async function askBatch({
             instruction:
               backend === 'text'
                 ? 'Return only the corrected plain text answer. Use Unknown if unsure.'
-                : 'Correct only these failed answers. Return one JSON array in the order below. Use "Unknown" if unsure.',
+                : 'Correct only the failed answers. Reply with exactly one JSON array and nothing else, ' +
+                  'starting with [ and ending with ], containing one value per question in the questions array, ' +
+                  'in the same order. Use JSON numbers for integer and decimal questions, "YYYY-MM-DD" strings ' +
+                  'for date questions, and ISO 8601 timestamps with seconds and zone for datetime questions. ' +
+                  'Use "Unknown" if unsure and "Other" if the format does not fit.',
             errors: requests.map(({ index, issue }) => ({ question: index + 1, issue }))
           }
         : undefined
