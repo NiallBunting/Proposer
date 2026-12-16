@@ -145,3 +145,31 @@ export class Bus {
     }
   }
 }
+
+// One outstanding human approval per input. Counts decisions waiting on the
+// owner or reviewer — internal proposals, outputs, inspections and held text
+// answers — on the input and its related child events. Allow-mode externals
+// need no decision and structured reader answers are never held, so neither
+// consumes a slot. The simultaneous local-rule note keeps its own
+// memory.requested event by design and is excluded.
+export function pendingApproval(bus, eventId) {
+  const anchor = bus.one('SELECT parent FROM events WHERE id=?', eventId)?.parent ?? eventId
+  return (
+    !!bus.one(
+      `SELECT 1 FROM operations
+       WHERE (event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic!='memory.requested'))
+       AND (
+         (state='pending'
+           AND NOT coalesce(json_extract(plan,'$.external')=1 AND json_extract(plan,'$.policy')='allow', 0))
+         OR (state='evaluating' AND coalesce(json_extract(plan,'$.policy')='ask', 0))
+       )`,
+      anchor,
+      anchor
+    ) ||
+    !!bus.one(
+      "SELECT 1 FROM interviews WHERE pending!='[]' AND (event=? OR event IN (SELECT id FROM events WHERE parent=?))",
+      anchor,
+      anchor
+    )
+  )
+}

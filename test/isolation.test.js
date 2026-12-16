@@ -7,12 +7,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
+import { createServer } from 'node:http'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Desktop } from '../src/desktop.js'
 import { Live } from '../src/live.js'
-import { validateConnection, outputs } from '../src/connectors.js'
+import { validateConnection, outputs, proposerTurn } from '../src/connectors.js'
 import { capabilities } from '../src/assistant.js'
 import { inspectWorkspace } from '../src/workspace-tools.js'
 import { reviewEvidence } from '../src/dream.js'
@@ -702,4 +703,146 @@ test('PA chat outputs deliver immediately on Allow', async (t) => {
   assert.ok(steps.some((x) => x.state === 'executed'))
   // The owner conversation continued with the recorded tool result.
   assert.equal(s.live.b.all("SELECT id FROM events WHERE topic='chat.received'").length, 2)
+})
+
+// ------------------------------------------------- the serialised request boundary
+
+const loopbackProposer = (t, bodies) => {
+  const server = createServer((req, res) => {
+    let raw = ''
+    req.on('data', (chunk) => (raw += chunk))
+    req.on('end', () => {
+      bodies.push(raw)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'tool_calls',
+              message: {
+                tool_calls: [
+                  {
+                    type: 'function',
+                    function: { name: 'no_action_needed', arguments: '{"reason":"Nothing actionable."}' }
+                  }
+                ]
+              }
+            }
+          ]
+        })
+      )
+    })
+  })
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      t.after(() => server.close())
+      resolve(`http://127.0.0.1:${server.address().port}/v1`)
+    })
+  })
+}
+
+test('the privileged request boundary excludes state fields outside the allowlist', async (t) => {
+  const leak = canary('leak')
+  const bodies = []
+  const url = await loopbackProposer(t, bodies)
+  await proposerTurn(
+    { type: 'model', url, model: 'm' },
+    '',
+    'system prompt',
+    {
+      history: [],
+      calls: [],
+      markdown: {},
+      input: 'A new email arrived.',
+      hint: 'invoice',
+      source: 'email',
+      projects: ['@memory'],
+      quarantineBody: leak,
+      pendingExcerpt: leak
+    },
+    [{ function: { name: 'no_action_needed' } }]
+  )
+  assert.equal(bodies.length, 1)
+  // Allowlisted state reaches the wire; everything else stays inside the host.
+  const prompt = JSON.parse(bodies[0]).messages.map((m) => m.content).join('\n')
+  assert.ok(prompt.includes('"hint":"invoice"'))
+  assert.ok(!bodies[0].includes(leak))
+})
+
+test('a live review serialises no quarantine content into the real request', async (t) => {
+  const raw = canary('raw-')
+  const bodies = []
+  const url = await loopbackProposer(t, bodies)
+  const base = mkdtempSync(join(tmpdir(), 'iso-wire-'))
+  const home = join(base, 'data')
+  const desk = new Desktop(join(home, 'workspace'))
+  const live = new Live(desk.app, home, codec, {
+    deliver: async () => {},
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]')
+  })
+  t.after(() => {
+    live.stop()
+    desk.app.bus.db.close()
+    rmSync(base, { recursive: true })
+  })
+  live.configure({
+    base: live.snapshot().connectionBase,
+    value: {
+      name: 'Wire',
+      description: 'Loopback model',
+      project: '',
+      enabled: true,
+      interval: 60,
+      type: 'model',
+      url,
+      model: 'm'
+    }
+  })
+  live.configure({
+    base: live.snapshot().connectionBase,
+    value: {
+      name: 'Reader',
+      description: 'Reader',
+      project: '',
+      enabled: true,
+      interval: 60,
+      type: 'model',
+      url: 'https://reader.test/v1',
+      model: 'reader',
+      provider: 'reader'
+    }
+  })
+  const id = desk.app.receive({
+    id: 'wire',
+    from: 'private@example.test',
+    body: 'Book the ' + raw + ' flight'
+  })
+  desk.app.drain()
+  await live.evaluate()
+  assert.equal(desk.app.bus.one('SELECT state FROM events WHERE id=?', id).state, 'no_action_needed')
+  assert.equal(bodies.length, 1)
+  // The real serialised request carries validated state but no quarantine content.
+  const prompt = JSON.parse(bodies[0]).messages.map((m) => m.content).join('\n')
+  assert.ok(prompt.includes('"hint":"invoice"'))
+  assert.ok(!bodies[0].includes(raw))
+  assert.ok(!bodies[0].includes('private@example.test'))
+})
+
+test('a declined answer never becomes a reusable summary', async (t) => {
+  const excerp = canary('excerpt-')
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : excerp),
+    proposerTurn: async (c, k, system, state) =>
+      state.history?.length ? finish() : askText('What is the code?')
+  })
+  const a = s.receive('ev1', 'Flight to paris confirmed. Code ' + excerp + '.')
+  await s.live.evaluate()
+  const [item] = s.desk.dispatch('trace', { id: a }).disclosures
+  // A pending answer is not reusable yet...
+  assert.equal(s.live.b.one('SELECT count(*) AS n FROM shared_summaries WHERE input=?', a).n, 0)
+  s.desk.dispatch('disclose', { id: a, token: item.token, approve: false })
+  await s.live.evaluate()
+  // ...and a declined answer never becomes one.
+  assert.equal(s.live.b.one('SELECT count(*) AS n FROM shared_summaries WHERE input=?', a).n, 0)
+  assert.equal(stateOf(s.live, a), 'no_action_needed')
 })

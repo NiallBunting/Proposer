@@ -106,6 +106,12 @@ characters, without the masked sender address) also becomes a reusable summary,
 so the same models can see it again when they find the input. Full disclosures
 never become summaries.
 
+While one approval is pending for an input, Proposer can keep gathering permitted
+evidence but cannot queue a second decision: held answers, full disclosures,
+inspections, internal proposals and Ask outputs each compete for the one
+outstanding approval slot. Allow-mode outputs execute without a decision and
+never occupy it.
+
 Sharing does not approve a task, save a memory or make the quote trustworthy. A source
 memory note has its own approval in **Approvals**. Check its full contents before saving.
 

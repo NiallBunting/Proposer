@@ -316,7 +316,7 @@ test('dependent references to unreturned input IDs are rejected', async (t) => {
   })
   const id = s.receive('ev1', 'Flight to paris confirmed.')
   await s.live.evaluate()
-  assert.match(guidanceOf(turns[1]), /not yet returned|later turns/)
+  assert.match(guidanceOf(turns[1]), /earlier search_inputs result/)
   // The dependent call belongs in a later turn: the search ran alone.
   assert.equal(turns[2].inputSearch.length, 1)
   assert.equal(s.stateOf(id), 'no_action_needed')
@@ -533,4 +533,122 @@ test('scheduled workers batch information calls without readers', async (t) => {
   // Workers never receive reader tools.
   const offered = s.seen.proposer.at(-1).tools
   for (const name of ['ask', 'safetype', 'systemone', 'disclosure']) assert.ok(!offered.includes(name), name)
+})
+
+// ------------------------------------------- independent calls and one approval
+
+test('a batch combines a search with a reader question about a previously returned inputId', async (t) => {
+  const turns = []
+  let call = 0
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      call++
+      if (call === 1) return finish()
+      if (!state.inputSearch.length) return search()
+      if (call === 3)
+        return [
+          search('hotel'),
+          {
+            name: 'safetype',
+            args: {
+              reason: 'Check the match.',
+              inputId: target,
+              questions: [{ type: 'integer', prompt: 'How many?', min: 0, max: 10 }]
+            }
+          }
+        ]
+      return finish()
+    }
+  })
+  // ev0 is the older input the search can match; ev1 is under review.
+  const target = s.receive('ev0', 'Flight to paris confirmed.')
+  const id = s.receive('ev1', 'Invoice received.')
+  await s.live.evaluate()
+  // The inputId came from an earlier response, so it is valid beside a new search.
+  assert.equal(turns.length, 4)
+  assert.ok(!turns[2].readerValidationError)
+  assert.equal(turns[2].inputSearch.length, 2)
+  assert.deepEqual(
+    turns[2].history.map((batch) => batch.map((x) => x.answer)),
+    [[4]]
+  )
+  // The reader answered about the matched input, not the current one.
+  assert.ok(s.seen.reader.some(({ prompt }) => prompt.includes('Flight to paris')))
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+test('PA proposals carry the effective approval policy into batch validation', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (state.worker !== 'chat.received') return finish()
+      const chats = turns.filter((x) => x.worker === 'chat.received')
+      if (chats.length === 1)
+        return [
+          {
+            name: 'schedule',
+            args: {
+              target: '@memory',
+              title: 'Review orders',
+              time: '09:00',
+              repeat: 'daily',
+              reason: 'Daily check.'
+            }
+          },
+          { name: 'read', args: { project: '@memory', path: 'USER.md', reason: 'Check' } }
+        ]
+      return finish()
+    }
+  })
+  // decide() alone would allow the schedule; the PA demotion makes it and the
+  // Ask inspection approval-requiring, so the batch is rejected whole instead
+  // of staging two approvals the way the old inline classification did.
+  s.set('schedules.create', 'allow')
+  s.set('workspaceRead', 'ask')
+  s.receive('ev1', 'Flight to paris confirmed.')
+  await s.live.evaluate()
+  await s.live.chat('Set up the daily review')
+  assert.equal(s.desk.app.pending().length, 0)
+  const chats = turns.filter((x) => x.worker === 'chat.received')
+  assert.match(chats[1].readerValidationError, /approval-requiring operation/)
+})
+
+test('a pending approval blocks every other approval path but not evidence gathering', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1) return task('Collect order 42')
+      if (turns.length === 2) return task('Email the supplier')
+      if (turns.length === 3) return [search(), safe()]
+      if (turns.length === 4) return { name: 'ask', args: { question: 'What happened?' } }
+      if (turns.length === 5)
+        return { name: 'read', args: { project: '@memory', path: 'USER.md', reason: 'Check' } }
+      return finish()
+    }
+  })
+  s.set('workspaceRead', 'ask')
+  const id = s.receive('ev1', 'Flight to paris confirmed.')
+  await s.live.evaluate()
+  assert.equal(s.desk.app.pending().length, 1)
+  // The second proposal was held, not queued.
+  assert.match(turns[2].ownerNotice ?? '', /not queued/)
+  // Evidence gathering still runs while the approval is pending.
+  assert.equal(turns[3].inputSearch.length, 1)
+  assert.deepEqual(
+    turns[3].history.map((batch) => batch.map((x) => x.answer)),
+    [[4]]
+  )
+  // A held text answer cannot queue behind the approval either.
+  assert.match(turns[4].ownerNotice ?? '', /cannot be queued/)
+  // Nor can an Ask inspection.
+  assert.match(turns[5].ownerNotice ?? '', /inspection was not queued/)
+  assert.equal(turns[5].workspaceResults.length, 0)
+  assert.equal(s.desk.app.pending().length, 1)
+  assert.equal(s.stateOf(id), 'done')
 })

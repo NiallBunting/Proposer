@@ -3307,3 +3307,85 @@ test('Dreamer receives opted-in PA turns and model-bound checked answers without
   assert.equal(evidence.reviews[0].answers[0].answer, 3)
   assert.doesNotMatch(JSON.stringify(evidence), /4417|SECRET/)
 })
+
+test('PA batches a search with an Allow external output and delivers it without approval', async (t) => {
+  let connection
+  const turns = []
+  const { live, desk, add, watch, folder } = fixture(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (state.worker !== 'chat.received') return finish()
+      if (state.previousActivity?.some((a) => a.tool === 'files.create'))
+        return { name: 'reply', args: { message: 'Saved.', reason: 'Done.' } }
+      return [
+        { name: 'search_inputs', args: { query: 'paris', reason: 'Find it.' } },
+        {
+          name: 'files_create',
+          args: { reason: 'Save the note.', connection, name: 'paris.txt', body: 'Paris' }
+        }
+      ]
+    }
+  })
+  connection = add({ ...watch, 'files.create': 'allow' })
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1' })
+  desk.app.receive({ id: 'a', from: 'secret@example.test', body: 'SECRET paris notes' })
+  desk.app.drain()
+  await live.evaluate()
+  const turn = await live.chat('Find paris notes and save a copy')
+  // The batch ran together: the search returned and the Allow output delivered
+  // after the staging transaction committed, without an approval.
+  assert.equal(desk.app.pending().length, 0)
+  assert.equal(readFileSync(join(folder, 'paris.txt'), 'utf8'), 'Paris')
+  const trace = live.b.trace(turn)
+  assert.ok(trace.steps.some((s) => s.inputSearch))
+  assert.ok(trace.steps.some((s) => s.selected && s.gate === 'proposal'))
+  assert.equal(live.b.one('SELECT state FROM operations WHERE event=?', turn).state, 'executed')
+  assert.doesNotMatch(JSON.stringify(turns), /SECRET/)
+})
+
+test('PA batches a search with an Ask external output and waits for the owner', async (t) => {
+  let connection
+  const { live, desk, add, watch, folder } = fixture(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+    proposerTurn: async (c, k, system, state) => {
+      if (state.worker !== 'chat.received') return finish()
+      if (state.previousActivity?.some((a) => a.tool === 'files.create'))
+        return { name: 'reply', args: { message: 'Saved.', reason: 'Done.' } }
+      return [
+        { name: 'search_inputs', args: { query: 'paris', reason: 'Find it.' } },
+        {
+          name: 'files_create',
+          args: { reason: 'Save the note.', connection, name: 'paris.txt', body: 'Paris' }
+        }
+      ]
+    }
+  })
+  connection = add({ ...watch })
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1' })
+  desk.app.receive({ id: 'a', from: 'secret@example.test', body: 'paris notes' })
+  desk.app.drain()
+  await live.evaluate()
+  const turn = await live.chat('Find paris notes and save a copy')
+  // The Ask output waits for the owner; nothing was delivered yet.
+  const [op] = desk.app.pending()
+  assert.equal(op.call.tool, 'files.create')
+  assert.equal(existsSync(join(folder, 'paris.txt')), false)
+  assert.ok(live.b.trace(turn).steps.some((s) => s.inputSearch))
+  assert.equal(await live.decision(op.token, true), 'executed')
+  assert.equal(readFileSync(join(folder, 'paris.txt'), 'utf8'), 'Paris')
+})
+
+test('off external outputs stay unavailable to PA', async (t) => {
+  let offered
+  const { live, add, watch } = fixture(t, {
+    proposerTurn: async (c, k, system, state, tools) => {
+      if (state.worker === 'chat.received') offered = tools?.map((x) => x.function.name)
+      return finish()
+    }
+  })
+  add({ ...watch, 'files.create': 'off' })
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1' })
+  await live.chat('Make a file')
+  assert.ok(offered && !offered.includes('files_create'))
+})

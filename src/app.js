@@ -17,11 +17,17 @@ import {
 } from 'node:fs'
 import { settings, attached } from './settings.js'
 import { join } from 'node:path'
-import { Bus } from './bus.js'
+import { Bus, pendingApproval } from './bus.js'
 import { Workspace } from './workspace.js'
 import { metadata, reader, propose, memoryNote } from './mail.js'
 import { interrogate } from './guard.js'
 import { decide, digest, isDreamerFile, mode, readerOptions } from './policy.js'
+
+// The effective policy downgrades Allow for historical inputs and for PA
+// proposals, which always wait for a human. One formula, shared by batch
+// validation and actual staging so the two can never disagree.
+const demote = (policy, meta, actor) =>
+  policy === 'allow' && (meta.historical || (actor === 'pa' && meta.model)) ? 'ask' : policy
 
 export class App {
   constructor(root) {
@@ -59,26 +65,11 @@ export class App {
     rmSync(from, { recursive: true, force: true })
   }
 
-  // True when the input already has an operation awaiting the owner or the reviewer.
+  // True when the input already has an operation awaiting the owner or the
+  // reviewer, or a held text answer. Shared with every staging path so no
+  // approval type can queue behind another.
   approvalBlocked(event) {
-    const anchor = event.parent ?? event.id
-    const config = this.options()
-    return this.bus
-      .all(
-        `SELECT state,actor,plan FROM operations WHERE state IN ('pending','evaluating') AND actor!='inspection'
-         AND (event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic='proposal.requested'))`,
-        anchor,
-        anchor
-      )
-      .some(({ state, actor, plan }) => {
-        if (state === 'pending') {
-          // An Allow output needs no decision, so it never occupies the one-approval slot.
-          const entry = JSON.parse(plan)
-          return !(entry.external && entry.policy === 'allow')
-        }
-        const { call, worker } = JSON.parse(plan)
-        return decide(config, actor, call, worker) === 'ask'
-      })
+    return pendingApproval(this.bus, event.id)
   }
 
   extraFiles() {
@@ -420,8 +411,10 @@ export class App {
     this.submit(event, actor, call)
   }
 
-  submit(event, actor, call) {
-    const b = this.bus
+  // One computation of the effective approval policy. Batch validation and
+  // actual staging both go through here, so a classified batch cannot disagree
+  // with what execution decides.
+  planCall(event, actor, call) {
     const meta = JSON.parse(event.metadata)
     const config = this.options()
     const permission = decide(config, actor, call, meta.worker)
@@ -436,7 +429,13 @@ export class App {
     if (change && actor === 'proposer' && meta.worker)
       Object.assign(change, { worker: meta.worker, jobRevision: meta.jobRevision })
     const mode = change ? this.planPolicy(config, actor, change, permission) : 'off'
-    const policy = mode === 'allow' && (meta.historical || (actor === 'pa' && meta.model)) ? 'ask' : mode
+    return { policy: demote(mode, meta, actor), change }
+  }
+
+  submit(event, actor, call) {
+    const b = this.bus
+    const meta = JSON.parse(event.metadata)
+    const { policy, change } = this.planCall(event, actor, call)
     b.log(event.id, {
       actor,
       selected: call.tool === 'memory.note' ? { tool: call.tool } : call,
@@ -468,7 +467,8 @@ export class App {
       call.tool === 'projects.create_task' &&
       activeModels(this.files.connections()).review
     if (model) change.model = digest(JSON.stringify(model))
-    const plan = JSON.stringify(change)
+    // The plan records the decision that staged it; approval gating reads it.
+    const plan = JSON.stringify({ ...change, policy })
     const token = digest(plan)
     const state = model ? 'evaluating' : policy === 'allow' && !meta.historical ? 'authorised' : 'pending'
     // One owner decision per input. An evaluating task with Ask policy becomes one.
@@ -567,9 +567,12 @@ export class App {
       if (plan.call.tool === 'memory.maintain')
         throw Error('Reject this stale memory proposal and run the job again.')
 
-      const next = JSON.stringify({ ...plan, ...this.files.plan(plan.call, row.event, plan.sandbox) })
-      if (this.planPolicy(this.options(), row.actor, JSON.parse(next)) === 'off')
+      const rePlanned = { ...plan, ...this.files.plan(plan.call, row.event, plan.sandbox) }
+      const mode = this.planPolicy(this.options(), row.actor, rePlanned)
+      if (mode === 'off')
         throw Error('Updated proposal exceeds current permissions or file limits')
+      const meta = JSON.parse(this.bus.one('SELECT metadata FROM events WHERE id=?', row.event).metadata)
+      const next = JSON.stringify({ ...rePlanned, policy: demote(mode, meta, row.actor) })
       const id = digest(next)
       this.bus.run('UPDATE operations SET plan=?,token=?,approved=0 WHERE token=?', next, id, token)
       this.bus.log(row.event, {

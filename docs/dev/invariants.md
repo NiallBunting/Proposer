@@ -35,7 +35,9 @@ host code rather than another model:
 
 Invalid reader responses never enter privileged prompts, conversation histories, tool
 results, retry guidance or shared knowledge; corrections are host-authored instructions
-that never echo a rejected value. Once information passes an authorised channel,
+that never echo a rejected value. The request serializer carries an explicit
+allowlist of model-facing state fields, so state properties added later cannot
+enter a privileged request by accident. Once information passes an authorised channel,
 privileged agents may use, transform, retain and share it within the configured
 permissions — there is no permanent taint tracking. Released information is permitted
 for use, but is not guaranteed to be factually correct and does not itself grant

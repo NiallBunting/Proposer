@@ -221,10 +221,27 @@ export async function assistantTurn(live, event) {
       validate: (call) => {
         if (decide(options, 'pa', call) === 'off') throw Error('Invalid proposal')
       },
-      output: (id, call) => live.proposeOutput(id, call, event),
-      submit: (proposals) => {
-        b.transaction(() => proposals.forEach(({ call }) => app.submit(event, 'pa', call)))
-        app.flushWrites()
+      // Batch validation and staging share one policy decision.
+      effectivePolicy: (proposal) =>
+        proposal.connection
+          ? live.outputPolicy(proposal.connection, proposal.call)
+          : app.planCall(event, 'pa', proposal.call).policy,
+      approvalBlocked: () => app.approvalBlocked(event),
+      // Single and batched calls share this execution path.
+      submit: async (proposals) => {
+        let staged
+        try {
+          staged = live.stageProposals(event, proposals, 'pa')
+          app.flushWrites()
+        } catch (error) {
+          if (!error.approvalPending) throw error
+          // One owner decision per input: the action is not queued.
+          return 'held'
+        }
+        // Allow-mode outputs are delivered only after the staging transaction commits.
+        for (const entry of staged)
+          if (entry?.policy === 'allow') entry.result = await live.review(entry.token, true)
+        return staged
       }
     }
   })

@@ -5,7 +5,8 @@ import { validateInspection } from './workspace-tools.js'
 import { memoryNote } from './mail.js'
 import { validate, vocabulary } from './guard.js'
 import { searchLimit, searchRequestValid } from './input-search.js'
-import { decide, digest, flightConfirmationTask } from './policy.js'
+import { digest, flightConfirmationTask } from './policy.js'
+import { pendingApproval } from './bus.js'
 import {
   inspections,
   actionTools,
@@ -333,12 +334,14 @@ export async function runAgents({
         )
         .map(({ tool, n }) => [tool ?? 'an action', n])
     )
+  // Mirrors the host approval gate: inspections count too, so the model sees
+  // every outstanding decision and stops queueing further approvals.
   const pendingApprovals = () =>
     bus
       .all(
         `SELECT json_extract(plan,'$.call.tool') AS tool, count(*) AS n FROM operations
-         WHERE state='pending' AND actor!='inspection'
-           AND (event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic='proposal.requested'))
+         WHERE state='pending'
+           AND (event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic!='memory.requested'))
          GROUP BY tool`,
         id,
         id
@@ -491,14 +494,6 @@ export async function runAgents({
       for (let j = i + 1; j < calls.length; j++)
         if (isDeepStrictEqual(calls[i], calls[j]))
           return reject('Do not repeat an identical call within one response.')
-    // A call may only reference IDs a previous response already returned.
-    if (
-      calls.some(({ name }) => name === 'search_inputs') &&
-      calls.some(({ args }) => Object.hasOwn(args ?? {}, 'inputId'))
-    )
-      return reject(
-        'Do not reference input IDs that a call in this same response has not returned yet. Dependent calls belong in later turns.'
-      )
     const plans = []
     const effects = []
     let readerCalls = 0
@@ -563,17 +558,8 @@ export async function runAgents({
       const effect = name === 'memory_note' ? args.body : [proposal.connection, proposal.call]
       if (effects.some((previous) => isDeepStrictEqual(previous, effect)) || repeated(effect))
         return reject('Invalid proposal.')
-      const output = proposal.connection
-        ? actions.connections.find(
-            (c) => c.tool === proposal.call.tool && c.connection === proposal.connection
-          )
-        : null
-      // Actual host policy decides approval, not the tool name.
-      const policy = proposal.connection
-        ? output?.mode === 'allow'
-          ? 'allow'
-          : 'ask'
-        : decide(actions.options, actor, proposal.call, meta.worker)
+      // The effective host policy decides approval, not the tool name.
+      const policy = actions.effectivePolicy(proposal)
       if (policy === 'off') return reject('Invalid proposal.')
       effects.push(effect)
       proposalCalls++
@@ -594,7 +580,7 @@ export async function runAgents({
       return reject(
         'At most one approval-requiring operation may be submitted per response. Keep one such call or finish.'
       )
-    if (blocking && pending.length)
+    if (blocking && (pending.length || actions.approvalBlocked()))
       return reject(
         'An approval is already pending for this input. Do not queue further approval-requiring calls; gather permitted evidence or finish.'
       )
@@ -675,6 +661,11 @@ export async function runAgents({
     // 6. An Ask inspection pauses the review for the owner decision.
     for (const entry of plans)
       if (entry.kind === 'inspect' && entry.policy === 'ask') {
+        if (actions.approvalBlocked()) {
+          ownerNotice =
+            'An approval is already pending for this input. The inspection was not queued. Wait for the owner decision or finish.'
+          continue
+        }
         const { name, args } = entry.call
         readCount++
         const step = {
@@ -881,13 +872,18 @@ export async function runAgents({
       return takenActions.length
     }
     if (inspect.includes(name)) {
-      readCount++
       const policy = validateInspection(
         actions.options,
         actions.extras.length ? [...projects, '@extra'] : projects,
         name,
         args
       )
+      if (policy === 'ask' && actions.approvalBlocked()) {
+        ownerNotice =
+          'An approval is already pending for this input. The inspection was not queued. Wait for the owner decision or finish.'
+        continue
+      }
+      readCount++
       const step = { ...decision, workspaceRead: true, outcome: 'Requested ' + name, policy }
       if (policy === 'ask') {
         const plan = JSON.stringify({
@@ -918,25 +914,14 @@ export async function runAgents({
       const { call, connection, step } = proposal
       const effect = name === 'memory_note' ? args.body : [connection, call]
       if (repeated(effect)) throw Error('Invalid proposal')
-      // Every privileged role obeys the connection mode: Allow delivers once the batch
-      // transaction commits, Ask waits for the owner.
+      // Single and batched calls share one execution path. Every privileged role
+      // obeys the connection mode: Allow delivers once staging commits, Ask waits.
       let held
       let outcome = 'Recorded'
-      if (connection && chatTurn) {
-        try {
-          // proposeOutput reports 'pending' for Ask mode, otherwise the delivery state.
-          const result = await actions.output(connection, call)
-          outcome = result === 'pending' ? 'Requested owner approval' : delivery(result)
-        } catch (error) {
-          if (!error.approvalPending) throw error
-          held = true
-        }
-      } else {
-        const staged = await actions.submit([proposal])
-        if (staged === 'held') held = true
-        else if (connection)
-          outcome = staged?.[0]?.policy === 'allow' ? delivery(staged[0].result) : 'Requested owner approval'
-      }
+      const staged = await actions.submit([proposal])
+      if (staged === 'held') held = true
+      else if (connection)
+        outcome = staged?.[0]?.policy === 'allow' ? delivery(staged[0].result) : 'Requested owner approval'
       if (held)
         ownerNotice =
           'An approval is already pending for this input. This action was not queued. Wait for the owner decision or finish; do not queue further approval-requiring actions.'
@@ -966,6 +951,13 @@ export async function runAgents({
         )
       })
       return takenActions.length
+    }
+    // One approval per input: an answer that needs approval never queues behind
+    // an existing decision. Permitted evidence gathering may continue.
+    if ((name === 'ask' || name === 'disclosure') && actions.approvalBlocked()) {
+      ownerNotice =
+        'An approval is already pending for this input. Answers requiring approval cannot be queued. Gather permitted evidence or finish.'
+      continue
     }
     try {
       const answered = await askBatch({
@@ -1012,7 +1004,14 @@ function readerPrep({ name, args, text, fields, jev, search }) {
   let source = text
   let sourceFields = fields
   if (Object.hasOwn(args, 'inputId')) {
-    const match = search.source(args.inputId)
+    // Retained-search validation: only IDs an earlier search returned, and only
+    // while still available, resolve. Fabricated or dependent IDs fail closed.
+    let match
+    try {
+      match = search.source(args.inputId)
+    } catch {
+      throw new ReaderBatchError('Include an inputId returned by an earlier search_inputs result.')
+    }
     source = match.text
     sourceFields = match.fields
   }
@@ -1223,6 +1222,11 @@ export async function askBatch({
       log({ ...step, valid: true, answer: batch[index].answer })
     })
     requests = retry
+  }
+  // One approval per input: a held answer never queues behind an existing decision.
+  if (pending.length && pendingApproval(bus, id)) {
+    log({ actor: 'policy', outcome: 'Answers held back: an approval is already pending for this input.' })
+    pending.length = 0
   }
   bus.transaction(() => {
     bus.run(

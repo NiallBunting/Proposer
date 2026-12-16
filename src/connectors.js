@@ -158,13 +158,47 @@ function chatEndpoint(c) {
   return base.endsWith('/chat/completions/') ? base.slice(0, -1) : base + 'chat/completions'
 }
 
+// The privileged prompt carries an explicit allowlist of model-facing state.
+// Fields outside the allowlist never serialise into the request, so a state
+// property added later cannot leak quarantine content by accident.
+const promptFields = new Set([
+  'worker',
+  'project',
+  'activity',
+  'reviewEvidence',
+  'characterLimits',
+  'ownerCommand',
+  'previousActivity',
+  'connections',
+  'extraReadOnlyFiles',
+  'timeZone',
+  'now',
+  'defaultProject',
+  'source',
+  'description',
+  'projects',
+  'hint',
+  'file',
+  'titles',
+  'fields',
+  'workspaceResults',
+  'inputSearch',
+  'roundsLeft',
+  'turnsUsed',
+  'turnsRemaining',
+  'inspectionsLeft',
+  'searchesLeft',
+  'takenActions',
+  'priorProposals',
+  'approvalPending'
+])
+
 // Recreate this input's conversation from the journal. Provider-specific call
 // identifiers, commentary and rejected answers are never replayed.
-export async function proposerTurn(
-  c,
-  key,
-  system,
-  {
+export async function proposerTurn(c, key, system, state, tools, stats) {
+  const started = Date.now()
+  if ((c.provider ?? 'regular') !== 'regular') throw Error('Expected a regular proposer')
+  const {
     history,
     calls,
     markdown,
@@ -172,16 +206,11 @@ export async function proposerTurn(
     readerValidationError,
     ownerNotice,
     proposalLimit = 1,
-    turnBudget = 32,
-    ...context
-  },
-  tools,
-  stats
-) {
-  const started = Date.now()
-  if ((c.provider ?? 'regular') !== 'regular') throw Error('Expected a regular proposer')
-  context.proposalLimit = proposalLimit
-  context.turnBudget = turnBudget
+    turnBudget = 32
+  } = state
+  const context = { proposalLimit, turnBudget }
+  for (const [field, value] of Object.entries(state))
+    if (promptFields.has(field)) context[field] = value
   const documents = Object.entries(markdown).map(([name, body]) => '## ' + name + '\n' + body)
   const prompt = [...documents, '## New input', input, JSON.stringify(context)].join('\n\n')
   const messages = [

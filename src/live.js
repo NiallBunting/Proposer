@@ -774,6 +774,12 @@ export class Live {
                   if (decide(this.app.options(), 'proposer', call, meta.worker) === 'off')
                     throw Error('Invalid proposal')
                 },
+                // Batch validation and staging share one policy decision.
+                effectivePolicy: (proposal) =>
+                  proposal.connection
+                    ? this.outputPolicy(proposal.connection, proposal.call)
+                    : this.app.planCall(boundEvent, 'proposer', proposal.call).policy,
+                approvalBlocked: () => this.app.approvalBlocked(boundEvent),
                 submit: async (proposals) => {
                   let staged
                   try {
@@ -1075,7 +1081,8 @@ export class Live {
   // Attach every action to an event without an operation: the input's primary slot is
   // used only while free, so resumes and batches never stack two operations on one event.
   // Returns one entry per proposal; external outputs carry their token and connection mode.
-  stageProposals(event, proposals) {
+  // Both privileged roles stage through here: single and batched calls share one path.
+  stageProposals(event, proposals, actor = 'proposer') {
     const writes = []
     const staged = []
     this.b.transaction(() => {
@@ -1091,9 +1098,9 @@ export class Live {
                 event
               )
         if (call.tool === 'memory.note') call.path = call.path.replace(/\.md$/, '-' + target.id + '.md')
-        if (connection) staged.push(this.stageOutput(connection, call, target, true))
+        if (connection) staged.push(this.stageOutput(connection, call, target, actor === 'proposer'))
         else {
-          const token = this.app.submit(target, 'proposer', call)
+          const token = this.app.submit(target, actor, call)
           if (token && call.tool.startsWith('workspace.')) writes.push(token)
           staged.push(null)
         }
@@ -1112,13 +1119,20 @@ export class Live {
     return 'pending'
   }
 
+  // The connection's effective output mode. Validation and staging share it.
+  outputPolicy(connectionId, call) {
+    const c = this.find(connectionId)
+    if (!c || !outputs[c.type].includes(call.tool) || !c.enabled) return 'off'
+    return c[call.tool] || 'ask'
+  }
+
   stageOutput(id, call, chatEvent, proposer) {
     const c = this.find(id)
     if (!c || !outputs[c.type].includes(call.tool) || !c.enabled) throw Error('Output disabled')
     if (this.busy.has(id)) throw Error('Connection busy. Try again shortly.')
     validateOutput(c, call)
     // Every privileged role obeys the same per-connection mode.
-    const policy = c[call.tool] || 'ask'
+    const policy = this.outputPolicy(id, call)
     if (policy === 'off') throw Error('Output is off for this connection')
     const origin = proposer ? JSON.parse(chatEvent.metadata) : null
     const e =

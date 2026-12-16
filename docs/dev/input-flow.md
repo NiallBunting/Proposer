@@ -124,9 +124,13 @@ rejections feed back too: a rejection during a run reaches the next turn as host
 feedback naming only the rejected tools, and a resumed or retried review sees earlier
 proposal outcomes for the input, so neither repeats rejected work. At most one
 approval may be pending per input, and a model response may submit at most one
-approval-requiring operation. Responses that stack a second approval — or one on
-top of an already-pending approval — are rejected whole before any dispatch, with
-host feedback. Independent non-blocking calls batch freely: searches, structured
+approval-requiring operation. The host enforces the slot at staging across every
+approval type — held answers, full disclosures, Ask inspections, internal
+proposals and Ask outputs. Responses that stack a second approval, or one on top
+of an already-pending approval, are rejected whole before any dispatch, with
+host feedback. Allow-mode outputs and structured reader answers never consume the
+slot, so evidence gathering continues while a decision waits. Independent
+non-blocking calls batch freely: searches, structured
 reader batches and allowed inspections run before the approval-requiring call,
 because that call can pause the review. A call may only reference input IDs or
 results an earlier response returned; dependent calls belong in later turns. Each
@@ -146,8 +150,9 @@ calls. PA chat and incoming events share this single allowance; a repeated
 violation fails the review.
 
 The journal keeps the first proposal on the input and links each additional
-proposal through a `proposal.requested` child. The host stages the batch in one
-transaction before executing eligible writes. Each operation has its own approval,
+proposal through a `proposal.requested` child. Both privileged roles stage through
+this one path: single calls and batched calls behave alike, and Allow-mode outputs
+deliver only after the staging transaction commits. Each operation has its own approval,
 expiry and stale-file checks. Two edits to the same file can require a refresh
 after the first is approved. See [proposal limits](../references/approvals.md#proposal-limit).
 
