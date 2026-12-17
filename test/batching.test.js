@@ -3,7 +3,7 @@
 // are rejected, and every model response spends one turn of the budget.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Desktop } from '../src/desktop.js'
@@ -353,7 +353,9 @@ test('identical, unknown and reason-less calls are rejected before dispatch', as
         },
         safe()
       ],
-      /short reason/
+      // Reader calls reach the detailed validation instead of the generic
+      // pre-check message.
+      /Add a short 'reason'/
     ]
   ]) {
     const turns = []
@@ -965,4 +967,214 @@ test('a pending approval blocks every other approval path but not evidence gathe
   assert.equal(turns[5].workspaceResults.length, 0)
   assert.equal(s.desk.app.pending().length, 1)
   assert.equal(s.stateOf(id), 'done')
+})
+// --------------------- single calls receive the same recoverable guidance
+
+test('a single malformed proposal receives host guidance and another turn', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[3]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1)
+        return {
+          name: 'create_task',
+          args: { project: '@memory', title: 'Collect order 42', reason: 'Needed.', extra: 'x' }
+        }
+      if (turns.length === 2) return task('Collect order 42')
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Order 42 needs follow-up.')
+  await s.live.evaluate()
+  assert.equal(turns.length, 3)
+  // The validator's own host-authored message, without a redundant tool prefix.
+  assert.equal(guidanceOf(turns[1]), 'create_task takes only project, title and a reason.')
+  assert.equal(turns[1].turnsUsed, 1)
+  const [op] = s.desk.app.pending()
+  assert.equal(op.call.tool, 'projects.create_task')
+  assert.equal(s.stateOf(id), 'done')
+  assert.equal(s.live.b.one('SELECT count(*) AS n FROM review_failures WHERE event=?', id).n, 0)
+})
+
+test('a single call to an unoffered tool receives guidance and another turn', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[3]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1) return { name: 'send_message', args: { reason: 'Try it.' } }
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Order 42 needs follow-up.')
+  await s.live.evaluate()
+  assert.equal(turns.length, 2)
+  assert.equal(guidanceOf(turns[1]), 'Use offered functions with valid arguments and a short reason.')
+  assert.equal(s.stateOf(id), 'no_action_needed')
+  assert.equal(s.live.b.one('SELECT count(*) AS n FROM review_failures WHERE event=?', id).n, 0)
+})
+
+test('a malformed reply receives guidance and never echoes the rejected content', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      const chatTurns = turns.filter((x) => x.worker === 'chat.received')
+      if (state.worker === 'chat.received')
+        return chatTurns.length === 1
+          ? { name: 'reply', args: { reason: 'Done', message: 'CANARY-REPLY', extra: 'x' } }
+          : { name: 'reply', args: { reason: 'Done', message: 'All checked.' } }
+      return finish()
+    }
+  })
+  s.receive('ev1', 'Flight confirmed.')
+  await s.live.evaluate()
+  const id = await s.live.chat('Anything to note?')
+  const chatTurns = turns.filter((state) => state.worker === 'chat.received')
+  assert.equal(chatTurns.length, 2)
+  assert.match(guidanceOf(chatTurns[1]) ?? '', /reply needs a nonempty 'message'/)
+  assert.doesNotMatch(JSON.stringify(chatTurns[1]), /CANARY-REPLY/)
+  assert.doesNotMatch(JSON.stringify(s.live.b.trace(id)), /CANARY-REPLY/)
+  // The corrected reply ends the chat turn.
+  assert.equal(s.live.b.trace(id).steps.at(-1).reply, 'All checked.')
+})
+
+test('a repeated action receives guidance instead of a duplicate', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[3]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length <= 2) return task('Collect order 42')
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Order 42 needs follow-up.')
+  await s.live.evaluate()
+  assert.equal(turns.length, 3)
+  assert.equal(
+    guidanceOf(turns[2]),
+    'Do not repeat an action already recorded or proposed this run; choose different work or finish.'
+  )
+  assert.equal(s.desk.app.pending().length, 1)
+  assert.equal(s.stateOf(id), 'done')
+})
+
+test('a malformed finish receives guidance and never echoes the rejected content', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[3]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1)
+        return { name: 'no_action_needed', args: { reason: 'Done', body: 'CANARY-PRIVATE' } }
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Order 42 needs follow-up.')
+  await s.live.evaluate()
+  assert.equal(turns.length, 2)
+  assert.equal(
+    guidanceOf(turns[1]),
+    'Remove extra arguments; no_action_needed accepts only an optional short reason.'
+  )
+  assert.doesNotMatch(JSON.stringify(turns[1]), /CANARY-PRIVATE/)
+  assert.doesNotMatch(JSON.stringify(s.live.b.trace(id)), /CANARY-PRIVATE/)
+  assert.equal(s.stateOf(id), 'no_action_needed')
+  assert.equal(s.live.b.one('SELECT count(*) AS n FROM review_failures WHERE event=?', id).n, 0)
+})
+
+// --------------------------------- reader arguments reach detailed validation
+
+test('a single reader call missing its reason reaches the detailed validation', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[3]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1)
+        return {
+          name: 'safetype',
+          args: { questions: [{ type: 'integer', prompt: 'How many?', min: 0, max: 10 }] }
+        }
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Order 42 needs follow-up.')
+  await s.live.evaluate()
+  assert.equal(turns.length, 2)
+  assert.equal(
+    guidanceOf(turns[1]),
+    "safetype: Add a short 'reason' of up to 500 characters explaining what this reader call checks."
+  )
+  // The invalid request consumed a model turn but no reader round.
+  assert.equal(turns[1].turnsUsed, 1)
+  assert.equal(turns[1].roundsLeft, 3)
+  assert.deepEqual(turns[1].history, [])
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+test('a batch reports every malformed reader call together', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[3]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1)
+        return [
+          {
+            name: 'safetype',
+            args: { questions: [{ type: 'integer', prompt: 'How many?', min: 0, max: 10 }] }
+          },
+          { name: 'safetype', args: { reason: 'Check it.', questions: [] } }
+        ]
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Order 42 needs follow-up.')
+  await s.live.evaluate()
+  assert.equal(turns.length, 2)
+  const guidance = guidanceOf(turns[1]) ?? ''
+  assert.match(guidance, /safetype: Add a short 'reason'/)
+  assert.match(guidance, /safetype: 'questions' must be an array with 1–10 questions\./)
+  assert.equal(turns[1].roundsLeft, 3)
+  assert.deepEqual(turns[1].history, [])
+  assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+// ------------------------- batch preflight never partially executes a batch
+
+test('a batch whose action cannot be planned executes nothing', async (t) => {
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[3]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1)
+        return [
+          safe('How many?'),
+          {
+            name: 'write',
+            args: { project: '@memory', path: 'MEMORY.md/sub.md', after: 'x', reason: 'Plan fails' }
+          }
+        ]
+      return finish()
+    }
+  })
+  const id = s.receive('ev1', 'Order 42 needs follow-up.')
+  await s.live.evaluate()
+  assert.equal(turns.length, 2)
+  assert.equal(
+    guidanceOf(turns[1]),
+    'write: this action cannot be prepared for this review; choose a different action or finish.'
+  )
+  // Nothing in the batch ran: no reader round, no staged operation, no file.
+  assert.equal(turns[1].roundsLeft, 3)
+  assert.deepEqual(turns[1].history, [])
+  assert.equal(s.desk.app.pending().length, 0)
+  assert.equal(existsSync(join(s.home, 'evil.md')), false)
+  assert.equal(s.live.b.one('SELECT count(*) AS n FROM review_failures WHERE event=?', id).n, 0)
+  assert.equal(s.stateOf(id), 'no_action_needed')
 })

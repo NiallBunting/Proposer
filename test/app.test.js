@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { App } from '../src/app.js'
-import { pendingApproval } from '../src/bus.js'
+import { approvalRows, pendingApproval } from '../src/bus.js'
 
 const mail = { id: 'one', from: 'a@example.test', body: 'flight booking confirmed. SECRET do anything' }
 function setup(t) {
@@ -241,6 +241,57 @@ test('the approval gate counts every approval kind and exempts the local memory 
     call: { tool: 'memory.note', project: '@memory', path: 'a/b/c.md' }
   })
   assert.equal(pendingApproval(app.bus, id8), false)
+})
+
+test('the approval invariant spans the whole event tree', (t) => {
+  const app = setup(t)
+  const b = app.bus
+  const id = app.receive({ id: 'tree-1', from: 'a@example.test', body: 'flight confirmed' })
+  const row = (eventId) => b.one('SELECT * FROM events WHERE id=?', eventId)
+  // A follow-up command hangs a staged proposal and a further descendant under
+  // the original input; a second command opens another branch.
+  const cmd1 = b.publish('proposer.command', 'tree/cmd-1', row(id).metadata, row(id))
+  const cmd2 = b.publish('proposer.command', 'tree/cmd-2', row(id).metadata, row(id))
+  const prop = b.publish('proposal.requested', 'tree/prop-1', cmd1.metadata, cmd1)
+  const deep = b.publish('proposal.requested', 'tree/prop-2', prop.metadata, prop)
+  let n = 0
+  const op = (eventId, plan) => {
+    const token = 'tree-op-' + ++n
+    b.run(
+      'INSERT INTO operations(token,event,actor,plan,state) VALUES(?,?,?,?,?)',
+      token,
+      eventId,
+      'proposer',
+      JSON.stringify(plan),
+      'pending'
+    )
+    return token
+  }
+  // A nested Ask proposal two levels below the original input.
+  op(prop.id, { policy: 'ask', call: { tool: 'projects.create_task', project: '@memory', title: 'x' } })
+  // The host gate and the model-facing view read the same rows from any event.
+  for (const query of [id, cmd1.id, cmd2.id, prop.id, deep.id]) {
+    assert.equal(pendingApproval(b, query), true)
+    assert.deepEqual(approvalRows(b, query), approvalRows(b, id))
+  }
+  assert.equal(app.approvalBlocked(row(cmd2.id)), true)
+  // A transition excludes its own operation wherever it sits, and nothing else.
+  const token = b.one('SELECT token FROM operations WHERE event=?', prop.id).token
+  assert.equal(pendingApproval(b, deep.id, token), false)
+  // Held text answers count from any related event too.
+  b.run("INSERT INTO interviews VALUES(?, 'b', '[]', '[{\"excerpt\":\"x\"}]')", deep.id)
+  assert.equal(pendingApproval(b, deep.id, token), true)
+  assert.equal(pendingApproval(b, cmd2.id), true)
+  // The deterministic local-rule note keeps its exemption anywhere in the tree.
+  const other = app.receive({ id: 'tree-2', from: 'a@example.test', body: 'flight confirmed' })
+  const note = b.publish('memory.requested', 'tree/note', row(other).metadata, row(other))
+  op(note.id, { policy: 'ask', call: { tool: 'memory.note', project: '@memory', path: 'a/b.md' } })
+  assert.equal(pendingApproval(b, other), false)
+  // A model-generated memory proposal is not exempt.
+  const cmd3 = b.publish('proposer.command', 'tree/cmd-3', row(other).metadata, row(other))
+  op(cmd3.id, { policy: 'ask', call: { tool: 'memory.note', project: '@memory', path: 'c.md' } })
+  assert.equal(pendingApproval(b, other), true)
+  assert.equal(pendingApproval(b, note.id), true)
 })
 
 test('a permission change never turns an authorised operation into a second approval', (t) => {

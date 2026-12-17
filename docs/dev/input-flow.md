@@ -96,6 +96,10 @@ tasks to the default. Personal facts use the separately approved memory_note too
 These routing instructions guide the model. The host still checks destination scope. The
 introduction uses the journal arrival time in UTC, the hint and a hidden email address
 unless the owner grants [sender disclosure](../references/approvals.md#sender-disclosure).
+Each input tool may attach one host-checked sentence at the end of the introduction.
+Calendar events carry validated start and end times; file changes carry the edited-line
+count and file length. [input-facts](../../src/input-facts.js) parses and validates every
+value, so a fact that cannot be checked is dropped rather than guessed.
 [Contact rules](../../src/contacts.js) preserve local-part case and lowercase domains.
 Fresh messages queue one independent request per unknown address. The owner view
 loads pending addresses on demand. The host resolves the captured sender at each
@@ -119,11 +123,12 @@ the batch. Inspection, reader calls, replies and abstention remain separate turn
 An incoming review continues after an action is recorded: each action is submitted
 immediately, the model sees the actions taken this run and may gather more evidence
 or act again. It finishes with `no_action_needed`, a reply to a command, or the
-tool budget. Repeating an action already recorded this run fails the review. Owner
+model-turn budget. Repeating an action already recorded or proposed this run
+receives host guidance instead of duplicating work. Owner
 rejections feed back too: a rejection during a run reaches the next turn as host
 feedback naming only the rejected tools, and a resumed or retried review sees earlier
 proposal outcomes for the input, so neither repeats rejected work. At most one
-approval may be pending per input, and a model response may submit at most one
+approval may be pending per input and its whole event tree, and a model response may submit at most one
 approval-requiring operation. The host enforces the slot at staging and at any
 later transition that creates an approval requirement — an authorised or
 evaluating operation rechecked after a permission change never queues a second
@@ -179,7 +184,8 @@ After the third round reader tools disappear. Workspace inspection has its own b
 `no_action_needed` records a reason and finishes the review; with earlier actions
 the event ends done, otherwise it settles without an operation.
 `create_task` and `memory_note` submit proposals to policy when enabled and in scope.
-The host chooses the memory path. A malformed call fails the review.
+The host chooses the memory path. A malformed call receives the same correction
+guidance as any other invalid argument.
 
 The host reserves each of three rounds in SQLite before dispatch.
 A malformed batch on an offered reader tool gets a correction before dispatch;
@@ -222,7 +228,7 @@ reasoning or rejected payloads.
 ## Follow-up commands and workspace calls
 
 The desktop owner handler publishes a `proposer.command` child of a captured input.
-Each child uses its own interview, tool budget and approval. Its reader uses the
+Each child uses its own interview, model-turn budget and approval. Its reader uses the
 parent quarantine record. The Proposer receives the current command and up to six
 previous turns from this input, including checked answers, decisions and results.
 Model bindings prevent reuse of another model's interview. The parent cannot expire

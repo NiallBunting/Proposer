@@ -322,6 +322,7 @@ export async function runAgents({
   memory,
   task,
   text,
+  note,
   fields = {},
   fileId,
   actions,
@@ -583,7 +584,11 @@ export async function runAgents({
     for (const item of calls) {
       const { name, args } = item
       const reason = name === 'ask' ? 'Ask the reader for a specific answer.' : args?.reason
-      if (!offered.some((t) => t.function.name === name) || !bounded(reason, 500))
+      if (!offered.some((t) => t.function.name === name))
+        return reject('Use offered functions with valid arguments and a short reason.')
+      // Reader calls carry their own detailed checks, including the reason, so
+      // their specific guidance reaches the model instead of this pre-check.
+      if (!Object.hasOwn(readerTools, name) && !bounded(reason, 500))
         return reject('Use offered functions with valid arguments and a short reason.')
       if (name === 'search_inputs') {
         if (!searchRequestValid(args)) return reject('Invalid input search request.')
@@ -630,14 +635,23 @@ export async function runAgents({
       try {
         proposal = checkedProposal(item)
       } catch (error) {
-        return reject(name + ': ' + (error?.message || 'Invalid proposal'))
+        return reject(proposalGuidance(name, error?.message))
       }
       if (!proposal) return reject(name + ': unavailable or invalid for this review.')
       const effect = name === 'memory_note' ? args.body : [proposal.connection, proposal.call]
       if (effects.some((previous) => isDeepStrictEqual(previous, effect)) || repeated(effect))
-        return reject('Invalid proposal.')
-      // The effective host policy decides approval, not the tool name.
-      const policy = actions.effectivePolicy(proposal)
+        return reject(REPEATED_ACTION)
+      // The effective host policy decides approval, not the tool name. Planning
+      // can fail on workspace state; report it recoverably without echoing
+      // private exception details, so no call in the batch is dispatched.
+      let policy
+      try {
+        policy = actions.effectivePolicy(proposal)
+      } catch {
+        return reject(
+          name + ': this action cannot be prepared for this review; choose a different action or finish.'
+        )
+      }
       if (policy === 'off') return reject('Invalid proposal.')
       effects.push(effect)
       proposalCalls++
@@ -782,6 +796,12 @@ export async function runAgents({
     log({ actor, outcome: guidance })
     return true
   }
+  // Validator messages are host-authored format guidance. Keep them intact;
+  // never prepend a second tool name or echo rejected content.
+  const proposalGuidance = (name, message) =>
+    message?.startsWith(name) ? message : name + ': ' + (message || 'Invalid proposal')
+  const REPEATED_ACTION =
+    'Do not repeat an action already recorded or proposed this run; choose different work or finish.'
   // Terminal calls end the response by themselves and are never batched.
   const terminalOnly = new Set(['reply', 'no_action_needed'])
   const inspect = Object.keys(inspections)
@@ -826,7 +846,7 @@ export async function runAgents({
       ...(readerValidationError && { readerValidationError }),
       workspaceResults,
       markdown,
-      input: worker ? description : inputIntro(source, time, hint, sender, fileId),
+      input: worker ? description : inputIntro(source, time, hint, sender, fileId, note),
       source,
       description,
       projects,
@@ -920,10 +940,28 @@ export async function runAgents({
     }
     const { name, args } = toolCall
     const reason = name === 'ask' ? 'Ask the reader for a specific answer.' : args?.reason
-    if (!tools.some((t) => t.function.name === name) || !bounded(reason, 500))
-      throw Error('Invalid proposer call')
+    // Single calls and batches report the same recoverable problems: host-authored
+    // guidance and another model turn. Reader calls validate their own arguments,
+    // including the reason, inside readerPrep.
+    if (
+      !tools.some((t) => t.function.name === name) ||
+      (!Object.hasOwn(readerTools, name) && !bounded(reason, 500))
+    ) {
+      if (!correct('Use offered functions with valid arguments and a short reason.'))
+        throw Error('Invalid proposer call')
+      continue
+    }
     const decision = { actor, agent: chat.name, reason, toolCall }
     if (name === 'search_inputs') {
+      if (!searchRequestValid(args)) {
+        if (!correct('Invalid input search request; supply a query of up to 180 characters and a reason.'))
+          throw Error('Invalid proposal')
+        continue
+      }
+      if (search.results.length >= searchLimit) {
+        if (!correct('The retained input search limit is reached.')) throw Error('Invalid proposal')
+        continue
+      }
       search.search(args)
       continue
     }
@@ -933,8 +971,15 @@ export async function runAgents({
         typeof args.message !== 'string' ||
         !args.message.trim() ||
         args.message.length > 4000
-      )
-        throw Error('Invalid reply')
+      ) {
+        if (
+          !correct(
+            "reply needs a nonempty 'message' of up to 4000 characters; supply only the reason and message arguments."
+          )
+        )
+          throw Error('Invalid reply')
+        continue
+      }
       log({
         ...decision,
         tainted: true,
@@ -952,12 +997,19 @@ export async function runAgents({
       return takenActions.length
     }
     if (inspect.includes(name)) {
-      const policy = validateInspection(
-        actions.options,
-        actions.extras.length ? [...projects, '@extra'] : projects,
-        name,
-        args
-      )
+      let policy
+      try {
+        policy = validateInspection(
+          actions.options,
+          actions.extras.length ? [...projects, '@extra'] : projects,
+          name,
+          args
+        )
+      } catch {
+        // The same recoverable guidance a batched inspection receives.
+        if (!correct('Unavailable workspace inspection.')) throw Error('Invalid proposal')
+        continue
+      }
       if (policy === 'ask' && actions.approvalBlocked()) {
         ownerNotice =
           'An approval is already pending for this input. The inspection was not queued. Wait for the owner decision or finish.'
@@ -989,7 +1041,14 @@ export async function runAgents({
       await inspectOnce(name, args)
       continue
     }
-    const proposal = checkedProposal(toolCall)
+    let proposal
+    try {
+      proposal = checkedProposal(toolCall)
+    } catch (error) {
+      // Validator messages are host-authored format guidance; nothing dispatched yet.
+      if (!correct(proposalGuidance(name, error?.message))) throw error
+      continue
+    }
     if (!proposal && !Object.hasOwn(readerTools, name) && name !== 'no_action_needed') {
       // A proposal-shaped call matched nothing, e.g. an output without an eligible
       // connection. Reader calls and abstentions are handled below, not here.
@@ -1000,7 +1059,10 @@ export async function runAgents({
     if (proposal) {
       const { call, connection, step } = proposal
       const effect = name === 'memory_note' ? args.body : [connection, call]
-      if (repeated(effect)) throw Error('Invalid proposal')
+      if (repeated(effect)) {
+        if (!correct(REPEATED_ACTION)) throw Error('Invalid proposal')
+        continue
+      }
       // Single and batched calls share one execution path. Every privileged role
       // obeys the connection mode: Allow delivers once staging commits, Ask waits.
       let held
@@ -1021,7 +1083,11 @@ export async function runAgents({
       continue
     }
     if (name === 'no_action_needed') {
-      if (!only(args, 'reason')) throw Error('Unexpected arguments')
+      if (!only(args, 'reason')) {
+        if (!correct('Remove extra arguments; no_action_needed accepts only an optional short reason.'))
+          throw Error('Unexpected arguments')
+        continue
+      }
       bus.transaction(() => {
         log({
           ...decision,

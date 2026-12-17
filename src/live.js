@@ -4,6 +4,7 @@ import { activeModels } from './models.js'
 import { inspectWorkspace, extraNames } from './workspace-tools.js'
 import { capabilities, localCommand, assistantTurn, modelSignature } from './assistant.js'
 import { fileContext, fileChange, capture } from './file-input.js'
+import { inputNote } from './input-facts.js'
 import { workerRuns } from './jobs.js'
 import { runAgents, textLimit } from './agents.js'
 import { dream, dreamLimits, dreamerRules, jobs, reviewEvidence, recordDream } from './dream.js'
@@ -663,6 +664,8 @@ export class Live {
               : input.topic === 'file.changed'
                 ? fileContext(raw)
                 : raw.body.slice(0, textLimit)
+            // One checked sentence of source facts rides at the end of the input line.
+            const note = inputNote(input.topic, raw)
             const projects = source?.project ? [source.project] : this.app.files.projects().concat('@memory')
             if (dreaming && options.dreamChats) evidence = reviewEvidence(this.app, input.id, models)
             const markdown = { ...keyContext(this.app.files) }
@@ -830,10 +833,11 @@ export class Live {
               time: input.created + ' UTC',
               markdown,
               meta,
-              memory,
-              task,
-              text,
-              description: dreaming ? jobs[meta.name] : (meta.job?.title ?? meta.description),
+                memory,
+                task,
+                text,
+                note,
+                description: dreaming ? jobs[meta.name] : (meta.job?.title ?? meta.description),
               projects
             })
             // Actions are submitted as they are recorded. Only the eligibility report remains.

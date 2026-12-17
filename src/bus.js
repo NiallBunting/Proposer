@@ -146,38 +146,54 @@ export class Bus {
   }
 }
 
-// One outstanding human approval per input. Counts decisions waiting on the
-// owner or reviewer — internal proposals, outputs, inspections and held text
-// answers — on the input and its related child events. Allow-mode externals
-// need no decision and structured reader answers are never held, so neither
-// consumes a slot. The simultaneous local-rule note keeps its own
-// memory.requested event by design and is excluded.
+// One outstanding human approval per input and its entire event tree. Counts
+// decisions waiting on the owner or reviewer — internal proposals, outputs,
+// inspections and held text answers — on the original root input and every
+// descendant, however deep the operation is nested (commands, staged
+// proposals and outputs each attach to events). Allow-mode externals need no
+// decision and structured reader answers are never held, so neither consumes
+// a slot. The simultaneous local-rule note keeps its own memory.requested
+// event by design and is excluded.
 //
 // The host gate and the model-facing approval view read these same rows, so
 // what the model is told cannot drift from what staging enforces. A
 // transition that would create an approval passes exceptToken to exclude the
 // operation it is transitioning.
 export function approvalRows(bus, eventId, exceptToken = null) {
-  const anchor = bus.one('SELECT parent FROM events WHERE id=?', eventId)?.parent ?? eventId
+  // Resolve the original root input: the check covers the whole tree no
+  // matter which related event initiates it. The hops ceiling bounds the walk
+  // and the strict-increase condition below keeps the recursion finite.
+  let root = eventId
+  for (let depth = 0; depth < 8; depth++) {
+    const row = bus.one('SELECT parent, hops FROM events WHERE id=?', root)
+    if (!row || row.parent == null || row.hops === 0) break
+    root = row.parent
+  }
+  const tree = `WITH RECURSIVE tree(id, hops) AS (
+      SELECT id, hops FROM events WHERE id=?
+      UNION ALL
+      SELECT e.id, e.hops FROM events e JOIN tree t ON e.parent=t.id
+      WHERE e.hops > t.hops AND e.topic != 'memory.requested'
+    )`
   return {
     operations: bus.all(
-      `SELECT json_extract(plan,'$.call.tool') AS tool FROM operations
-       WHERE (event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic!='memory.requested'))
+      `${tree}
+       SELECT json_extract(plan,'$.call.tool') AS tool FROM operations
+       WHERE event IN (SELECT id FROM tree)
        AND (? IS NULL OR token<>?)
        AND (
          (state='pending'
            AND NOT coalesce(json_extract(plan,'$.external')=1 AND json_extract(plan,'$.policy')='allow', 0))
          OR (state='evaluating' AND coalesce(json_extract(plan,'$.policy')='ask', 0))
        )`,
-      anchor,
-      anchor,
+      root,
       exceptToken,
       exceptToken
     ),
     heldAnswers: bus.one(
-      "SELECT count(*) AS n FROM interviews WHERE pending!='[]' AND (event=? OR event IN (SELECT id FROM events WHERE parent=?))",
-      anchor,
-      anchor
+      `${tree}
+       SELECT count(*) AS n FROM interviews WHERE pending!='[]' AND event IN (SELECT id FROM tree)`,
+      root
     ).n
   }
 }

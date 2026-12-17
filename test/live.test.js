@@ -1347,10 +1347,14 @@ test('each disabled reader tool is omitted and rejected before dispatch', async 
     assert.equal(desk.app.options()[key], true)
     assert.throws(() => set('off'), /Invalid setting/)
     set(false)
+    // A disabled tool is never offered; the unavailability is reported as
+    // recoverable guidance and the turn budget stops a fixed retry loop.
+    desk.dispatch('settings', { key: 'toolBudget', value: 2, base: desk.snapshot().config })
     await live.evaluate()
     for (const { name } of calls) assert.equal(offered.includes(name), name !== call.name)
     assert.equal(requests, 0)
-    assert.equal(live.b.trace(id).event.state, 'failed')
+    assert.equal(live.b.trace(id).event.state, 'done')
+    assert.equal(desk.app.pending().length, 0)
     assert.equal(desk.dispatch('trace', { id }).disclosures.length, 0)
   }
 })
@@ -1648,7 +1652,7 @@ test('memory-only proposer uses the host path and a separate approval even under
   assert.equal(desk.app.review(op.token, true), 'executed')
 })
 
-test('mixed methods, unavailable tools and extra arguments fail before dispatch', async (t) => {
+test('mixed methods, unavailable tools and extra arguments are corrected before dispatch', async (t) => {
   const date = { type: 'date', prompt: 'When?' }
   for (const [call, terminal] of [
     // Correctable reader problems repeat until the budget stops the review.
@@ -1674,9 +1678,11 @@ test('mixed methods, unavailable tools and extra arguments fail before dispatch'
     ],
     [askBatch([{ type: 'enum', options: ['a', 'b'], prompt: 'Which?' }]), 'done'],
     [askBatch([{ type: 'boolean', prompt: 'Ready?' }]), 'done'],
-    // Unoffered tools and malformed terminal calls still fail closed.
-    [askBatch([{ type: 'noul', prompt: 'Ready?' }], 'systemone'), 'failed'],
-    [{ name: 'no_action_needed', args: { reason: 'Done', body: 'extra' } }, 'failed']
+    // Unoffered tools and malformed terminal calls receive the same
+    // recoverable guidance; with the model turning the same call back, the
+    // budget stops the review without dispatching anything.
+    [askBatch([{ type: 'noul', prompt: 'Ready?' }], 'systemone'), 'done'],
+    [{ name: 'no_action_needed', args: { reason: 'Done', body: 'extra' } }, 'done']
   ]) {
     let reads = 0
     const { live, desk, id } = agentSetup(t, {
@@ -1955,10 +1961,13 @@ test('workspace tool switches exclude unavailable calls and reject fabricated wr
       }
     })
     desk.dispatch('settings', { key: 'workspaceTools', value: false, base: desk.snapshot().config })
+    // Unavailable tools are reported as recoverable guidance; the fixed retry
+    // loop ends when the turn budget stops the review. Nothing is dispatched.
+    desk.dispatch('settings', { key: 'toolBudget', value: 2, base: desk.snapshot().config })
     await live.evaluate()
     const trace = live.b.trace(id)
     assert.ok(!trace.steps.find((s) => s.proposerRequest).tools.includes(name))
-    assert.equal(trace.event.state, 'failed')
+    assert.equal(trace.event.state, 'done')
     assert.equal(desk.app.pending().length, 0)
   }
 })
@@ -2218,12 +2227,11 @@ test('Dreamer queues all five model turns in order and carries each reply into t
   assert.ok(chat.earlier.every((t) => JSON.parse(t.event.metadata).runId === last.metadata.runId))
 })
 
-test('owner can retry a failed review once without feeding rejected arguments back', async (t) => {
+test('owner can retry a failed review once without leaking provider details', async (t) => {
   let turns = 0
   const { live, desk, id } = agentSetup(t, {
-    proposerTurn: async (c, k, s, state) => {
-      assert.doesNotMatch(JSON.stringify(state), /private draft/)
-      if (++turns === 1) return { name: 'no_action_needed', args: { reason: 'Done', body: 'private draft' } }
+    proposerTurn: async () => {
+      if (++turns === 1) throw Error('upstream failed for https://secret-provider.test/private')
       return finish()
     }
   })
@@ -2231,10 +2239,8 @@ test('owner can retry a failed review once without feeding rejected arguments ba
   const trace = () => desk.dispatch('trace', { id })
   const retry = () => desk.dispatch('retryReview', { id })
   assert.equal(trace().canRetry, true)
-  assert.equal(trace().failures[0].message, 'Unexpected arguments')
-  assert.equal(trace().failures[0].calls[0].name, 'no_action_needed')
-  assert.match(trace().failures[0].calls[0].args, /private draft/)
-  assert.doesNotMatch(JSON.stringify(live.b.trace(id)), /private draft/)
+  assert.equal(trace().failures[0].message, 'Unexpected review error (private details omitted)')
+  assert.doesNotMatch(JSON.stringify(trace().failures), /secret-provider/)
   retry()
   assert.throws(retry, /cannot be retried/)
   await live.evaluate()
@@ -3366,6 +3372,7 @@ test('Dreamer files private notes under @memory/dreamer and cannot touch host re
     }
   })
   add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  desk.dispatch('settings', { key: 'toolBudget', value: 2, base: desk.snapshot().config })
   const run = async () => {
     desk.dispatch('dream', { name: 'reflection' })
     await live.evaluate()
@@ -3379,12 +3386,17 @@ test('Dreamer files private notes under @memory/dreamer and cannot touch host re
   // Host session records are reserved, and the persona lives in settings, out of the dreamer's reach.
   path = 'dreamer/dreams/hosted.md'
   const second = await run()
-  assert.equal(second.state, 'failed')
+  // A reserved destination is refused as recoverable guidance; the fixed
+  // retry loop ends at the budget and nothing is written.
+  assert.equal(second.state, 'done')
+  assert.equal(desk.app.files.read(path, '@memory'), '')
   assert.deepEqual(turns[1].previousActivity, [])
   assert.deepEqual(desk.dispatch('trace', { id: second.id, chat: true }).earlier, [])
   assert.match(desk.app.options().dreamerPrompt, /Proposer/)
   path = '../memory/USER.md'
-  assert.equal((await run()).state, 'failed')
+  // An escaping path is refused as recoverable guidance; the host record stays untouched.
+  assert.equal((await run()).state, 'done')
+  assert.doesNotMatch(desk.app.files.read('USER.md', '@memory'), /Tentative preference/)
   path = 'dreamer/another.md'
   desk.dispatch('settings', { key: 'workspace.write', value: 'off', base: desk.snapshot().config })
   await run()

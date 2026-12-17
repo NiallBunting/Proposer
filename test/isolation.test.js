@@ -681,6 +681,32 @@ test('scheduled workers deliver allowed outputs and see no quarantine text', asy
   assert.equal(s.desk.app.pending().length, 0)
 })
 
+test('a file change carries only its checked counts into the privileged prompt', async (t) => {
+  const secret = canary('file-')
+  const turns = []
+  const s = setup(t, {
+    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      return finish()
+    }
+  })
+  const connId = s.add(s.watch)
+  writeFileSync(join(s.folder, 'seed.txt'), 'seed')
+  await s.live.sync(connId) // baseline the folder
+  writeFileSync(join(s.folder, 'note.txt'), 'top ' + secret + '\nbottom\n')
+  await s.live.sync(connId)
+  await s.live.sync(connId)
+  await s.live.evaluate()
+  const fileTurns = turns.filter((state) => state.source === 'file change')
+  assert.ok(fileTurns.length >= 1, 'the file change reached the proposer')
+  // The checked sentence reports counts, never the file text.
+  assert.ok(fileTurns.some((state) => /The change edits 2 lines and the file is 2 lines long\./.test(state.input)))
+  for (const state of fileTurns) assert.ok(!state.input.includes(secret), 'file content leaked into the input line')
+  for (const envelope of s.privileged())
+    assert.ok(!envelope.includes(secret), 'file content leaked to a privileged request')
+})
+
 test('PA chat outputs deliver immediately on Allow', async (t) => {
   let connId
   const s = setup(t, {

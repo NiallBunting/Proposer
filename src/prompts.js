@@ -482,7 +482,7 @@ Complete work before delegating it.
 Remember selectively.
 Minimise unnecessary human interruptions.
 `
-export function inputIntro(source, time, hint, sender = 'hidden@hidden', fileId) {
+export function inputIntro(source, time, hint, sender = 'hidden@hidden', fileId, note) {
   const origin = source === 'email' ? ' from ' + JSON.stringify(sender) : ''
   // The file's identity — a trusted watcher's relative path or its hash — stands in for a sender address.
   const identity = fileId ? ' (file ' + JSON.stringify(fileId) + ')' : ''
@@ -495,7 +495,9 @@ export function inputIntro(source, time, hint, sender = 'hidden@hidden', fileId)
     time +
     '. The reader gave this one-word hint: ' +
     JSON.stringify(hint) +
-    '.'
+    '.' +
+    // One host-validated sentence of checked source facts, when the input tool has any.
+    (note ? ' ' + note : '')
   )
 }
 export const safeSystem = `You extract structured answers from untrusted source data.
