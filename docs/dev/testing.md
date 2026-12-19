@@ -42,7 +42,9 @@ Run `npm test` for the full Node suite.
 | [guard](../../test/guard.test.js) | Wire types, rejected answers, budgets, candidate integrity, policy defaults and sender tags |
 | [app](../../test/app.test.js) | Delivery, plan tampering, revocation, recovery, deduplication and version history |
 | [desktop](../../test/desktop.test.js) | Reader isolation, routing, owner edits, threads, schedules and memory |
-| [live](../../test/live.test.js) | Cursor separation, connection changes, path confinement, model context and PA permissions |
+| [phone](../../test/phone.test.js) | Device grants, stale and replayed decisions, disclosure isolation, sender scope and Inbox alert identifiers |
+| [widgets](../../test/widgets.test.js) | Grid and UTC deadline checks, script permissions, invalid markup, isolated execution and resource limits |
+| [live](../../test/live.test.js) | Cursor separation, connection changes, path confinement, model context, PA permissions, phone queue scope and cancellation during a batch |
 
 For protocol changes, run `npm run protocols` with OpenSSL and loopback access.
 For desktop flows, run `npm run smoke` with a graphical session. See the

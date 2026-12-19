@@ -1,6 +1,8 @@
+import { CallFields, FileChanges } from './approval.jsx'
+import { describeApproval, describeDisclosure } from '../src/approval-labels.js'
 import { isReviewFailure } from './timeline.js'
-import Timeline, { ProposerChat, ReviewFailure } from './timeline.jsx'
-import Chat, { Decision } from './chat.jsx'
+import Timeline, { ReviewFailure } from './timeline.jsx'
+import Chat, { ChatNav, hasDraft, selectedChat } from './chat.jsx'
 import Scheduled from './scheduled.jsx'
 import Settings, { Waiting } from './settings.jsx'
 import React, { useEffect, useState, useRef, useContext, createContext } from 'react'
@@ -40,6 +42,7 @@ import {
   ArrowLeft,
   SlidersHorizontal,
   Pencil,
+  Trash2,
   Database,
   Cog
 } from 'lucide-react'
@@ -49,7 +52,7 @@ const ctx = createContext()
 const useApp = () => useContext(ctx)
 const nav = {
   Overview: LayoutDashboard,
-  Approvals: Inbox,
+  Inbox,
   'To-do': CircleCheck,
   Projects: FolderClosed,
   Memory: Brain,
@@ -79,13 +82,6 @@ const actors = {
   dream: 'Dream worker',
   owner: 'You'
 }
-const actionTitle = (op) =>
-  (op.inspection && 'Run ' + op.call.tool + ' for this input') ||
-  op.call.title ||
-  op.call.name ||
-  (op.call.tool.startsWith('workspace.') && op.call.path) ||
-  (op.call.tool === 'memory.note' && 'Save unverified memory note') ||
-  (op.call.job ? 'Memory · ' + op.call.job : 'Update project summary')
 const date = (s) =>
   new Date(s.replace(' ', 'T') + 'Z').toLocaleString(undefined, {
     day: 'numeric',
@@ -178,18 +174,27 @@ function MemoryUsage() {
   )
 }
 function Root() {
-  const [sidebar, mount] = useState(null)
+  const [opening, starting] = useState(false)
   const [data, set] = useState(),
     [page, setPage] = useState('Overview'),
     [modal, open] = useState(),
     [toast, notify] = useState(''),
     [collapsed, fold] = useState(false),
+    [initialFile, setInitialFile] = useState(null),
     [project, select] = useState(null)
   const safeToLeave = () =>
     !document.querySelector('.editorPane[data-dirty="true"]') || confirm('Discard unsaved edits?')
-  const go = (name, id = null) => {
+  const go = (name, id = null, file = null) => {
     if (!safeToLeave()) return
+    // Leaving a chat the owner never wrote to leaves nothing behind.
+    const here =
+      page === 'Chat' ? selectedChat({ threads: data.threads, storage: data.storage, project }) : null
+    const next =
+      name === 'Chat' ? selectedChat({ threads: data.threads, storage: data.storage, project: id }) : null
+    if (here && here.id !== next?.id && here.title === 'New chat' && !here.archived && !hasDraft(data.storage, here.id))
+      run('thread', { drop: here.id })
     open(null)
+    setInitialFile(file)
     setPage(name)
     select(id)
     document.querySelector('main')?.scrollTo(0, 0)
@@ -243,16 +248,27 @@ function Root() {
     id
   const all = projects.flatMap(tasks)
   const items = all.filter((t) => !t.done)
+  const inboxCount = approvalCount(data) + data.messages.filter((m) => !m.read).length
   const state = { ...data, projects, items, all, name, run, go, open, notify, page, project }
   const add = (type) => open({ type: 'new', kind: type })
   const current = page === 'Projects' ? projects.find((p) => p.id === project) : null
   const pages = {
     Overview: <Overview />,
-    Approvals: <Approvals />,
+    Inbox: <InboxPage />,
     'To-do': <Todos />,
-    Projects: current ? <ProjectFiles key={current.id} item={current} /> : <Projects />,
-    Memory: <ProjectFiles item={{ name: 'Personal memory', id: '@memory', entries: data.memory }} />,
-    Chat: <Chat key={data.storage} app={state} sidebar={sidebar} />,
+    Projects: current ? (
+      <ProjectFiles key={current.id + ':' + initialFile} initialFile={initialFile} item={current} />
+    ) : (
+      <Projects />
+    ),
+    Memory: (
+      <ProjectFiles
+        key={'@memory' + initialFile}
+        initialFile={initialFile}
+        item={{ name: 'Personal memory', id: '@memory', entries: data.memory }}
+      />
+    ),
+    Chat: <Chat key={data.storage} app={state} opening={opening} />,
     Inputs: <Inputs />,
     Scheduled: <Scheduled app={state} />,
     Settings: <Settings app={state} />
@@ -271,12 +287,37 @@ function Root() {
           {Object.entries(nav).map(([key, Icon], i) => (
             <React.Fragment key={key}>
               {(i === 0 || key === 'Scheduled') && <small>{i ? 'Configuration' : 'Workspace'}</small>}
-              <button className={page === key ? 'active' : ''} onClick={() => go(key)}>
-                <Icon />
-                {key}
-                {key === 'Approvals' && approvalCount(data) > 0 && <b>{approvalCount(data)}</b>}
-              </button>
-              {key === 'Chat' && page === 'Chat' && <div ref={mount} className="chatNav" />}
+              {key === 'Chat' ? (
+                <ChatNav
+                  app={state}
+                  Icon={Icon}
+                  opening={opening}
+                  create={async () => {
+                    if (!safeToLeave()) return
+                    // Starting another chat also ends the one on screen, if it was never written to.
+                    const previous =
+                      page === 'Chat'
+                        ? selectedChat({ threads: data.threads, storage: data.storage, project })
+                        : null
+                    starting(true)
+                    await run('thread', { title: 'New chat' }, (id) => {
+                      if (previous?.id !== id && previous?.title === 'New chat' && !previous?.archived && !hasDraft(data.storage, previous.id))
+                        run('thread', { drop: previous.id })
+                      sessionStorage.setItem(data.storage, id)
+                      open(null)
+                      setPage('Chat')
+                      select(id)
+                    })
+                    starting(false)
+                  }}
+                />
+              ) : (
+                <button className={page === key ? 'active' : ''} onClick={() => go(key)}>
+                  <Icon />
+                  {key}
+                  {key === 'Inbox' && inboxCount > 0 && <b>{inboxCount}</b>}
+                </button>
+              )}
             </React.Fragment>
           ))}
           <div className="spacer" />
@@ -326,7 +367,7 @@ function Root() {
             {page === 'Chat' ? (
               pages.Chat
             ) : (
-              <article key={page + project} className={page === 'Approvals' ? 'wide' : undefined}>
+              <article key={page + project}>
                 <div className="heading">
                   <div>
                     <h1>{current?.name || { Memory: 'Personal memory' }[page] || page}</h1>
@@ -360,7 +401,7 @@ function Root() {
                             : 'New task'}
                     </button>
                   )}
-                  {page === 'Approvals' && approvalCount(data) > 0 && <DeclineAll />}
+                  {page === 'Inbox' && approvalCount(data) > 0 && <DeclineAll />}
                 </div>
                 {pages[page]}
               </article>
@@ -369,8 +410,9 @@ function Root() {
         </div>
       </div>
       {modal?.type === 'new' && <Create initial={modal.kind} />}
+      {modal?.type === 'disclosure' && <DisclosureReview key={modal.item.token} item={modal.item} />}
       {modal?.type === 'review' && <Review op={modal.op} />}
-      {modal?.type === 'trace' && <Trace initialChat={modal.chat} key={modal.id} id={modal.id} />}
+      {modal?.type === 'trace' && <Trace key={modal.id} id={modal.id} />}
       {modal?.type === 'search' && <Find />}
       {modal?.type === 'workspace' && (
         <Modal title="Workspace">
@@ -406,7 +448,8 @@ function Root() {
 
 function Section({ title, count, children, flat = false }) {
   const { go, page } = useApp()
-  const Icon = nav[title],
+  const destination = title === 'Approvals' ? 'Inbox' : title
+  const Icon = nav[destination],
     home = page === 'Overview'
   return (
     <section className={flat ? 'flat' : 'panel'}>
@@ -417,7 +460,7 @@ function Section({ title, count, children, flat = false }) {
             {title === 'Inputs' ? 'Recent inputs' : title}
             {count != null && <b>{count}</b>}
           </h2>
-          <button className="quiet" onClick={() => go(title)}>
+          <button className="quiet" onClick={() => go(destination)}>
             View all <ArrowRight size={14} />
           </button>
         </header>
@@ -426,9 +469,129 @@ function Section({ title, count, children, flat = false }) {
     </section>
   )
 }
-function Overview() {
+// Only render the host's restricted presentation tree. No HTML sink or guest events.
+function widgetNode(node, key) {
+  if (typeof node === 'string') return node
+  return React.createElement(node.tag, { key, style: node.style }, ...node.children.map(widgetNode))
+}
+
+function WidgetViews({ views }) {
+  const [index, select] = useState(0)
+  return (
+    <div className="widgetViews">
+      {views.length > 1 && (
+        <div className="widgetTabs">
+          {views.map(({ label }, i) => (
+            <button key={label} aria-pressed={index === i} onClick={() => select(i)}>
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="widgetContent">{views[index].nodes.map(widgetNode)}</div>
+    </div>
+  )
+}
+
+function DisplayBody({ item }) {
+  const max = Math.max(...(item.bars || []).map((bar) => bar.value))
+  return (
+    <>
+      <p>{item.message}</p>
+      {item.views?.length > 0 && <WidgetViews views={item.views} />}
+      {item.bars?.map(({ label, value }, i) => (
+        <div className="displayBar" key={i}>
+          <span>{label}</span>
+          <div>
+            <i style={{ width: (max ? (value / max) * 100 : 0) + '%' }} />
+          </div>
+          <strong>{value.toLocaleString()}</strong>
+        </div>
+      ))}
+    </>
+  )
+}
+
+function DisplayItem({ item }) {
+  const { open, run, name, events, go } = useApp()
+  const { id, sourceId, title, project, at, read, columns, rows, expiresAt } = item
+  const source = events.find((e) => e.id === sourceId)
+  const viewSource = () =>
+    source?.topic === 'chat.received' ? go('Chat', source.metadata.thread || 'main') : go('Chat', sourceId)
+  const tile = item.tool === 'notify.draw'
+  return (
+    <div
+      className={'briefing' + (tile ? ' panel widgetTile' : '')}
+      style={tile ? { gridColumn: 'span ' + columns, gridRow: 'span ' + rows } : undefined}
+    >
+      <sub>
+        {!tile && <strong>{read ? 'Notification' : 'Unread notification'} · </strong>}
+        {name(project)} · {date(at)}
+        {expiresAt && <> · Until {emailDate(expiresAt)}</>}
+      </sub>
+      <h3>{title}</h3>
+      <div className="displayContent">
+        <DisplayBody item={item} />
+      </div>
+      <div className="displayActions">
+        {!tile && !read && (
+          <button className="secondary" onClick={() => run('readMessage', { id })}>
+            Mark as read
+          </button>
+        )}
+        <button className="quiet" onClick={() => run(tile ? 'dismissTile' : 'dismissMessage', { id })}>
+          Dismiss
+        </button>
+        <button className="quiet" onClick={viewSource}>
+          View source chat <ArrowRight size={14} />
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function InboxPage() {
+  const app = useApp()
+  const count = approvalCount(app)
+  const notifications = app.messages.toSorted((a, b) => Number(a.read) - Number(b.read))
+  if (!count && !notifications.length) return <Empty>All caught up.</Empty>
   return (
     <div className="stack">
+      {count > 0 && (
+        <div>
+          <h2>
+            Approvals <b>{count}</b>
+          </h2>
+          <Approvals />
+        </div>
+      )}
+      {notifications.map((item) => (
+        <DisplayItem key={item.id} item={item} />
+      ))}
+    </div>
+  )
+}
+
+function Overview() {
+  const { tiles: allTiles } = useApp()
+  const [, tick] = useState(0)
+  const now = Date.now()
+  const tiles = allTiles.filter((item) => !item.expiresAt || Date.parse(item.expiresAt) > now)
+  const next = Math.min(...tiles.filter((item) => item.expiresAt).map((item) => Date.parse(item.expiresAt)))
+  useEffect(() => {
+    if (!Number.isFinite(next)) return
+    const timer = setTimeout(() => tick((n) => n + 1), Math.min(2147483647, Math.max(1, next - Date.now())))
+    return () => clearTimeout(timer)
+  }, [next, now])
+  return (
+    <div className="stack">
+      {tiles.length > 0 && (
+        <div className="grid widgetGrid">
+          {tiles.map((item) => (
+            <DisplayItem key={item.id} item={item} />
+          ))}
+        </div>
+      )}
       <div className="grid">
         <Approvals />
         <Todos />
@@ -439,8 +602,10 @@ function Overview() {
   )
 }
 // The tray counts every owner decision: proposed actions, sender sharing and held text.
+const heldTurns = (events) =>
+  events.flatMap((e) => [e, ...e.commands]).filter((e) => e.state === 'disclosure')
 const approvalCount = ({ pending, contactRequests, events }) =>
-  pending.length + contactRequests.length + events.filter((e) => e.state === 'disclosure').length
+  pending.length + contactRequests.length + heldTurns(events).length
 function DeclineAll() {
   const app = useApp()
   const count = approvalCount(app)
@@ -457,12 +622,12 @@ function DeclineAll() {
     </button>
   )
 }
-function ContactApproval({ request: { event, address, domain } }) {
+function ContactApproval({ request: { event, address, domain, role } }) {
   const { run, go, page } = useApp()
   const [action, choose] = useState('')
   if (page === 'Overview')
     return (
-      <button className="row" onClick={() => go('Approvals')}>
+      <button className="row" onClick={() => go('Inbox')}>
         <strong>Share sender with Proposer?</strong>
         <span className="grow">Input #{event}</span>View sender
       </button>
@@ -470,10 +635,13 @@ function ContactApproval({ request: { event, address, domain } }) {
   return (
     <div className="row contactReview">
       <div className="grow">
-        <strong>Share {address} with Proposer?</strong>
+        <strong>
+          {role ? `Share the ${domain} domain with Proposer?` : `Share ${address} with Proposer?`}
+        </strong>
         <sub>
-          Proposer sees this sender as username and domain codes until shared. Applies across mailboxes;
-          domain access also recognises other senders at {domain}. Senders can be forged.
+          {role
+            ? `Proposer already sees this role username, with the domain coded, until the domain is shared. Applies across mailboxes. Senders can be forged.`
+            : `Proposer sees this sender as username and domain codes until shared. Applies across mailboxes; domain access also recognises other senders at ${domain}. Senders can be forged.`}
         </sub>
       </div>
       <div className="contactControls">
@@ -485,9 +653,17 @@ function ContactApproval({ request: { event, address, domain } }) {
           <option value="" disabled>
             Choose what to share
           </option>
-          <option value="address">This address only</option>
-          <option value="both">This username and whitelist domain</option>
-          <option value="all">All usernames from this domain</option>
+          {role ? (
+            <>
+              <option value="domain">Share the {domain} domain</option>
+              <option value="all">Whitelist all users from this domain</option>
+            </>
+          ) : (
+            <>
+              <option value="both">This address (and whitelist domain)</option>
+              <option value="all">Whitelist all users from this domain</option>
+            </>
+          )}
         </select>
         <button className="primary" disabled={!action} onClick={() => run('contact', { event, action })}>
           Allow
@@ -499,14 +675,45 @@ function ContactApproval({ request: { event, address, domain } }) {
     </div>
   )
 }
+function ApprovalRow({ info, icon, tone, review }) {
+  return (
+    <button className="row approval" onClick={review}>
+      <Glyph icon={icon} tone={tone} />
+      <div className="grow">
+        <strong>{info.request}</strong>
+        <sub>
+          <b>Triggered by</b> {info.trigger}
+        </sub>
+        <sub>
+          <b>Because</b> {info.reason}
+        </sub>
+      </div>
+      <span className="review">Review</span>
+    </button>
+  )
+}
+
 function Approvals() {
-  const { pending, contactRequests, events, open, name, page, run } = useApp()
-  const count = approvalCount({ pending, contactRequests, events })
-  const held = events.filter((e) => e.state === 'disclosure')
+  const app = useApp()
+  const { pending, contactRequests, events, open, page, run } = app
+  const count = approvalCount(app)
+  const held = heldTurns(events)
+  const heldKey = held.map((e) => [e.id, e.steps.length ?? e.steps].join('/')).join(',')
+  const [sharing, setSharing] = useState([])
+  useEffect(() => {
+    if (!heldKey) return
+    let active = true
+    run('disclosureRequests', {}, (rows) => {
+      if (active) setSharing(rows)
+    })
+    return () => {
+      active = false
+    }
+  }, [heldKey])
   const [details, setDetails] = useState([])
   const ids = contactRequests.map((r) => r.event).join(',')
   useEffect(() => {
-    if (page !== 'Approvals' || !ids) return
+    if (page !== 'Inbox' || !ids) return
     let active = true
     run('contactRequests', {}, (rows) => {
       if (active) setDetails(rows)
@@ -530,37 +737,28 @@ function Approvals() {
         .reverse()
         .slice(0, page === 'Overview' ? 2 : undefined)
         .map((op) => (
-          <button className="row approval" key={op.token} onClick={() => open({ type: 'review', op })}>
-            <Glyph
-              icon={op.actor === 'dream' ? Moon : op.actor === 'pa' ? MessagesSquare : Plane}
-              tone={op.actor === 'dream' ? 'purple' : 'blue'}
-            />
-            <div className="grow">
-              <strong>{actionTitle(op)}</strong>
-              <sub>
-                {op.destination || name(op.call.project)} · {actors[op.actor]}
-              </sub>
-            </div>
-            <span className="review">Review</span>
-          </button>
+          <ApprovalRow
+            key={op.token}
+            info={describeApproval(op, app)}
+            icon={op.actor === 'dream' ? Moon : op.actor === 'pa' ? MessagesSquare : Plane}
+            tone={op.actor === 'dream' ? 'purple' : 'blue'}
+            review={() => open({ type: 'review', op })}
+          />
         ))}
-      {held.map((e) => (
-        <button
-          className="row approval"
-          key={'held-' + e.id}
-          onClick={() => open({ type: 'trace', id: e.id })}
-        >
-          <Glyph icon={topics[e.topic]?.icon || Activity} tone="amber" />
-          <div className="grow">
-            <strong>Share held text with Proposer?</strong>
-            <sub>
-              Input #{e.id} · {e.metadata.name || topics[e.topic]?.label || e.topic} · held answers stay
-              hidden
-            </sub>
-          </div>
-          <span className="review">Review disclosure</span>
-        </button>
-      ))}
+      {sharing
+        .filter((item) => held.some((e) => e.id === item.id))
+        .map((item) => {
+          const info = describeDisclosure(item, app)
+          return (
+            <ApprovalRow
+              key={item.token}
+              info={info}
+              icon={topics[info.source?.topic]?.icon || Activity}
+              tone="amber"
+              review={() => open({ type: 'disclosure', item })}
+            />
+          )
+        })}
     </Section>
   )
 }
@@ -813,8 +1011,111 @@ function Create({ initial }) {
     </Modal>
   )
 }
-function Review({ op }) {
-  const { run, name, open, notify } = useApp()
+function ApprovalLinks({ info, input, origin }) {
+  const { go, open } = useApp()
+  const { source, thread } = info
+  const view = (chat) => (chat ? go('Chat', origin) : open({ type: 'trace', id: input }))
+  const hasChat = ['email.received', 'calendar.changed', 'file.changed', 'dream.run', 'task.due'].includes(
+    source?.topic
+  )
+  return (
+    <div className="approvalLinks">
+      <button className="secondary" onClick={() => view(false)}>
+        View input <ArrowUpRight />
+      </button>
+      {source?.topic === 'chat.received' && thread ? (
+        <button className="secondary" onClick={() => go('Chat', thread.id)}>
+          View chat <MessagesSquare />
+        </button>
+      ) : (
+        hasChat && (
+          <button className="secondary" onClick={() => view(true)}>
+            View chat <MessagesSquare />
+          </button>
+        )
+      )}
+    </div>
+  )
+}
+
+function DisclosureReview({ item }) {
+  const app = useApp()
+  const { run, open, notify, events } = app
+  const info = describeDisclosure(item, app)
+  const [answer, setAnswer] = useState()
+  const [busy, setBusy] = useState(false)
+  const pending = heldTurns(events).find((e) => e.id === item.id)
+  useEffect(() => {
+    run('trace', { id: item.id }, (trace) =>
+      setAnswer(trace.disclosures.find((d) => d.token === item.token) || null)
+    )
+  }, [pending?.steps?.length ?? pending?.steps])
+  const decide = (approve) => {
+    setBusy(true)
+    run(
+      'disclose',
+      { id: item.id, token: item.token, approve },
+      () => {
+        open(null)
+        notify(approve ? 'Shared with the requesting model' : 'Rejected without sharing')
+      },
+      (message) => {
+        setBusy(false)
+        notify(message)
+      }
+    )
+  }
+  if (!pending || answer === null)
+    return <Modal title="Request closed">This request is no longer pending.</Modal>
+  return (
+    <Modal title={info.title} wide>
+      <div className="approvalInfo">
+        <div>
+          <b>Triggered by</b> {info.trigger}
+        </div>
+        <div>
+          <b>Why</b> {info.reason}
+        </div>
+        <ApprovalLinks info={info} input={item.inputId || item.origin} origin={item.origin} />
+      </div>
+      {!answer ? (
+        <p>Loading request…</p>
+      ) : (
+        <>
+          <h4>{answer.field === 'full' ? 'Entire reader input' : 'Exact text to share'}</h4>
+          <pre className="sharingPreview">{answer.excerpt}</pre>
+          <p>
+            <b>Share with</b> {answer.destination}
+          </p>
+          <p>
+            {answer.inputId && (answer.canSummarize || answer.type === 'summary')
+              ? 'The same models can also reuse this answer as a summary in future searches.'
+              : 'This text will be shared for this review.'}{' '}
+            Approval allows no file edits. Reject to keep the text private.
+          </p>
+          <footer>
+            <span className="spacer" />
+            <button className="secondary" disabled={busy} onClick={() => decide(false)}>
+              Reject
+            </button>
+            <button className="primary" disabled={busy} onClick={() => decide(true)}>
+              <Check />
+              Approve
+            </button>
+          </footer>
+        </>
+      )}
+    </Modal>
+  )
+}
+
+function Review({ op: selected }) {
+  const app = useApp()
+  const { run, open, notify, pending } = app
+  const op = pending.find((p) => p.token === selected.token)
+  if (!op) return <Modal title="Request closed">This request is no longer pending.</Modal>
+  const info = describeApproval(op, app)
+  const { destination, trigger, reason, title } = info
   const decide = (approve) =>
     run('review', { token: op.token, approve }, (state) => {
       open(null)
@@ -823,38 +1124,66 @@ function Review({ op }) {
           executed: 'Completed',
           queued: 'Approved for this call',
           uncertain: 'Delivery uncertain. Check the destination before trying again.',
-          failed: 'Output failed. Check Inputs.',
+          failed:
+            op.call.tool === 'notify.draw'
+              ? 'Widget verification failed. Nothing was published.'
+              : 'Output failed. Check Inputs.',
           rejected: 'Rejected',
+          closed: 'Request already closed or replaced. Check the latest chat.',
           blocked: 'Blocked by current settings',
           conflict: 'File changed. Request closed without writing.'
         }[state] || state
       )
     })
   return (
-    <Modal title={op.inspection ? 'Review tool request' : 'Review change'} wide>
-      <h3>{actionTitle(op)}</h3>
-      <p>
-        {actors[op.actor]} · {op.destination || name(op.call.project)} {op.file && ' / ' + op.file}
-      </p>
-      <code>{op.call.tool}</code>
-      {op.stale && <p>The file changed. Refresh to review a new version before approving.</p>}
+    <Modal title={title} wide>
+      <div className="approvalInfo">
+        <code>{destination}</code>
+        <div>
+          <b>Triggered by</b> {trigger}
+        </div>
+        <div>
+          <b>Why</b> {reason}
+        </div>
+        <ApprovalLinks info={info} input={op.input} origin={op.input} />
+      </div>
       <h4>
         {op.inspection
           ? 'Tool request · result shared with the model'
-          : op.external
-            ? 'Exact output'
-            : 'File after approval'}
+          : op.call.script
+            ? 'Widget program · verified after approval'
+            : op.external || op.call.tool.startsWith('notify.')
+              ? 'Exact output'
+              : 'Proposed changes'}
       </h4>
-      <pre>{op.external || op.inspection ? JSON.stringify(op.call, null, 2) : op.after}</pre>
+      {op.call.tool.startsWith('notify.') ? (
+        <div className="briefing">
+          {op.call.columns && (
+            <sub>
+              Update Overview tile · {op.call.columns} × {op.call.rows} · Until {emailDate(op.call.expiresAt)}
+            </sub>
+          )}
+          {op.call.html && <pre>{op.call.html}</pre>}
+          {op.call.script && (
+            <>
+              <p>Run isolated JavaScript once per view. Only verified content appears on your devices.</p>
+              {op.call.tabs && <p>Views · {op.call.tabs.join(' / ')}</p>}
+              <pre>{op.call.script}</pre>
+            </>
+          )}
+          <DisplayBody item={op.call} />
+        </div>
+      ) : op.external || op.inspection ? (
+        <CallFields call={op.call} />
+      ) : (
+        <FileChanges op={op} />
+      )}
       <details>
         <summary>Exact parameters and approval ID</summary>
         <pre>{JSON.stringify(op, null, 2)}</pre>
       </details>
       <footer>
-        <button onClick={() => open({ type: 'trace', id: op.event })}>
-          Input #{op.event}
-          <ArrowUpRight />
-        </button>
+        <code>{op.call.tool}</code>
         <span className="spacer" />
         <button className="secondary" onClick={() => decide(false)}>
           Reject
@@ -880,7 +1209,7 @@ function Review({ op }) {
     </Modal>
   )
 }
-function Trace({ id, initialChat = false }) {
+function Trace({ id }) {
   const app = useApp()
   const { run, pending, events } = app
   const event = events.find((e) => e.id === id) || events.flatMap((e) => e.commands).find((e) => e.id === id)
@@ -892,21 +1221,26 @@ function Trace({ id, initialChat = false }) {
           .map((e) => [e.id, e.state, e.steps.length, e.commands])
       : [event?.steps.length ?? event?.steps, event?.commands]
   )
-  const [chat, showChat] = useState(initialChat)
   const worker = event?.topic === 'task.due' ? 'Schedule' : event?.topic === 'dream.run' ? 'Dreamer' : null
   const decide = (token, approve) => run('disclose', { id, token, approve })
   const [trace, set] = useState(),
     [raw, reveal] = useState()
   useEffect(() => {
-    run('trace', { id, chat }, set)
-  }, [id, updated, event?.state, chat])
+    run('trace', { id }, set)
+  }, [id, updated, event?.state])
   useEffect(() => {
     // Show the original input at the top. It is fetched per view for the owner and never enters events or logs.
     if (trace?.signals && ['email.received', 'file.changed'].includes(trace.event.topic) && raw === undefined)
       run('raw', { id }, reveal)
   }, [trace, id])
   const wait = event?.state === 'waiting' && app.status.find((s) => s.id === event.metadata.connection)
-  const op = pending.find((p) => p.event === id)
+  const pendingFor = (turn) =>
+    pending.find(
+      (p) =>
+        p.event === turn.event.id ||
+        turn.children.some((c) => c.topic === 'proposal.requested' && c.id === p.event)
+    )
+  const op = trace && pendingFor(trace)
   const file = trace?.event?.topic === 'file.changed' && raw
   const mail = trace?.event?.topic === 'email.received' && raw ? mailParts(raw) : null
   return (
@@ -927,23 +1261,10 @@ function Trace({ id, initialChat = false }) {
           {(worker ||
             (trace.signals &&
               ['email.received', 'file.changed', 'calendar.changed'].includes(trace.event.topic))) && (
-            <button className="secondary jumpApproval" onClick={() => showChat(true)}>
+            <button className="secondary jumpApproval" onClick={() => app.go('Chat', id)}>
               <MessagesSquare />
               View {worker || 'Proposer'} chat
             </button>
-          )}
-          {chat && (
-            <ProposerChat
-              name={worker || 'Proposer'}
-              fileKey={file?.key}
-              trace={trace}
-              close={() => showChat(false)}
-              app={app}
-              decision={(eventId) => {
-                const request = pending.find((p) => p.event === eventId)
-                return request && <Decision key={request.token} op={request} app={app} />
-              }}
-            />
           )}
           {trace.disclosures?.length > 0 && (
             <button
@@ -1037,6 +1358,7 @@ function Trace({ id, initialChat = false }) {
               </button>
             ))}
           <Timeline
+            app={app}
             trace={trace}
             retry={() => run('retryReview', { id })}
             decide={decide}
@@ -1055,7 +1377,7 @@ function Trace({ id, initialChat = false }) {
               ))
           )}
           {trace.commands.map((turn) => (
-            <button key={turn.event.id} className="row" onClick={() => showChat(true)}>
+            <button key={turn.event.id} className="row" onClick={() => app.go('Chat', id)}>
               <MessagesSquare />
               Command #{turn.event.id} · {JSON.parse(turn.event.metadata).ownerCommand.slice(0, 80)} ·{' '}
               {turn.event.state}
@@ -1110,7 +1432,7 @@ function inlineMd(text, prefix) {
             {label}
           </a>
         ) : (
-          <span key={prefix + key++} className="mdLink">
+          <span key={prefix + key++} className="mdLink" data-url={url}>
             {label}
           </span>
         )
@@ -1121,71 +1443,197 @@ function inlineMd(text, prefix) {
   if (at < text.length) out.push(text.slice(at))
   return out
 }
-// Rendered reading view. Everything is React text nodes; tainted files can never inject markup.
-function Markdown({ text }) {
-  const lines = String(text ?? '').split('\n')
+// Only serialise the inline elements emitted by inlineMd. The browser handles
+// selection and undo, and plaintext-only keeps pasted markup out of the DOM.
+function markdownText(node) {
+  if (node.nodeType === Node.TEXT_NODE) return node.data
+  if (node.nodeName === 'BR') return node.nextSibling ? '\n' : ''
+  const body = Array.from(node.childNodes, markdownText).join('')
+  if (!body || node.nodeType === Node.DOCUMENT_FRAGMENT_NODE) return body
+  const marker = { STRONG: '**', EM: '*', S: '~~', CODE: '`' }[node.nodeName]
+  if (marker) return marker + body + marker
+  const url = node.getAttribute('href') ?? node.dataset?.url
+  return url ? '[' + body + '](' + url + ')' : body
+}
+
+function Markdown({ text, change }) {
+  // Keep React's view of the focused block stable while the browser edits it.
+  // Each keystroke still updates the draft shared with the full source editor.
+  const [snapshot, freeze] = useState(null)
+  const root = useRef(null)
+  const pending = useRef(null)
+  // Restore the caret after Markdown parsing replaces the completed line's DOM.
+  React.useLayoutEffect(() => {
+    if (!pending.current) return
+    const { line, end } = pending.current
+    pending.current = null
+    const field = root.current.querySelector('[data-line="' + line + '"]')
+    if (!field) return
+    field.focus()
+    const range = document.createRange()
+    range.selectNodeContents(field)
+    range.collapse(!end)
+    const selection = window.getSelection()
+    selection.removeAllRanges()
+    selection.addRange(range)
+    field.scrollIntoView({ block: 'nearest' })
+  })
+  const lines = (snapshot ?? text).split('\n')
   const blocks = []
-  let para = []
-  const flush = () => {
-    if (para.length) blocks.push(<p key={blocks.length}>{inlineMd(para.join(' '), 'p' + blocks.length)}</p>)
-    para = []
+  const blockKey = (start, end) => start + '/' + lines.slice(start, end).join('\n')
+  const replace = (start, end, value) => {
+    const next = lines.slice()
+    next.splice(start, end - start, value)
+    change(next.join('\n'))
   }
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    const head = /^(#{1,6})\s+(.*)$/.exec(line)
-    const quote = /^\s*>\s?(.*)$/.exec(line)
-    const item = /^\s*([-*]|\d+[.)])\s+(\[[ xX]\]\s+)?(.*)$/.exec(line)
+  const editable = (start, end, format = (value) => value) => ({
+    'data-line': start,
+    contentEditable: 'plaintext-only',
+    suppressContentEditableWarning: true,
+    className: 'liveText',
+    role: 'textbox',
+    'aria-label': 'Markdown block',
+    onFocus: () => freeze(text),
+    onBlur: () => freeze(null),
+    onKeyDown: (e) => {
+      const field = e.currentTarget
+      if (e.key === 'Escape') return field.blur()
+      if (e.nativeEvent.isComposing || field.tagName === 'CODE' || e.shiftKey) return
+      const selection = window.getSelection()
+      if (!selection.rangeCount) return
+      const range = selection.getRangeAt(0)
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        // Clone both sides so splitting a formatted run keeps its delimiters.
+        const left = document.createRange()
+        left.selectNodeContents(field)
+        const right = left.cloneRange()
+        left.setEnd(range.startContainer, range.startOffset)
+        right.setStart(range.endContainer, range.endOffset)
+        const before = format(markdownText(left.cloneContents()))
+        const after = markdownText(right.cloneContents())
+        // The source to the left may match the original line even though the
+        // browser DOM has extra typed text. Reset that node before React reuses it.
+        if (before === lines.slice(start, end).join('\n')) {
+          right.setStart(range.startContainer, range.startOffset)
+          right.deleteContents()
+        }
+        pending.current = { line: start + before.split('\n').length }
+        freeze(null)
+        replace(start, end, before + '\n' + after)
+      } else if (e.key === 'Backspace' && start && !field.textContent && field.tagName === 'P') {
+        e.preventDefault()
+        pending.current = { line: start - 1, end: true }
+        freeze(null)
+        const next = lines.slice()
+        next.splice(start, end - start)
+        change(next.join('\n'))
+      } else if (selection.isCollapsed && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        const up = e.key === 'ArrowUp'
+        const caret = range.getBoundingClientRect()
+        const box = field.getBoundingClientRect()
+        const height = parseFloat(getComputedStyle(field).lineHeight)
+        if (caret.height && (up ? caret.top - box.top : box.bottom - caret.bottom) >= height) return
+        const target = up ? start - 1 : end
+        if (!root.current.querySelector('[data-line="' + target + '"]')) return
+        e.preventDefault()
+        pending.current = { line: target, end: up }
+        field.blur()
+      }
+    },
+    onInput: (e) => {
+      const field = e.currentTarget
+      const value = format(markdownText(field))
+      // Keep the editing node and caret alive as a task becomes ordinary text.
+      if (field.parentElement.classList.contains('checkItem'))
+        field.toggleAttribute('data-plain', !list.exec(value)?.[3])
+      replace(start, end, value)
+    }
+  })
+  // Incomplete task markers stay literal so the dash is still editable.
+  const list = /^(\s*([-*+]|\d+[.)])\s+(\[[ xX]\](?:\s+|$)|(?!\s*\[[ xX]?\])))(.*)$/
+  let i = 0
+  while (i < lines.length) {
+    const start = i
+    const line = lines[i++]
+    const head = /^(#{1,6})(\s+)(.*)$/.exec(line)
+    const item = list.exec(line)
     if (/^\s*```/.test(line)) {
-      flush()
       const body = []
-      i++
       while (i < lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i++])
+      const end = i
+      if (i < lines.length) i++
       blocks.push(
-        <pre key={blocks.length}>
-          <code>{body.join('\n')}</code>
+        <pre key={blockKey(start, i)}>
+          <code {...editable(start + 1, end)}>{body.join('\n')}</code>
         </pre>
       )
     } else if (head) {
-      flush()
       const Tag = 'h' + head[1].length
-      blocks.push(<Tag key={blocks.length}>{inlineMd(head[2], 'h' + blocks.length)}</Tag>)
-    } else if (/^\s*(?:-{3,}|\*{3,})\s*$/.test(line)) {
-      flush()
-      blocks.push(<hr key={blocks.length} />)
-    } else if (quote) {
-      flush()
-      const body = [quote[1]]
-      while (i + 1 < lines.length && /^\s*>\s?/.test(lines[i + 1]))
-        body.push(lines[++i].replace(/^\s*>\s?/, ''))
       blocks.push(
-        <blockquote key={blocks.length}>{inlineMd(body.join(' '), 'q' + blocks.length)}</blockquote>
+        <Tag key={blockKey(start, i)} {...editable(start, i, (value) => head[1] + head[2] + value)}>
+          {inlineMd(head[3], 'h' + start)}
+        </Tag>
+      )
+    } else if (/^\s*(?:-{3,}|\*{3,})\s*$/.test(line)) {
+      blocks.push(<hr key={start} />)
+    } else if (/^\s*>/.test(line)) {
+      while (i < lines.length && /^\s*>/.test(lines[i])) i++
+      const quoted = lines.slice(start, i)
+      const prefixes = quoted.map((l) => l.match(/^\s*>\s?/)[0])
+      blocks.push(
+        <blockquote
+          key={blockKey(start, i)}
+          {...editable(start, i, (value) =>
+            value
+              .split('\n')
+              .map((l, n) => (prefixes[n] ?? '> ') + l)
+              .join('\n')
+          )}
+        >
+          {inlineMd(quoted.map((l, n) => l.slice(prefixes[n].length)).join('\n'), 'q' + start)}
+        </blockquote>
       )
     } else if (item) {
-      flush()
-      const ordered = /^\d/.test(item[1])
+      const List = /^\d/.test(item[2]) ? 'ol' : 'ul'
       const items = []
-      for (;;) {
-        const m = /^\s*([-*]|\d+[.)])\s+(\[[ xX]\]\s+)?(.*)$/.exec(lines[i])
-        if (!m) break
-        items.push({ mark: m[2], body: m[3] })
-        i++
+      i = start
+      while (i < lines.length && list.test(lines[i])) {
+        const n = i++
+        const [, prefix, , mark, body] = list.exec(lines[n])
+        items.push(
+          <li key={blockKey(n, n + 1)} className={mark ? 'checkItem' : ''}>
+            {mark && (
+              <input
+                type="checkbox"
+                aria-label={body || 'Task'}
+                checked={/[xX]/.test(mark)}
+                onChange={(e) =>
+                  replace(n, n + 1, lines[n].replace(/\[[ xX]\]/, e.target.checked ? '[x]' : '[ ]'))
+                }
+              />
+            )}
+            <span {...editable(n, n + 1, (value) => (mark ? value : prefix + value))}>
+              {mark && <span className="taskMarkerSource">{prefix}</span>}
+              {inlineMd(body, 'li' + n)}
+            </span>
+          </li>
+        )
       }
-      const List = ordered ? 'ol' : 'ul'
+      blocks.push(<List key={start}>{items}</List>)
+    } else {
       blocks.push(
-        <List key={blocks.length}>
-          {items.map(({ mark, body }, n) => (
-            <li key={n}>
-              {mark && <span className="taskMark">{/[Xx]/.test(mark) ? '☑' : '☐'}</span>}
-              {inlineMd(body, 'li' + blocks.length + '-' + n)}
-            </li>
-          ))}
-        </List>
+        <p key={blockKey(start, i)} {...editable(start, i)}>
+          {inlineMd(line, 'p' + start)}
+        </p>
       )
-    } else if (!line.trim()) flush()
-    else para.push(line.trim())
+    }
   }
-  flush()
-  return <div className="md">{blocks}</div>
+  return (
+    <div ref={root} className="md">
+      {blocks}
+    </div>
+  )
 }
 function Editor({ item, onSave }) {
   const { run, notify } = useApp()
@@ -1194,6 +1642,8 @@ function Editor({ item, onSave }) {
     [history, show] = useState(),
     [mode, mark] = useState('read')
   const base = item.docs[file]
+  const text = draft?.text ?? base
+  const change = (value) => edit({ base: draft?.base ?? base, text: value })
   const save = () =>
     run('save', { id: item.id, file, base: draft?.base ?? base, after: draft?.text ?? base }, () => {
       edit()
@@ -1206,7 +1656,7 @@ function Editor({ item, onSave }) {
       <div className="editorBar">
         <div className="tabs">
           <button className={mode === 'read' ? 'active' : ''} onClick={() => mark('read')}>
-            Read
+            Live preview
           </button>
           <button className={mode === 'edit' ? 'active' : ''} onClick={() => mark('edit')}>
             Edit
@@ -1223,14 +1673,14 @@ function Editor({ item, onSave }) {
         </button>
       </div>
       <div className="editorBody">
-        {mode === 'read' && !draft ? (
-          <Markdown text={base} />
+        {mode === 'read' ? (
+          <Markdown key={draft?.base ?? base} text={text} change={change} />
         ) : (
           <textarea
             className="editor"
             value={draft?.text ?? base}
             placeholder="Write in Markdown…"
-            onChange={(e) => edit({ base: draft?.base ?? base, text: e.target.value })}
+            onChange={(e) => change(e.target.value)}
           />
         )}
       </div>
@@ -1295,11 +1745,17 @@ function Find() {
 }
 createRoot(document.getElementById('root')).render(<Root />)
 
-function ProjectFiles({ item }) {
+function ProjectFiles({ item, initialFile }) {
   const { run, notify, go } = useApp()
   const { entries, id } = item
-  const [file, select] = useState(entries.find((e) => e.file === 'PROJECT.md')?.file || entries[0]?.file)
+  const [file, select] = useState(
+    initialFile || entries.find((e) => e.file === 'PROJECT.md')?.file || entries[0]?.file
+  )
   const [adding, add] = useState('')
+  const [hidden, hide] = useState(false)
+  const [closed, collapse] = useState({})
+  const dragging = useRef()
+  const [target, highlight] = useState(null)
   const [doc, loaded] = useState()
   const entry = entries.find((e) => e.file === file)
   const folder = entry?.folder ? file : file?.split('/').slice(0, -1).join('/') || ''
@@ -1314,22 +1770,61 @@ function ProjectFiles({ item }) {
     return () => {
       active = false
     }
-  }, [id, file, entry?.modified, entry?.editable])
+  }, [id, file, entry?.revision, entry?.editable])
+  const reveal = (path) => {
+    collapse((old) => Object.fromEntries(Object.entries(old).filter(([dir]) => !path?.startsWith(dir + '/'))))
+    loaded()
+    select(path)
+    add('')
+  }
+  const move = (source, destination) => {
+    if (source.file === destination) return add('')
+    if (!canChange()) return
+    run('moveFile', { id, file: source.file, revision: source.revision, destination }, () =>
+      reveal(destination)
+    )
+  }
+  const drop = (dir) => ({
+    onDragOver: (e) => {
+      if (!dragging.current) return
+      e.preventDefault()
+      highlight(dir)
+    },
+    onDragLeave: () => highlight(null),
+    onDrop: (e) => {
+      e.preventDefault()
+      highlight(null)
+      const source = dragging.current
+      if (source) move(source, (dir ? dir + '/' : '') + source.file.split('/').pop())
+    }
+  })
+  const choose = (path) => {
+    if (file === path || !canChange()) return
+    add('')
+    loaded()
+    select(path)
+  }
   const create = (e) => {
     e.preventDefault()
     let name = e.currentTarget.elements.filename.value.trim()
     if (!name || name.includes('/')) return notify('Enter a single file or folder name')
     if (adding === 'document' && !name.includes('.')) name += '.md'
     const path = folder ? folder + '/' + name : name
+    if (adding === 'rename') return move(entry, path)
     if (!canChange()) return
-    run(adding, { id, file: path }, () => {
-      select(path)
-      add('')
-    })
+    run(adding, { id, file: path }, () => reveal(path))
   }
   return (
     <div className="stack fillPage">
       <header>
+        <button
+          aria-label={hidden ? 'Show files' : 'Hide files'}
+          aria-expanded={!hidden}
+          title={hidden ? 'Show files' : 'Hide files'}
+          onClick={() => hide(!hidden)}
+        >
+          <PanelLeft />
+        </button>
         <button className="secondary" onClick={() => add('document')}>
           <Plus />
           New file
@@ -1338,6 +1833,38 @@ function ProjectFiles({ item }) {
           <FolderClosed />
           New folder
         </button>
+        {entry?.movable && (
+          <button title={'Rename ' + file} aria-label="Rename file" onClick={() => add('rename')}>
+            <Pencil />
+          </button>
+        )}
+        {(entry?.movable || entry?.deletable) && (
+          <button
+            title={'Delete ' + file}
+            aria-label={entry.folder ? 'Delete folder' : 'Delete file'}
+            onClick={() => {
+              if (
+                canChange() &&
+                confirm(
+                  'Move ' +
+                    file +
+                    (entry.folder ? ' and all its contents, including hidden files,' : '') +
+                    ' to workspace trash? Journal history is kept.'
+                )
+              )
+                run(
+                  entry.folder ? 'deleteFolder' : 'deleteFile',
+                  { id, file, revision: entry.revision },
+                  () => {
+                    reveal(file.split('/').slice(0, -1).join('/') || null)
+                    notify('Moved to workspace trash')
+                  }
+                )
+            }}
+          >
+            <Trash2 />
+          </button>
+        )}
         <span className="spacer" />
         {!item.id.startsWith('@') && (
           <button
@@ -1354,12 +1881,13 @@ function ProjectFiles({ item }) {
           Open in Finder <ArrowUpRight />
         </button>
       </header>
-      {adding && (
+      {adding && (adding !== 'rename' || entry?.movable) && (
         <form key={adding + folder} className="inline" onSubmit={create}>
           <code>{folder || item.name}/</code>
           <input
             autoFocus
             required
+            defaultValue={adding === 'rename' ? file.split('/').pop() : ''}
             name="filename"
             aria-label="Name"
             placeholder={adding === 'folder' ? 'Folder name' : 'File name · defaults to .md'}
@@ -1367,38 +1895,67 @@ function ProjectFiles({ item }) {
           <button type="button" onClick={() => add('')}>
             Cancel
           </button>
-          <button className="primary">Create</button>
+          <button className="primary">{adding === 'rename' ? 'Rename' : 'Create'}</button>
         </form>
       )}
-      <div className="fileGrid">
-        <div className="fileTree">
-          <button
-            className={!entry ? 'chosen' : ''}
-            onClick={() => {
-              if (canChange()) select(null)
-            }}
-          >
-            <FolderClosed />
-            {item.name}
-          </button>
-          {entries.map((e) => (
+      <div className={'fileGrid' + (hidden ? ' treeHidden' : '')}>
+        {!hidden && (
+          <div className="fileTree">
             <button
-              key={e.file}
-              title={e.file}
-              className={file === e.file ? 'chosen' : ''}
-              style={{ paddingLeft: 12 + e.file.split('/').length * 12 }}
-              onClick={() => {
-                if (file !== e.file && canChange()) {
-                  loaded()
-                  select(e.file)
-                }
-              }}
+              {...drop('')}
+              data-drop={target === ''}
+              className={!entry ? 'chosen' : ''}
+              onClick={() => choose(null)}
             >
-              {e.folder ? <FolderClosed /> : <FileText />}
-              <span>{e.file.split('/').pop()}</span>
+              <FolderClosed />
+              <span>{item.name}</span>
             </button>
-          ))}
-        </div>
+            {entries.map((e) => {
+              const parts = e.file.split('/')
+              const name = parts.pop()
+              if (parts.some((_, i) => closed[parts.slice(0, i + 1).join('/')] === true)) return null
+              const Arrow = closed[e.file] === true ? ChevronRight : ChevronDown
+              return (
+                <div
+                  className="treeRow"
+                  key={e.file}
+                  style={{ paddingLeft: 8 + parts.length * 12 }}
+                  {...(e.folder ? drop(e.file) : {})}
+                  data-drop={target === e.file}
+                >
+                  {e.folder && (
+                    <button
+                      className="fold"
+                      aria-label={(closed[e.file] === true ? 'Expand ' : 'Collapse ') + name}
+                      aria-expanded={closed[e.file] !== true}
+                      onClick={() => collapse({ ...closed, [e.file]: closed[e.file] !== true })}
+                    >
+                      <Arrow />
+                    </button>
+                  )}
+                  <button
+                    title={e.file}
+                    className={file === e.file ? 'chosen' : ''}
+                    draggable={!!e.movable}
+                    onDragStart={(event) => {
+                      dragging.current = e
+                      event.dataTransfer.effectAllowed = 'move'
+                      event.dataTransfer.setData('text/plain', e.file)
+                    }}
+                    onDragEnd={() => {
+                      dragging.current = null
+                      highlight(null)
+                    }}
+                    onClick={() => choose(e.file)}
+                  >
+                    {e.folder ? <FolderClosed /> : <FileText />}
+                    <span>{name}</span>
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        )}
         <div className="stack fileMain">
           {entry?.editable && doc?.file === file ? (
             <Editor

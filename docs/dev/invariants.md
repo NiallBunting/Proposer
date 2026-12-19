@@ -14,6 +14,16 @@ SQLite journal with operational data. The local owner account and renderer are t
 | External effects     | Keep historical synthesis separate from live actions. Never blindly retry an uncertain delivery.                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Historical input cannot silently send a reply. Interrupted dispatch requires reconciliation.                                                                                                                                                  |
 | Memory and dreaming  | Keep evidence and corrections. Repetition or approval to store a claim cannot turn it into an owner instruction. Bound recurring work and deduplicate scheduled runs.                                                                                                                                                                                                                                                                                                                                                                             | A second run on the same scheduled day cannot duplicate the job. A correction retains attribution. Dreamer model turns are logged tainted and never treated as owner instructions.                                                            |
 
+## Phone decisions
+
+Only a paired workspace phone with [approval access](../references/android.md#approve-from-android)
+can preview private requests and submit decisions. Resolve the authenticated peer
+from the Iroh connection outside the request body. Bind each decision to one current
+request and recheck expiry, permissions and file versions on the Mac. Sender decisions
+must select a scope offered for that request. Never expose general owner IPC.
+Notifications can open Inbox but cannot submit a decision. Refresh and reconnect
+must never resend a decision whose result was lost.
+
 ## Information boundary
 
 Two trust zones exist. The **quarantined zone** holds raw external inputs and
@@ -78,8 +88,13 @@ link count and size before decoding the opened file. Model output cannot add gra
 Sandboxed Bash receives a private staged copy of up to 500 documents and 5 MB. The macOS
 profile denies by default and allows the system loader, selected utilities and
 read access to the copy. No unsandboxed fallback exists. The host limits output,
-CPU time and elapsed time. Treat all tool results as untrusted. Edits and writes
-use the versioned broker. Connector drafts require a separate owner decision
+CPU time and elapsed time. Treat all tool results as untrusted. Edits, writes and
+single-file removals use the versioned broker. Resolve Ask for outside against the
+selected space at planning and execution. With isolation off, validate the resolved
+target through the managed path checks before allowing automatic changes. PA and
+Proposer share this rule. Dreamer’s automatic maintenance never grants removal.
+Bind removal to file identity and content. Recover only when the original is absent
+and the same file is in the operation’s trash directory. Connector drafts require a separate owner decision
 and current source, model and destination bindings.
 
 The desktop owner can explicitly disable isolation in the journal's `owner_controls`.
@@ -278,6 +293,14 @@ check is made from.
 Enforce this invariant at staging and at any subsequent transition
 that creates a new approval requirement.
 
+A single proposal may specify `replaceApproval` with an offered event ID.
+When this option is offered, the host appends the cancellation and fresh
+approval rules to the active system prompt, including custom prompts.
+The host snapshots the pending token before inference, rechecks scope and
+token in the staging transaction, and retires the old plan only if the
+replacement stages under Ask. A changed decision, failed validation or
+unchanged write cannot transfer approval. See [owner controls](../references/approvals.md).
+
 ## 8. Tool batching
 
 Multiple independent, permitted tool calls may occur in one model
@@ -350,7 +373,13 @@ never silently fail the review or execute any part of a batch.
 
 Never include rejected quarantined content in correction guidance.
 
-Model retries must remain within the configured turn budget.
+Model retries count against the turn budget. A direct owner completion request can double
+the configured budget once per review. Scheduled instructions, reader answers and tool
+results cannot extend it. Inspection and search limits remain independent.
+
+A manual schedule follow-up retains the original conversation and binds new work to the
+current schedule revision, including absence. Recheck that binding at execution. Never
+rebind a pending action or use the follow-up to restart automatic scheduling.
 
 Invalid requests rejected before reader dispatch must not consume
 a reader round.
@@ -397,3 +426,51 @@ untrusted content and limits unauthorised tool execution.
 
 It does not guarantee factual accuracy, prevent all malicious
 influence or eliminate the risks of unrestricted Allow permissions.
+
+## Overview widgets
+
+Proposer reviews, scheduled runs, follow-ups, Dreamer and PA chat can propose
+[notify.draw](../../README.md#scheduled-and-dreamer) and notify.user. Readers cannot.
+The catalog is descriptive. The host checks each offered call against current permissions
+and binds its project and model to the source event. Follow-ups and batched proposals
+resolve their source through journal parents. Only executed operations publish.
+The model-facing name is `notify_draw`. A sample call follows.
+
+```json
+{
+  "title": "Open tasks",
+  "message": "Due dates from the project list",
+  "columns": 2,
+  "rows": 1,
+  "expiresAt": "2099-01-01T12:00:00Z",
+  "html": "<strong style=\"color:#b9a5ff\">Due</strong>",
+  "tabs": ["Today", "Tomorrow"],
+  "script": "return html + '<p>' + tab + ' · ' + [3, 2][index] + '</p>'",
+  "reason": "Show the requested two-day briefing"
+}
+```
+
+- Require 1–2 columns, 1–3 rows and a future UTC timestamp with seconds and optional
+  three-digit milliseconds. Reject invalid dates. Optional `bars` takes 1–10 items
+  with a one-line `label` (48 characters) and a finite nonnegative `value`.
+- The [validator](../../src/widgets.js) checks closed arguments, source HTML and
+  script syntax before staging. `widgetScript` and `notify.draw` both default to Ask.
+  Either Off blocks execution. Recheck the schedule, model, permissions and deadline
+  before execution. A rejected or revoked request never runs guest code.
+- Use at most 8192 characters each for HTML and the script body. The synchronous
+  body receives `html` (default empty), `tab` and zero-based `index`. It must return
+  HTML. Omit tabs for one view, or provide 2–5 unique labels up to 24 characters.
+  Each view gets a fresh [QuickJS context](../../src/widget-worker.js) with 4 MiB
+  heap, 128 KiB stack and no host bindings. The shared interrupt deadline is 150 ms.
+  The host stops waiting for the worker after two seconds.
+- Parse every result into text and allowed elements. Supported tags are `div`, `span`,
+  `p`, `h1`–`h3`, `strong`, `b`, `em`, `i`, `br`, `ul`, `ol`, `li` and `code`.
+  Only inline `color` and `background-color` with six-digit hex values are supported.
+  Require visible text, at most 8192 characters per view, 160 nodes and 10 levels.
+  Scripted views together must fit 64 KiB serialized. Invalid output fails the whole
+  operation without replacing the existing widget. Checks cannot verify factual
+  accuracy or guarantee that a particular layout looks good.
+- Persist the verified tree in the run trace in the execution transaction. Render
+  only those nodes in React and Android text spans. Never forward source as widget
+  data, execute handlers or load remote resources. Switching tabs needs no host call.
+  The local journal retains the proposal and verification result until event expiry.

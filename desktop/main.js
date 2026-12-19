@@ -7,6 +7,13 @@ import { Desktop } from '../src/desktop.js'
 import { Live } from '../src/live.js'
 import { home, locations } from '../src/storage.js'
 
+import { Devices } from './phone.js'
+
+const daemon = process.argv.includes('--daemon')
+let devices
+const binary = app.isPackaged
+  ? join(dirname(process.execPath), 'proposer-link')
+  : join(import.meta.dirname, '../transport/target/debug/proposer-link')
 process.umask(0o077)
 app.setName('Proposer')
 const profile = join(home(), 'desktop')
@@ -31,19 +38,48 @@ function openWorkspace(sample) {
   if (live?.busy.size || live?.running || live?.evaluating)
     throw Error('Wait for the current connection check to finish')
   const next = new Desktop(sample ? paths.sample : paths.personal, sample)
+  devices?.close()
   service?.app.bus.db.close()
   service = next
   live?.stop()
   live = new Live(service.app, paths.root, safeStorage)
   live.notify = pushRefresh
-  service.app.bus.onStep = pushRefresh
+  const bus = service.app.bus
+  bus.onStep = pushRefresh
+  // The chat view mounts streaming text from these tokens alone; a full
+  // workspace refresh is only needed for real state changes.
+  const pending = new Set()
+  bus.onThinking = (key) => {
+    if (!win || service.app.bus !== bus) return
+    if (pending.has(key)) return
+    pending.add(key)
+    setTimeout(() => {
+      pending.delete(key)
+      const text = bus.streamingDetails.get(key)
+      if (text && service.app.bus === bus) win?.webContents.send('thinking', key, text)
+    }, 40)
+  }
   paths.save(sample)
+  devices = new Devices(
+    binary,
+    paths.root,
+    sample,
+    live,
+    pushRefresh,
+    safeStorage,
+    daemon ? process.argv[process.argv.indexOf('--daemon') + 1] || '' : undefined
+  )
 }
 function snapshot(result) {
-  return { state: { ...service.snapshot(), ...live.snapshot() }, result }
+  return { state: { ...service.snapshot(), ...live.snapshot(), devices: devices.snapshot() }, result }
 }
 async function owner(command, data) {
+  if (command === 'devices') {
+    devices.command(data)
+    return snapshot()
+  }
   if (command === 'switch') {
+    if (daemon) throw Error('Stop the phone daemon before switching workspaces')
     openWorkspace(!service.sample)
     return snapshot()
   }
@@ -67,7 +103,7 @@ async function owner(command, data) {
     return snapshot()
   }
   if (command === 'proposerCommand') {
-    const id = live.command(data.id, data.text)
+    const id = live.command(data.id, data.text, data.afterYield)
     live
       .evaluate()
       .catch(() => console.error('Command evaluation failed'))
@@ -82,9 +118,17 @@ async function owner(command, data) {
   }
   // Backfilled inputs settle as done; nothing needs evaluating afterwards.
   if (command === 'backfill') return snapshot(await live.backfill(data.id, data.count))
-  if (command === 'review') return snapshot(await live.decision(data.token, data.approve))
+  if (command === 'review') return snapshot(await live.desktopDecision(data.token, data.approve))
   if (command === 'declineAll') return snapshot({ declined: live.app.declineAll() })
-  if (command === 'chat') return snapshot(await live.chat(data.text, data.thread))
+  if (command === 'retryChat') return snapshot(await live.retryChat(data.id))
+  if (command === 'cancelQueued') return snapshot(live.cancelQueued(data.id, data.steerId))
+  if (command === 'steer') return snapshot(live.steer(data.id, data.text))
+  if (command === 'chat') {
+    if (data.afterYield) return snapshot(live.queueChat(data.thread, data.text))
+    const result = live.startChat(data.text, data.thread)
+    if (result instanceof Promise) result.catch(() => console.error('Chat failed')).finally(pushRefresh)
+    return snapshot()
+  }
   if (command === 'browse') {
     const result = await dialog.showOpenDialog(win, { properties: ['openFile', 'openDirectory'] })
     return { result: result.filePaths[0] || '' }
@@ -95,7 +139,7 @@ async function owner(command, data) {
     }
   if (command === 'projectFolder') {
     const files = service.app.files
-    if (!files.projects().includes(data.id)) throw Error('Unknown workspace')
+    if (data.id !== '@memory' && !files.projects().includes(data.id)) throw Error('Unknown workspace')
     const dir = dirname(files.path('PROJECT.md', data.id))
     if (data.file && files.inventory(data.id).some((e) => e.file === data.file))
       shell.showItemInFolder(join(dir, data.file))
@@ -113,7 +157,7 @@ async function owner(command, data) {
       .evaluate()
       .catch(() => console.error('Input evaluation failed'))
       .finally(pushRefresh)
-  if (response.state) Object.assign(response.state, live.snapshot())
+  if (response.state) Object.assign(response.state, live.snapshot(), { devices: devices.snapshot() })
   return response
 }
 function window() {
@@ -157,7 +201,11 @@ else
         if (out?.state && command !== 'snapshot') pushRefresh()
         return out
       })
-      window()
+      if (daemon) {
+        console.log('Serving', service.sample ? 'sample' : 'personal', 'workspace')
+        process.once('SIGINT', () => app.quit())
+        process.once('SIGTERM', () => app.quit())
+      } else window()
       async function schedule() {
         try {
           const changed = service.schedule()
@@ -178,7 +226,10 @@ else
       dialog.showErrorBox('Unable to open Proposer', e.message)
       app.quit()
     })
-app.on('before-quit', () => live?.stop())
+app.on('before-quit', () => {
+  devices?.close()
+  live?.stop()
+})
 app.on('window-all-closed', () => {
-  if (!service?.app.options().keepRunning) app.quit()
+  if (!daemon && !service?.app.options().keepRunning) app.quit()
 })

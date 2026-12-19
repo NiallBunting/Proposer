@@ -5,9 +5,11 @@ The [coverage review](SPEC-REVIEW.md) shows which parts of the brief work today.
 
 ## Using Proposer
 
+- [Android pairing and daemon](references/android.md) covers setup, the mobile workspace and chats.
 - [Connect a tool](../README.md#connect-a-tool) covers email, watched paths and calendars.
 - [Regular and Jev models](../README.md#models) explains PA chat and Proposer review under [specification §9.4](../General.md#94-communication-protocol).
 - [Review a proposed action](references/approvals.md) explains how to inspect a source, decide and handle an uncertain result.
+- [Working with files](../README.md#working-with-files) covers the file tree, live Markdown editing and recovery.
 - [PA conversations](../README.md#pa-conversations) covers threads, workspace access and commands.
 - [Scheduled work and Dreamer](../README.md#scheduled-and-dreamer) describes jobs and when they run.
 - [Storage and privacy](../README.md#events-storage-and-testing) lists the files kept on this Mac.

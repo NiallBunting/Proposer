@@ -1,5 +1,15 @@
 # Architecture review and first implementation
 
+## Workspace changes
+
+The [workspace permissions](docs/references/approvals.md#workspace-tools) separate
+the owner's decision to allow host access from consent to change a particular file.
+PA and Proposer share the same destination check, including for absolute paths.
+Pine’s workspace view also guards linked paths. Here the broker reuses the managed
+path walk and rechecks it at execution. A removal moves one file into token-specific
+trash so a restart can distinguish a completed move from an unrelated disappearance.
+This preserves the original file and limits removal to the same volume.
+
 ## Dreamer memory and conversations
 
 [Dreamer](README.md#scheduled-and-dreamer) adapts Pine’s private notes and shared profile.
@@ -8,6 +18,15 @@ self-reinforcing instructions across nights. The host supplies recent PA turns a
 interview answers under the review switch, preserving source and model boundaries. A separate
 versioned session record keeps the single model action available for useful memory changes.
 The host owns the report path and the owner controls the persona.
+
+## File-triggered schedules
+
+Pine’s timers in `src/timers.ts` wake an agent for scheduled work. Proposer
+reuses its existing scheduled worker and policy checks for file events. Matching
+at watcher commit avoids a second polling loop and keeps quarantined paths out
+of the schedule. Binding to the watcher revision prevents a repointed watcher
+from silently inheriting instructions. This also means configuration edits can
+require rebinding. See [input resolution](docs/dev/input-flow.md#searching-retained-inputs).
 
 ## Threads and scheduled work in 0.4
 
@@ -142,10 +161,38 @@ through both sides of the boundary.
 
 ## Event conversations
 
+The [current tool permissions](docs/references/approvals.md#workspace-tools) can
+change during generation. PA and Proposer bind the turn to its context and refresh
+internal tool modes at eligibility checks. Each response remains limited to the
+tools offered in its own request. This preserves useful replies across policy
+edits while keeping disclosure settings, file grants and connection identities
+fixed. Connection output modes remain part of the destination binding.
+
+A context change can restart the latest safe PA turn once under the same model.
+[Continue](README.md#pa-conversations) instead records a new chat event keyed
+to the failed message. This keeps intervening history in order and lets the host
+reject duplicate clicks. Neither path replays a turn that could have run Bash
+or staged an operation.
+
 Input triage accepts [batched model responses](docs/dev/input-flow.md): independent information-gathering calls run together, validated whole against current policy before any dispatch, with at most one approval-requiring operation per response. The non-blocking calls execute before that operation, which can pause the review; dependent references to not-yet-returned IDs are rejected. The prompt describes goals and leaves tool selection
 to the assistant. Linked child events preserve one operation per event and independent approval decisions. External-output arguments are validated at preflight, so a malformed batch fails before any consequential call, and a single journal transaction keeps staging atomic. The [approval invariant](docs/dev/invariants.md#approval-invariant) is enforced on every transition that creates an approval requirement — including an authorised or evaluating operation rechecked after a permission change — and the approval state shown to models comes from the same gate. The deterministic local fallback's memory note keeps its own memory.requested event and stays exempt; model-generated memory proposals consume the slot like every other approval. Reader calls remain sequential and each consumes a round, so the proposer can use checked answers before choosing an action.
 
+[Approval revisions](docs/dev/invariants.md#7-approval-invariant) use a fresh event and token so a stale click cannot approve changed content. Superseded plans remain in the journal. Separate PA requests can coexist, so the revision option is offered only for an unambiguous pending action in the same thread. Input workers share one decision across the input tree.
+
+[PA history](src/chat-history.js) rebuilds context from earlier retained events in the same thread. Pine stores session compaction summaries in [agent task metadata](../pine/src/agents.ts). Proposer defers a bounded local pass on the event loop and saves only two event IDs per thread in `chat_windows`. They mark how far to shorten messages and how far to skip intervening turns after the opening. Monotonic updates prevent older jobs from undoing newer work. Conversation expiry removes the boundaries. Rebuilding excerpts from the journal reflects current operation states and avoids a second model call.
+
+The [history budget](README.md#pa-conversations) measures serialized `previousActivity` alone. A completed reply can trigger compaction. A request already over the threshold can proceed with its original snapshot while the next window is planned. Large bursts use immediate excerpts to respect the ceiling, reserving space for the opening. Whole turns make the reduction approximate. Excerpts can miss details and character counts do not measure the model’s token limit. History remains evidence only.
+
 PA chat uses the Proposer function-call loop so tool permissions, reader validation and inspection approvals have a single implementation. A chat starts without an input, so [search](docs/dev/input-flow.md#searching-retained-inputs) must supply a checked ID before a reader call. Chat uses `reply` in place of silent triage completion and keeps its own thread history and approval identity. Native tool calls require a function-capable model and return timing and usage after the response completes.
+
+PA, Proposer, scheduled and Dreamer turns share streaming tool calls. During a stream the host exposes
+provider reasoning to the owner view through a temporary per-request buffer.
+Desktop opens the section on the first fragment and sends subsequent text
+updates over dedicated IPC at most once every 40 ms.
+It assembles function fragments by index and requires a terminal finish reason
+before passing the response through the regular JSON tool checks. A broken
+stream discards the buffer. Jev choices and reader responses stay on their
+existing guarded paths.
 
 Chat and Inputs project the same ordered journal into turns. Pine's [chat scrolling](../pine/desktop/src/lib/chat-scroll.ts)
 informs the PA view. Inputs keeps the owner's reading position while later entries arrive.
@@ -153,8 +200,22 @@ Journal writes schedule a coalesced desktop refresh. Opening a submitted input c
 precede completion of the model calls. No second transcript store or model session is needed.
 The owner can inspect the source and decide an exact request without adding the source to PA context.
 
-The event viewer keeps its timeline. A temporary dialog reads the same trace with
-Proposer request entries included. Each request records tool names and the static
+Desktop Chat uses the source event ID for a temporary sidebar entry. A source turn
+reads the owner trace and keeps its original command, approval and disclosure paths.
+Only the input viewer fetches raw content. The shared composer and work log use
+the same event and request keys for streaming across all roles.
+
+Pine’s [busy prompt options](../pine/src/http.ts) inform the two delivery modes.
+After yield uses ordered journal events. A worker must claim an `after_yield`
+event before reading it into model context or triggering Dreamer. Cancellation
+competes for the same state and clears the text while retaining the event number.
+Steering uses a unique ID for each correction and a pending list bound to an
+active model request with budget remaining. Cancellation removes that entry
+and replaces its journal text with a cancellation record. The host records each correction on that
+event and discards the superseded response before tool dispatch. Rebuilding
+context replays owner corrections without granting tool authority.
+
+The event viewer keeps its timeline. Each request records tool names and the static
 system instruction when first used or changed. The dynamic workspace message stays
 out of these entries. Event expiry removes them with the rest of the trace.
 
@@ -209,3 +270,86 @@ disclosure prompt authorizes a specific review.
 Keeping the complete reader snapshot behind [a separate disclosure call](docs/dev/input-flow.md#batched-questions)
 prevents a field selector from silently replacing a reader answer with the whole note.
 Both paths share the same round budget and owner review.
+
+## Android and the headless host
+
+[Phone pairing](docs/references/android.md) adapts Pine’s mobile bridge and single
+running service. Electron main already owns OS credential access, schedules, the event
+journal and IPC. Running it without a window keeps one writer and lets the desktop
+attach on demand. The Android client uses native views and Iroh in place of Pine’s
+SSH bridge. It has no local agent. A Rust subprocess checks the public key before
+forwarding bounded requests over private pipes. The host serialises phone requests
+and exposes a projection in src/phone.js. Sending enters Live.startChat and journals
+chat.received under the existing PA policy. Desktop IPC remains separate. No message
+is retried automatically because an unanswered request could already have run a tool.
+
+The Iroh pipe admits paired devices and prefixes each RPC with the authenticated peer ID, outside the client JSON. Existing device lists keep their
+original task and chat scope until the owner enables workspace access for the group.
+The encrypted list records that choice. New groups and temporary daemon sessions
+include workspace access. The phone projects the same committed scheduled outputs
+as the desktop, requests text files individually through the workspace inventory
+and requests one event at a time. The event view selects journal fields for
+validated reader answers, routing, policy and outcomes. Held content stays out of history and workspace lists. Both clients use the same host check for marking a notification read
+or dismissing a widget. Each command must match an executed output of that
+type and records at most one acknowledgement. Refresh only reads the resulting
+state.
+
+Desktop and Android group automatic continuations by their previous event in
+[src/chat-work.js](src/chat-work.js). Workspace clients requesting progress can
+read the accepted turn immediately, freeing the serial phone pipe for read-only
+refreshes during model calls. Queue commands require a recent PA event in the
+selected active thread. Source workers remain outside the phone chat interface.
+Older clients still wait for the reply. The journal
+provides the durable reasons, calls and outcomes. Separate provider detail lives
+in a bounded, short-lived cache on the workspace bus so it cannot enter model
+history or survive a restart. Only phones with approval access receive arguments
+and temporary detail because either can contain private proposed changes.
+Raw prompts, approval tokens and owner IPC stay on the Mac.
+
+The encrypted device record grants approval access separately per peer, defaulting
+to none. Changing a grant restarts the listener. A trusted phone can request one
+preview including the held text or tool arguments. A digest of the specific request
+identifies the decision. The host resolves it against current pending requests and
+uses the existing desktop execution, disclosure and contact checks. The phone cannot
+supply an edited plan or a new contact. An interrupted decision is never retried on refresh.
+
+The Android messaging service holds a renewable Iroh subscription alongside ordinary
+requests. A separate Rust watch channel delivers task fingerprints, opaque Inbox item identifiers for workspace phones and the latest
+active PA reply reference even when chat is busy. Android remembers the most recent
+summary per Mac. This avoids a cloud notification provider and batches changes at
+the cost of an ongoing Android service, possible delivery delays during sleep and
+no per-event replay. See [notification settings](docs/references/android.md#automatic-refresh-and-notifications).
+
+Desktop Settings → Devices uses the trusted owner IPC command `devices` for begin,
+cancel, approve, retry and remove. The QR carries a temporary endpoint ID and a
+192-bit random challenge. A separate helper checks the challenge, reports the
+authenticated Iroh peer ID and waits for desktop confirmation before returning
+the permanent Mac ID. It has no workspace command channel. The host saves a
+workspace-bound allowlist under the app home with OS encryption and replaces the
+listener when grants change. The temporary CLI grant overrides saved devices for
+that session. See [Android setup](docs/references/android.md).
+
+## Scheduled messages and Overview tiles
+
+Adapt Pine’s stable notification identity (see [notifications.ts](../pine/desktop/electron/notifications.ts))
+using the operation’s event ID. Keep the content in the local journal to avoid OS previews
+and a second delivery queue. All privileged model turns share one tool catalog, built from
+the request schemas so Settings can show all tools even with outputs disabled.
+The host filters each request by context and policy. Readers stay isolated.
+`notify_user` and `notify_draw` have separate [output permissions](README.md#scheduled-and-dreamer).
+The host binds the source project, model and applicable job or connection revision. Only an executed operation
+can publish. A reply, pending request or old trace cannot populate either surface.
+
+Both tools require a one-line title (120 characters), plain message (4000) and reason.
+The latest published update per schedule, thread, Dreamer job or input wins even when approvals arrive out of order.
+The first retained publication determines tile order. Dismissal or expiry does not
+uncover older versions. Read and dismissal receipts expire with the original event.
+
+Pine’s [browser host](../pine/desktop/electron/browser-host.ts) and
+[sandbox setup](../pine/src/sandbox-setup.ts) support general browsing and host
+tools. Widgets need neither. The Mac computes bounded views in a disposable
+QuickJS WebAssembly runtime, then both clients render the same verified data.
+This limits interaction to local view switching but avoids a second browser,
+network permissions or executing model code on Android. Verification runs in the
+synchronous operation transaction, so a timeout can stall dispatch for up to two
+seconds. See [widget limits](docs/dev/invariants.md#overview-widgets).

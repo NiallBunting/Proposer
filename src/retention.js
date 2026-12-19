@@ -12,7 +12,7 @@ export function expire(bus, { eventDays, conversationDays }, now) {
       bus.run(
         `INSERT INTO expired_ids SELECT e.id FROM events e LEFT JOIN operations o ON e.id=o.event
       WHERE e.parent IS NULL AND e.topic NOT IN ('expired','chat.received') AND e.created<? AND ${settled}
-      AND NOT EXISTS (SELECT 1 FROM events child WHERE child.parent=e.id AND child.state IN ('agent','disclosure'))
+      AND NOT EXISTS (SELECT 1 FROM events child WHERE child.parent=e.id AND child.state IN ('agent','after_yield','disclosure'))
       AND NOT EXISTS (SELECT 1 FROM events child JOIN operations op ON op.event=child.id
         WHERE child.parent=e.id AND op.state IN ('pending','evaluating','authorised','writing','dispatching','uncertain'))`,
         cutoff(eventDays)
@@ -25,7 +25,9 @@ export function expire(bus, { eventDays, conversationDays }, now) {
         GROUP BY ${thread} HAVING max(e.created)<? AND min(${settled})=1)`,
         cutoff(conversationDays)
       )
-      const old = `id IN (SELECT ${thread} FROM events e JOIN expired_ids USING(id) WHERE topic='chat.received')`
+      const expiredThreads = `(SELECT ${thread} FROM events e JOIN expired_ids USING(id) WHERE topic='chat.received')`
+      bus.run(`DELETE FROM chat_windows WHERE thread IN ${expiredThreads}`)
+      const old = 'id IN ' + expiredThreads
       bus.run(`DELETE FROM threads WHERE id!='main' AND ${old}`)
       bus.run(`UPDATE threads SET title='General',project='',archived=0 WHERE id='main' AND ${old}`)
     }

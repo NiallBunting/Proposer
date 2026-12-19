@@ -1,3 +1,5 @@
+import { rememberDetail } from './chat-work.js'
+import { internal } from './tool-names.js'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { senderAlias, visibleSender } from './contacts.js'
@@ -6,13 +8,14 @@ import { memoryNote } from './mail.js'
 import { validate, vocabulary } from './guard.js'
 import { searchLimit, searchRequestValid } from './input-search.js'
 import { digest, flightConfirmationTask } from './policy.js'
-import { pendingApproval, approvalRows } from './bus.js'
+import { pendingApproval, approvalRows, revisionTarget } from './bus.js'
 import {
   inspections,
   actionTools,
   inputIntro,
   hintSystem,
   triageSystem,
+  revisionInstructions,
   safeSystem,
   textSystem,
   readerTools,
@@ -231,8 +234,19 @@ async function readBatch(api, model, vault, text, questions, fields, correction,
         return { value: value.replaceAll(alias, () => fields.sender), sender: true }
       return { value, error: result.error }
     })
-  } catch {
-    return questions.map(() => ({ error: 'The reader request failed.', unavailable: true }))
+  } catch (cause) {
+    // Never store provider bodies, endpoint URLs or arbitrary exception text.
+    const error =
+      cause?.name === 'TimeoutError'
+        ? 'The reader request timed out.'
+        : /^HTTP [0-9]{3}$/.test(cause?.message)
+          ? 'The reader service returned ' + cause.message + '.'
+          : cause?.message === 'fetch failed'
+            ? 'Could not reach the reader service. Check the model connection.'
+            : cause?.message === 'Invalid model response'
+              ? 'The reader service returned an invalid model response.'
+              : 'The reader request failed. No answer was available to check.'
+    return questions.map(() => ({ error, unavailable: true }))
   }
 }
 
@@ -319,8 +333,6 @@ export async function runAgents({
   time,
   markdown,
   meta,
-  memory,
-  task,
   text,
   note,
   fields = {},
@@ -379,12 +391,30 @@ export async function runAgents({
       : []
   if (hint === 'flight') titles.push(flightConfirmationTask)
   const steps = bus.trace(id).steps
+  const steering = steps.filter((s) => s.actor === 'owner' && s.steer).map((s) => s.steer)
+  let requestIndex = steps.filter((s) => s.proposerRequest).length
   let previousInput = steps.findLast((s) => s.proposerRequest && s.inputMessage)?.inputMessage
   let previousSystem = steps.findLast((s) => s.proposerRequest && s.system)?.system
   const calls = history.map((_, i) => steps.find((s) => s.decision === 'ask' && s.round === i + 1)?.toolCall)
+  // Never share prompt history across events, approvals or resumed runs.
+  const conversation = {}
   const workspaceResults = []
   let readCount = steps.filter((s) => s.workspaceRead).length
-  const turnBudget = actions.options.toolBudget
+  // Only a direct owner message can request extra turns. Never inspect source text,
+  // schedule instructions, model replies or prior conversation for this signal.
+  const request = chatTurn ? meta.text : meta.ownerCommand
+  const finishRequested =
+    typeof request === 'string' &&
+    (/^\/finish\b/i.test(request.trim()) ||
+      /^(?:please[ ,]+)?(?:(?:can|could|would|will) you |i (?:want|need) you to )?(?:please[ ,]+)?(?:finish|complete|continue|keep (?:going|working))\b/i.test(
+        request.trim()
+      ) ||
+      /\b(?:until (?:it(?:'s| is) |you(?:'re| are) )?(?:done|complete|finished)|to completion)\b/i.test(
+        request
+      ))
+  const turnBudget = actions.options.toolBudget * (finishRequested ? 2 : 1)
+  if (finishRequested)
+    log({ actor, outcome: 'Owner requested completion. Turn budget extended to ' + turnBudget + '.' })
   let toolTurns = 0
   // Actions recorded this run. The model sees them so it can adapt and not repeat itself.
   const takenActions = []
@@ -456,7 +486,8 @@ export async function runAgents({
       digest(ready.plan) !== ready.token ||
       plan.event !== id ||
       plan.binding !== actions.binding ||
-      !eligible()
+      !eligible() ||
+      actions.options[inspections[plan.call.tool]?.key] === 'off'
     ) {
       bus.run("UPDATE operations SET state='blocked' WHERE token=?", ready.token)
       log({ state: 'blocked', outcome: 'Workspace or permission changed. Request cancelled.' })
@@ -474,6 +505,7 @@ export async function runAgents({
     const reason = args.reason
     const decision = { actor, agent: chat.name, reason, toolCall }
     if (name === 'memory_note') {
+      if (actions.options['memory.note'] === 'off') throw Error('Memory notes are disabled.')
       const call = checkedNote(args)
       return {
         call,
@@ -482,26 +514,58 @@ export async function runAgents({
           agent: chat.name,
           reason,
           decision: 'propose',
+          ...(chatTurn && { toolCall }),
           tool: call.tool,
           outcome: 'Propose a memory note'
         }
       }
     }
     if (name === 'create_task') {
+      if (actions.options['projects.create_task'] === 'off') throw Error('Task creation is disabled.')
       const call = checkedTask(args)
       return { call, step: { ...decision, decision: 'propose', outcome: 'Propose a task', ...call } }
-    }
-    const internal = {
-      write: 'workspace.write',
-      edit: 'workspace.edit',
-      add_note: 'projects.add_note',
-      complete_task: 'projects.complete_task',
-      schedule: 'schedules.create'
     }
     const params = { ...args }
     delete params.reason
     if (Object.hasOwn(internal, name)) {
+      if (name === 'add_task') {
+        const task = checkedTask(args)
+        if (/[<>]/.test(task.title)) throw Error('add_task requires plain text.')
+        params.title = task.title
+        params.draft = true
+      }
+      if (name === 'add_memory') {
+        if (!only(args, 'reason', 'title') || !bounded(args.title, 1000))
+          throw Error('add_memory requires a single line of text and a reason.')
+        params.project = '@memory'
+      }
+      if (name === 'notify_user' || name === 'notify_draw') {
+        if (Object.hasOwn(params, 'project')) throw Error('The host sets the project.')
+        params.project = actions.displayProject
+      }
+      if (name === 'edit' && Object.hasOwn(params, 'hmac')) {
+        const target = actions.editTarget
+        if (!target || params.hmac !== target.hmac || Object.hasOwn(params, 'path'))
+          throw Error('edit: use the offered file HMAC or a path, never both.')
+        const path = target.resolve()
+        if (!path) throw Error('edit: the watched file is unavailable.')
+        delete params.hmac
+        params.path = path
+      }
       const schedule = name === 'schedule'
+      if (schedule && params.repeat === 'file') {
+        if ('fileHash' in params || 'watchRevision' in params)
+          throw Error('schedule: supply inputId only for the file identity.')
+        const matched = search.results.some(({ matches }) =>
+          matches.some((m) => m.id === params.inputId && m.fileHash)
+        )
+        if (!matched && !(fileId && originalId === params.inputId))
+          throw Error('schedule: first resolve the file with search_inputs or use the current fileInputId.')
+        const binding = actions.bindFile(params.inputId, params.target)
+        if (!binding)
+          throw Error('schedule: use a captured file input ID from an enabled watcher in the target project.')
+        Object.assign(params, binding)
+      }
       if ('tool' in params || (schedule && 'project' in params))
         throw Error(name + ": unexpected arguments; supply only this tool's fields.")
       if (!projects.includes(schedule ? params.target : params.project))
@@ -832,6 +896,7 @@ export async function runAgents({
         : undefined
     const state = {
       ...actions.context,
+      ...(steering.length && { steering: [...steering] }),
       proposalLimit: worker || chatTurn ? 1 : actions.options.proposalLimit,
       // Host-calculated accounting for the model's turn planning.
       turnBudget,
@@ -863,8 +928,8 @@ export async function runAgents({
       ...state,
       options: actions.options,
       worker,
-      memory,
-      task,
+      memory: projects.includes('@memory') && actions.options['memory.note'] !== 'off',
+      task: actions.options['projects.create_task'] !== 'off',
       jev: !!readers.jev
     })
     const canInspect = readCount < inspectionLimit
@@ -872,11 +937,37 @@ export async function runAgents({
       ...actionTools({ projects, ...actions }).filter((t) => canInspect || !inspect.includes(t.function.name))
     )
     // Chat always ends with a visible answer or proposal. Cap automatic continuations.
-    const tools = chatTurn
-      ? available.filter(({ function: fn }) =>
-          meta.round >= 3 ? fn.name === 'reply' : fn.name !== 'no_action_needed'
+    const tools =
+      chatTurn && meta.round >= 3 ? available.filter(({ function: fn }) => fn.name === 'reply') : available
+    const target = chatTurn && !meta.text ? undefined : revisionTarget(bus, id)
+    const revisable = new Set()
+    if (target)
+      for (const { function: fn } of tools) {
+        if (
+          terminalOnly.has(fn.name) ||
+          inspect.includes(fn.name) ||
+          Object.hasOwn(readerTools, fn.name) ||
+          fn.name === 'search_inputs'
         )
-      : available
+          continue
+        revisable.add(fn.name)
+        fn.parameters.properties.replaceApproval = {
+          type: 'integer',
+          enum: [target.event],
+          description:
+            'Optional. A successful replacement cancels pending ' +
+            target.tool +
+            ' #' +
+            target.event +
+            '. Submit one revised action for the same request. Fresh approval required.' +
+            (chatTurn ? ' Only when the owner requests a revision.' : '')
+        }
+      }
+    // Apply the same rule to custom prompts and every role that can revise a proposal.
+    let turnSystem = revisable.size ? system + '\n\n' + revisionInstructions : system
+    if (actions.editTarget && tools.some((t) => t.function.name === 'edit'))
+      turnSystem +=
+        '\nFor an edit to the current watched file, pass the HMAC offered by edit as hmac and omit path. A watcher-relative name may differ from the system path.'
     const key = vault.read(chat)
     // Snapshot only model-facing labels. Never journal raw fields, document bodies,
     // search results or workspace tool output as part of the request.
@@ -896,37 +987,83 @@ export async function runAgents({
       ...(chatTurn && { actor: 'pa' }),
       ...(worker && { modelBinding: digest(JSON.stringify(chat)) }),
       agent: chat.name,
-      ...(previousSystem === system ? {} : { system }),
+      ...(previousSystem === turnSystem ? {} : { system: turnSystem }),
       tools: tools.map((t) => t.function.name)
     })
+    requestIndex++
     previousInput = state.input
-    previousSystem = system
+    previousSystem = turnSystem
     actions.trackCall?.(undefined)
     const stats = {}
-    const request = () => api.proposerTurn(chat, key, system, state, tools, stats)
+    const keyForDetail = id + '/' + requestIndex
+    const pendingSteers = []
+    const request = async () => {
+      if (toolTurns + 1 < turnBudget) (bus.steerable ??= new Map()).set(id, pendingSteers)
+      const live = (bus.streamingDetails ??= new Map())
+      stats.onThinking = (text) => {
+        const first = !live.has(keyForDetail)
+        live.set(keyForDetail, text)
+        bus.onThinking?.(keyForDetail, first)
+      }
+      try {
+        return await api.proposerTurn(chat, key, turnSystem, state, tools, stats, conversation)
+      } finally {
+        bus.steerable?.delete(id)
+        bus.streamingDetails.delete(keyForDetail)
+        bus.onStep?.()
+      }
+    }
     let toolCall
     try {
       toolCall = await request().catch((error) => {
-        if (error.name !== 'TimeoutError' || !eligible()) throw error
+        if (pendingSteers.length || error.name !== 'TimeoutError' || !eligible()) throw error
         log({ actor, outcome: 'Model request timed out. Retrying this turn once.' })
         return request()
       })
     } catch (error) {
       // A response rejected by the connector still spends one model turn.
       toolTurns += 1
+      if (pendingSteers.length) {
+        steering.push(...pendingSteers.map((item) => item.text))
+        continue
+      }
       // Never echo model-authored content; guidance is host-authored.
       if (error.reviewCalls && correct('Use offered functions with valid arguments.')) continue
       throw error
     }
     if (!eligible()) return takenActions.length
     search.check()
+    const usage = stats.usage
+    const cached = usage?.prompt_tokens_details?.cached_tokens ?? usage?.prompt_cache_hit_tokens
+    if (Number.isSafeInteger(cached) && cached >= 0) {
+      const total = usage.prompt_tokens
+      log({
+        actor: 'host',
+        modelUsage: {
+          request: requestIndex,
+          cached,
+          ...(Number.isSafeInteger(total) && total >= cached && { total })
+        }
+      })
+    }
     readerValidationError = undefined
+    // Discard the entire stale response before validating or dispatching any call.
+    if (pendingSteers.length) {
+      steering.push(...pendingSteers.map((item) => item.text))
+      toolTurns++
+      continue
+    }
+    rememberDetail(bus, id, requestIndex, stats.reasoning)
     actions.trackCall?.(toolCall)
     // Every model response spends one turn, however many calls it contains.
     toolTurns += 1
     // A one-element batch is an ordinary single call.
     if (Array.isArray(toolCall) && toolCall.length === 1) toolCall = toolCall[0]
     if (Array.isArray(toolCall)) {
+      if (toolCall.some((call) => call?.args && Object.hasOwn(call.args, 'replaceApproval'))) {
+        correct('Submit a replacement as a single call.')
+        continue
+      }
       // Validate the entire response against current policy before any dispatch.
       const plan = batchPlan(toolCall, tools, approvalPending)
       if (plan.guidance) {
@@ -937,6 +1074,16 @@ export async function runAgents({
       // Chat and scheduled runs stay single-action; other reviews keep gathering.
       if (status === 'paused' || ((chatTurn || worker) && status)) return takenActions.length
       continue
+    }
+    let replacement
+    if (toolCall.args && Object.hasOwn(toolCall.args, 'replaceApproval')) {
+      const { replaceApproval, ...args } = toolCall.args
+      if (!revisable.has(toolCall.name) || replaceApproval !== target?.event) {
+        if (correct('No matching pending proposal. Check the offered tools or finish.')) continue
+        throw Error('Invalid proposal')
+      }
+      replacement = target
+      toolCall = { name: toolCall.name, args }
     }
     const { name, args } = toolCall
     const reason = name === 'ask' ? 'Ask the reader for a specific answer.' : args?.reason
@@ -1067,7 +1214,17 @@ export async function runAgents({
       // obeys the connection mode: Allow delivers once staging commits, Ask waits.
       let held
       let outcome = 'Recorded'
-      const staged = await actions.submit([proposal])
+      if (replacement && actions.effectivePolicy(proposal) !== 'ask') {
+        correct('Only an action requiring approval can replace a pending proposal.')
+        continue
+      }
+      const staged = await actions.submit([proposal], replacement)
+      if (replacement && staged === 'held') {
+        correct(
+          'Replacement not applied. The decision changed or the new plan was unavailable. Check current status or finish.'
+        )
+        continue
+      }
       if (staged === 'held') held = true
       else if (connection)
         outcome = staged?.[0]?.policy === 'allow' ? delivery(staged[0].result) : 'Requested owner approval'
@@ -1075,8 +1232,10 @@ export async function runAgents({
         ownerNotice =
           'An approval is already pending for this input. This action was not queued. Wait for the owner decision or finish; do not queue further approval-requiring actions.'
       else {
-        if (connection && chatTurn) log(step)
-        takenActions.push({ tool: call.tool, outcome })
+        takenActions.push({
+          tool: call.tool,
+          outcome: replacement ? 'Replaced pending ' + replacement.tool : outcome
+        })
         takenEffects.push(effect)
       }
       if (chatTurn || worker) return takenActions.length
@@ -1092,6 +1251,7 @@ export async function runAgents({
         log({
           ...decision,
           decision: name,
+          ...(chatTurn && { reply: reason, tainted: true }),
           outcome: takenActions.length
             ? 'Finished after ' + takenActions.length + ' action(s)'
             : 'No action needed'

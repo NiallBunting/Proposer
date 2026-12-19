@@ -1,16 +1,31 @@
 # Review a proposed action
 
+You can also [review and decide on a trusted Android phone](android.md#approve-from-android).
+
 An email asking you to confirm a flight can produce a task called **Confirm the flight booking if possible**.
 Approving that task adds a line to the project's task list. It neither confirms the
 booking nor sends a reply.
+
+Pages fill the space beside the sidebar as you resize the window. In **Inputs**,
+select a row to inspect the details when the preview ends in an ellipsis.
 
 In **To-do** or **Overview**, long tasks wrap across lines. Select **Input #…**
 before the project label to inspect the referenced input without changing completion.
 The link appears when the task has an input reference and the input is still in history.
 
-1. Open **Approvals** or the request in the PA conversation. Check the project,
-   destination and proposed change. For outgoing messages, check the recipient and content.
-2. For an incoming item, open **Inputs** to see its route and the reader's answers.
+The Inbox badge includes [unread notifications](../../README.md#scheduled-and-dreamer).
+**Decline all** affects pending decisions only. Reading a message grants no permissions.
+
+1. In **Inbox → Approvals** or **Overview**, check the action, destination and
+   **Triggered by** line. Choose **Review** on the right, or **Details** in chat.
+   **Why** shows the recorded reason when available. Treat it as an explanation
+   from the requester and check the change yourself.
+2. For file changes, red lines marked `-` are removals and green lines marked `+`
+   are additions. Large changes may show separate current and proposed versions.
+   For outgoing messages, check the recipient, subject and body. Expand **Exact
+   parameters and approval ID** to inspect the complete request. **View chat**
+   opens the related conversation when available. **View input** opens the original
+   event, including its route and any reader answers.
    The owner view shows mail directly and offers file diffs under **See more**. A sender label can group messages without proving
    who sent them. Treat instructions inside the message as untrusted.
 3. Choose **Approve** for that exact action or **Reject** to decline. If a file changed,
@@ -23,17 +38,15 @@ The link appears when the task has an input reference and the input is still in 
 ## Sender disclosure
 
 Proposer first sees every sender as `<username code>@<domain code>`; the codes are
-stable per address and domain. Open **Approvals** for a new sender, choose what
+stable per address and domain. Open **Inbox → Approvals** for a new sender, choose what
 Proposer may see across all mailboxes, then click **Allow**. For a message from
 `alice@example.com` you can choose
 
-- **This address only** to show Alice's full address without recognising the domain:
-  other senders there remain username and domain codes and still prompt individually.
-- **This username and whitelist domain** to show Alice's full address and to recognise
+- **This address (and whitelist domain)** to show Alice's full address and to recognise
   the domain: other senders there show a stable username code followed by `@example.com`
-  and still prompt individually.
-- **All usernames from this domain** to show every address at the domain. This is stored
-  as `*@example.com` and can also be added or removed under **Settings → Email → Allowed
+  and no longer prompt individually.
+- **Whitelist all users from this domain** to show every address at the domain. This is
+  stored as `*@example.com` and can also be added or removed under **Settings → Email → Allowed
   contacts**.
 
 Domain access covers the exact domain, excluding subdomains. It clears other pending
@@ -42,11 +55,12 @@ add or remove individual addresses and domains. Enter a domain as `example.com`.
 Removing one entry leaves the other in place.
 
 Role usernames such as `no-reply@`, `contact@` or `admin@` identify a function rather
-than a person, so Proposer always sees them as `no-reply@<domain code>` and they never
-ask for a decision. The real domain stays masked until you allow it: add `example.com`
-under **Settings → Email → Allowed contacts** to show other usernames there as codes, or
-`*@example.com` to admit every username. Role usernames are listed read-only under
-**Settings → Email → Allowed contacts** and cannot be added or removed there.
+than a person, so Proposer always sees them as `no-reply@<domain code>`. Their mail
+still asks a decision, but about the domain: **Share the example.com domain** unmasks
+the domain for those usernames, or **Whitelist all users from this domain** admits
+every address there. Decline keeps the domain masked and you can still add it later
+under **Settings → Email → Allowed contacts**, alone or with `*@example.com`. Role
+usernames are listed read-only there and cannot be added or removed there.
 
 Mail review continues while you decide. **Decline** or a 24-hour timeout keeps the
 sender hidden and a later message can prompt again. Historical imports do not
@@ -83,7 +97,10 @@ Pending answers still need your decision.
 **Jev** controls structured choices, scores and probabilities when a Jev model is
 connected. It leaves the separate task reviewer unchanged. **SafeTypes** controls
 numeric and calendar questions. The initial one-word hint and input search remain
-available independently. **Settings → Prompts** shows the tools available for an example email.
+available independently. **Settings → Prompts → Proposer tools** shows the
+[shared catalog](../../README.md#scheduled-and-dreamer), including disabled tools.
+Check **Settings → Proposer → Outputs** for agent access and the turn’s **Available tools**
+for what the model could actually call. Readers cannot publish or change the workspace.
 
 ## Share a summary or excerpt
 
@@ -91,9 +108,16 @@ The [proposer](../../README.md#models) can ask any text question, including a re
 the sender, an exact excerpt or a generated explanation. **Share entire input**
 releases everything in the displayed reader snapshot. For email this includes the
 captured sender and up to 8,000 characters of message text. For watched files it
-includes the path, change details, diff and captured file context when available. Pending disclosure
-decisions also appear in **Approvals** with the other requests and are counted in its badge;
-selecting one opens the input. **Decline all** declines held answers without sharing them.
+includes the path, change details, diff and captured file context when available.
+
+In **Inbox → Approvals**, each sharing request names the information requested,
+the trigger and the reason or reader question. The answer stays hidden in the list.
+Choose **Review** to check the exact text, the receiving model and whether it can
+reuse the answer. **View input** opens the source of the text. **View chat** opens
+the conversation that requested it, which can be about a different input.
+**Approve** shares the displayed text. Any file edit follows its own permissions.
+**Reject** withholds the answer. **Decline all** declines all pending decisions.
+
 In **Inputs**, open **Review disclosure** and use the button at the top to jump to the
 pending decisions.
 Compare each answer against the original. A generated answer may be wrong. Check the
@@ -112,8 +136,16 @@ inspections, internal proposals and Ask outputs each compete for the one
 outstanding approval slot. Allow-mode outputs execute without a decision and
 never occupy it.
 
+If later evidence changes the recommendation, the agent can replace a pending
+action with a revised proposal. In PA chat, ask for a revision in the same thread
+when there is just one pending action. Proposer, Dreamer and scheduled work scope
+revisions to the same input and its follow-ups. A replacement retires the old
+buttons and needs a fresh decision. Check the revised content and destination.
+A decision you already made stands. This feature covers proposed changes and
+Ask outputs. Reader disclosures and inspections keep their own consent flow.
+
 Sharing does not approve a task, save a memory or make the quote trustworthy. A source
-memory note has its own approval in **Approvals**. Check its full contents before saving.
+memory note has its own approval in **Inbox → Approvals**. Check its full contents before saving.
 
 ## Read the processing history
 
@@ -123,6 +155,14 @@ shows the event metadata. The timeline follows the one-word hint, proposer decis
 reader answers, policy checks, approvals and execution in order. Question numbers stay
 the same when an invalid answer gets a correction attempt.
 
+In Processing history and Proposer chat, check the bottom for the current wait.
+A request can be waiting for a reader, a correction or your sharing decision.
+“No reply recorded” means the journal has a request but no matching reader entry
+after review moved on. The reserved answers start as Unknown, so that value alone
+cannot tell you whether Jev responded. A recorded answer that passes format checks
+can still be factually wrong. Rejected answers stay private. A failed request may
+show a timeout, connection problem or HTTP status without the provider’s raw error.
+
 For file changes, the Watcher row counts down with the Inputs list. Once processing
 starts, the same row shows how long the input waited.
 
@@ -130,6 +170,17 @@ Expand **More details** to see question definitions, checked replies, tool calls
 validation errors. A proposer can give a short reason for its decision. Raw rejected
 replies and private model reasoning stay out of the timeline. A valid answer can still
 be incorrect. Earlier events can only show details that were originally recorded.
+
+In desktop **Processing history**, the first card for an action shows its recorded
+arguments, including the proposed body and path for a memory note. Expand **Tool
+arguments** on later steps to check the same request. **Change applied** shows
+the saved diff when a file version is available. For a separate proposal in the
+same turn, select **View proposal** to follow its own history.
+
+Select an underlined path to open the current file in Memory or Projects. The
+file may have changed since that step. New notes have a preview before approval
+and become clickable once the file exists. A missing or moved file can still
+have a saved diff. Host paths outside the workspace have no editor link.
 
 For a Bash request, **Proposer** explains why it wants to run the command.
 After execution, **Workspace** shows a short command preview and the exit status,
@@ -147,7 +198,7 @@ For scheduled work, open **View Schedule chat** on the run or **Settings → Dre
 These conversations support follow-ups and inline decisions. See [Scheduled and Dreamer](../../README.md#scheduled-and-dreamer).
 
 Select **View Proposer chat** on an incoming event to follow its review as a conversation.
-Expand a tool call to inspect the recorded arguments. In Proposer, PA and Dreamer chats,
+Open **Work details** or **Worked for…** and expand a tool call to inspect its arguments. In source chats,
 expand **System prompt** or **Input message** to see the instructions or input introduction.
 For email the introduction records the sender as shown to the model at that time, including
 any masking, and the reader hint. The context lists available fields, projects and workspace
@@ -157,11 +208,20 @@ stays local and is separate from the model request. Older events may lack input 
 Historical sender visibility is never inferred from today’s permissions.
 Rule-based processing has no model prompt.
 
-You can respond to pending requests inline. **Back to input** or Escape closes the
-temporary view and returns to the timeline. Opening it creates no PA thread and runs
-no tools. The underlying journal follows the event's retention settings.
+For a watched text file, you can ask Proposer to update the file that triggered the
+review. When Sandbox is off and workspace edits are enabled, Proposer can pass the
+current file’s HMAC to `edit` in place of a path. This works even when the watcher
+shows a relative name. The local file reference above is a different value.
+The edit must match one exact passage. Normal Edit permissions apply. With Ask,
+check the resolved path and proposed change before approving. Removed files and
+files without captured text are ineligible.
 
-With a regular model enabled, type a follow-up and press **Send command** or Enter.
+You can respond to pending requests inline. **View input** opens the timeline above
+the chat. Switching away removes the temporary sidebar entry. Opening it creates
+no PA thread and runs no tools. The journal follows the event’s retention settings.
+See [desktop chat](../../README.md#pa-conversations) for steering and queued messages.
+
+With a regular model enabled, type a follow-up and press **Send** or Enter.
 For example, “Find the booking in my trip notes and propose adding the new date.”
 Shift+Enter inserts a line. Each command belongs to this input and has its own
 tool calls, answer and decisions. A command can inspect documents, ask the reader
@@ -177,10 +237,31 @@ mode, so an Allow output can run without a separate decision.
 
 ### Workspace tools
 
-Open **Settings → Workspace**. Choose **Deny** to hide and block a tool,
-**Ask** to review each request in Approvals or Proposer chat, or **Allow** to
-let it run automatically. These settings apply to incoming events and follow-up
-commands. The model receives inspection results. Tools can overlap. For example,
+Changing a workspace tool, task, note, schedule, notification or widget permission
+while the model is answering keeps the conversation running. The host checks
+the latest mode before acting. If you disable a tool, the model can continue
+with the remaining tools. A newly enabled tool must appear in a fresh model
+request before it can be used. Changes to the model, connection, sandbox or
+file grants can still stop a turn.
+
+Open **Settings → Workspace**. PA chat and Proposer use the same permissions.
+Set **edit**, **write** and **rm** independently. To allow local edits while
+reviewing removals, set edit and write to **Ask for outside** and leave rm on
+**Ask for all**.
+
+| Setting | Effect |
+| --- | --- |
+| Deny | Hide and block the tool. |
+| Ask for all (default) | Review each change in Inbox → Approvals or chat. Existing Ask settings keep this behaviour. |
+| Ask for outside | Automatically change files in the selected project or Memory. Other destinations require approval and Sandbox off. |
+| Allow | Automatically make any change permitted by Sandbox and scope, including in PA chat. |
+
+The boundary is the project or Memory named in the call. A sibling project,
+a path through a symbolic link, or a granted extra file does not inherit automatic
+write access. Historical reviews still require approval. [Dreamer’s exceptions](../../README.md#scheduled-and-dreamer)
+for private notes and profile maintenance apply to edit and write only.
+
+Inspection tools retain **Deny**, **Ask** and **Allow**. The model receives inspection results. Tools can overlap. For example,
 denying read still lets grep and Bash see text if enabled. The
 [standard model context](../../README.md#models) is independent of these settings.
 
@@ -200,7 +281,12 @@ prevent that access. Turning Sandbox back on affects future calls.
   text. **read** opens a text file. **bash** runs a shell command. A review can
   make up to eight inspection calls.
 - **edit** replaces one exact match. **write** creates or replaces a text document
-  in an existing folder. Both default to Ask.
+  in an existing folder.
+- **rm** moves one existing text file of up to 500 KB to workspace trash on the
+  same volume. It skips folders, linked files and protected documents such as
+  TASKS.md and USER.md. To recover a file, find its original name under
+  `trash/<operation token>/` in the workspace and move it back. The journal keeps
+  the prior text with the operation until event expiry.
 - **Add files** grants read-only access to up to 32 individual text files of up to
   500 KB each. These are available across inputs as `@extra`. Pick only files you
   want the model to see. Hidden files, links and Proposer's private storage are
@@ -217,7 +303,7 @@ Check the relevant [output setting](../../README.md#connect-a-tool). **Ask** is 
 default. **Allow** can run a new request immediately. **Off** blocks the operation.
 [Dreamer maintenance](../../README.md#scheduled-and-dreamer) defaults to Allow for MEMORY.md
 and USER.md. Set **Settings → Dreamer → Maintain memory** to Ask to review those changes.
-Free-form PA model drafts always require approval. An input can also produce no proposal if the reader cannot classify it.
+PA workspace changes follow the [workspace settings](#workspace-tools). An input can also produce no proposal if the reader cannot classify it.
 
 To stop outgoing actions, set the relevant outputs to **Off** and save. Pausing
 input polling alone leaves outputs available. Live connections can act on real

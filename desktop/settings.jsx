@@ -1,20 +1,21 @@
+import { toolIcons } from './tool-icons.js'
+import qrcode from 'qrcode-generator'
 import { activeModels } from '../src/models.js'
-import { prompts, readerTools, inspections, actionTools, proposerTools, inputIntro } from '../src/prompts.js'
+import ToolCatalog from './tools.jsx'
+import { prompts, readerTools, inspections, inputIntro } from '../src/prompts.js'
 import React, { useEffect, useState } from 'react'
 import {
+  Smartphone,
   Settings2,
   Brain,
   ChevronDown,
   ChevronRight,
   Plus,
-  Mail,
-  CalendarDays,
   FolderOpen,
   Clock3,
   Moon,
   HardDrive,
   ScrollText,
-  Box,
   Check,
   ExternalLink,
   RefreshCw,
@@ -26,21 +27,21 @@ import {
 export const types = {
   mail: {
     name: 'Email',
-    icon: Mail,
+    icon: toolIcons.mail,
     outputs: { 'email.send': 'Send email' },
     schema:
       'Event time, mailbox context, optional sender pseudonym and a validated hint. Subject and body stay in quarantine.'
   },
   watcher: {
     name: 'File / Folder Watcher',
-    icon: FolderOpen,
+    icon: toolIcons.watcher,
     outputs: { 'files.create': 'Create text file', 'folders.create': 'Create folder' },
     schema:
       'Added, changed or removed up to four levels deep · Item identity is hashed. The reader receives the path, diff and full UTF-8 text up to 256 KiB. A native folder watch accelerates detection; polling remains the baseline. Detected changes wait a configurable quiet period before processing.'
   },
   calendar: {
     name: 'Calendar',
-    icon: CalendarDays,
+    icon: toolIcons.calendar,
     outputs: { 'calendar.create': 'Create event' },
     schema: 'CalDAV or iCal feed additions, changes and removals. Calendar text stays in quarantine.'
   },
@@ -105,6 +106,15 @@ function Row({ title, desc, children }) {
     </div>
   )
 }
+function outputAccess(options, key, enabled = true) {
+  if (!enabled || options[key] === 'off' || (key === 'widgetScript' && options['notify.draw'] === 'off'))
+    return 'No agent access'
+  const roles = ['Proposer', 'Scheduled']
+  if (key !== 'memory.add' || options['memory.maintain'] !== 'off') roles.push('Dreamer')
+  if (options.chat) roles.push('PA chat')
+  return roles.join(' · ')
+}
+
 function Policy({ label, value, change }) {
   return (
     <select aria-label={label} value={value} onChange={(e) => change(e.target.value)}>
@@ -329,7 +339,7 @@ function Connection({ original, app, choose }) {
               trust.
               {!jev &&
                 !reader &&
-                ' PA chat has workspace and tool access. Model writes still require approval.'}
+                ' PA chat and Proposer share the file permissions in Settings → Workspace.'}
             </p>
           )}
         </section>
@@ -407,13 +417,20 @@ function Connection({ original, app, choose }) {
       {tab === 'Tools' && !feed && (
         <section className="panel">
           <p>
-            These run as agent tool calls, never as manual forms. Ask creates an approval request, Allow runs
-            the call straight away and Off removes the tool from the agent.
+            Readers have no output access. Access includes follow-ups. Ask creates an approval request, Allow
+            runs the call straight away and Off removes the tool from the agent.
           </p>
           <div className="stack toolform">
             {Object.entries(spec.outputs).map(([tool, label]) => (
               <label key={tool}>
                 {label}
+                <small>
+                  {outputAccess(
+                    app.options,
+                    tool,
+                    draft.enabled && draft[tool] !== 'off' && (type !== 'mail' || !!draft.smtp)
+                  )}
+                </small>
                 <select value={draft[tool] || 'ask'} onChange={(e) => update(tool, e.target.value)}>
                   <option value="ask">Ask</option>
                   <option value="allow">Allow</option>
@@ -695,6 +712,19 @@ export default function Settings({ app }) {
             value={o[type + 'Interval']}
             save={(seconds) => change(type + 'Interval', seconds)}
           />
+          {type === 'calendar' && (
+            <NumberSetting
+              key={'horizon' + o.calendarHorizonDays}
+              title="Read ahead"
+              desc="Pull upcoming items whose start falls within this many days, so the proposer knows what is coming and can propose what to do about it. One check pulls at most 25 and later checks continue; 0 disables pulling upcoming items."
+              label="Read ahead (days)"
+              unit="days"
+              min={0}
+              max={3650}
+              value={o.calendarHorizonDays}
+              save={(days) => change('calendarHorizonDays', days)}
+            />
+          )}
           {type === 'watcher' && (
             <NumberSetting
               title="Wait after a change"
@@ -721,9 +751,10 @@ export default function Settings({ app }) {
         {nav('Dreamer', 'Dreamer', Moon)}
         <small>Active tools</small>
         {['mail', 'watcher', 'calendar'].map(group)}
-        {nav('Proposer', 'Proposer', Box)}
-        {nav('Workspace', 'Workspace', FolderOpen)}
+        {nav('Proposer', 'Proposer', toolIcons.proposer)}
+        {nav('Workspace', 'Workspace', toolIcons.workspace)}
         <small>System</small>
+        {nav('Devices', 'Devices', Smartphone)}
         {nav('Events', 'Events', Clock3)}
         {nav('Storage', 'Storage', HardDrive)}
         {nav('Prompts', 'Prompts', ScrollText)}
@@ -739,6 +770,7 @@ export default function Settings({ app }) {
               {current === 'Dreamer' && <Moon />}
               {current}
             </h2>
+            {current === 'Devices' && <DeviceSettings app={app} />}
             {current === 'Workspace' && (
               <>
                 <section className="panel workspaceControls">
@@ -767,7 +799,8 @@ export default function Settings({ app }) {
                   {[
                     ...Object.entries(inspections).map(([name, spec]) => [name, spec.key, spec.description]),
                     ['edit', 'workspace.edit', 'Replace an exact text match.'],
-                    ['write', 'workspace.write', 'Create or replace a text file.']
+                    ['write', 'workspace.write', 'Create or replace a text file.'],
+                    ['rm', 'workspace.rm', 'Move one text file to trash. Protected files and folders stay in place.']
                   ].map(([name, key, description]) => (
                     <Row
                       key={name}
@@ -789,11 +822,17 @@ export default function Settings({ app }) {
                         onChange={(e) => change(key, e.target.value)}
                       >
                         <option value="off">Deny</option>
-                        <option value="ask">Ask</option>
+                        <option value="ask">{key.startsWith('workspace.') ? 'Ask for all' : 'Ask'}</option>
+                        {key.startsWith('workspace.') && <option value="askOutside">Ask for outside</option>}
                         <option value="allow">Allow</option>
                       </select>
                     </Row>
                   ))}
+                  <p>
+                    Ask for outside lets PA and Proposer change files in the selected project or Memory
+                    automatically. Other paths require approval and Sandbox off. Dreamer keeps its private
+                    note and profile exceptions for edit and write.
+                  </p>
                 </section>
                 <section className="panel">
                   <Row
@@ -874,7 +913,7 @@ export default function Settings({ app }) {
                 <Row title="Conversation" desc="Inspect Dreamer runs, tool calls and follow-up commands.">
                   <button
                     disabled={!latestDream}
-                    onClick={() => open({ type: 'trace', id: latestDream.id, chat: true })}
+                    onClick={() => go('Chat', latestDream.id)}
                   >
                     See last chat
                   </button>
@@ -1015,39 +1054,7 @@ export default function Settings({ app }) {
                   </div>
                 ))}
                 <h3>Proposer tools</h3>
-                <p>
-                  Example for an email. Source restrictions, permissions and remaining rounds determine the
-                  tools offered.{' '}
-                  {!o['reader.systemone']
-                    ? 'Jev questions are off in Proposer → Inputs.'
-                    : active.readers.jev
-                      ? 'Jev receives proposer context with the original appended as untrusted data.'
-                      : 'Enable a Jev model to offer systemone.'}
-                </p>
-                {proposerTools({
-                  options: o,
-                  jev: !!active.readers.jev,
-                  projects: app.projects.map((p) => p.id),
-                  roundsLeft: 3,
-                  memory: o['memory.note'] !== 'off',
-                  task: o['projects.create_task'] !== 'off'
-                })
-                  .concat(
-                    actionTools({
-                      projects: app.projects.map((p) => p.id),
-                      options: o,
-                      connections: app.proposerOutputs,
-                      extras: app.extraFiles,
-                      bash: app.bashAvailable
-                    })
-                  )
-                  .map(({ function: fn }) => (
-                    <details className="promptBlock" key={fn.name}>
-                      <summary>{fn.name}</summary>
-                      <p>{fn.description}</p>
-                      <pre className="promptView">{JSON.stringify(fn.parameters, null, 2)}</pre>
-                    </details>
-                  ))}
+                <ToolCatalog app={app} />
               </section>
             )}
             {current === 'Events' && (
@@ -1088,9 +1095,10 @@ export default function Settings({ app }) {
                       </Row>
                       <Row
                         title="Maximum model turns per review"
-                        desc="Every model response counts as one turn, however many independent calls it contains. Each tool has its own smaller limit. A continuing review stops when the budget runs out."
+                        desc="Every model response counts as one turn, however many independent calls it contains. Each tool has its own smaller limit. Start a chat message with /finish to allow twice this many turns for that request."
                       >
                         <input
+                          className="budgetInput"
                           aria-label="Maximum model turns per review"
                           type="number"
                           min="1"
@@ -1160,23 +1168,33 @@ export default function Settings({ app }) {
                       </Row>
                     </>
                   ) : (
-                    [
-                      ['projects.add_task', 'Add task from chat or schedule'],
-                      ['schedules.create', 'Create a schedule'],
-                      ['projects.complete_task', 'Complete task'],
-                      ['projects.add_note', 'Add project note'],
-                      ['memory.add', 'Add personal memory'],
-                      ['projects.create_task', 'Create a review task'],
-                      ['memory.note', 'Save an approval-gated memory note from a source']
-                    ].map(([key, title]) => (
-                      <Row title={title} key={key} desc={key}>
-                        <Policy
-                          label={key}
-                          value={key === 'memory.note' && o[key] === 'allow' ? 'ask' : o[key]}
-                          change={(v) => change(key, v)}
-                        />
-                      </Row>
-                    ))
+                    <>
+                      <p>
+                        Access includes follow-ups. Readers cannot call outputs. Project restrictions and
+                        approval checks still apply. PA requests for these outputs and free-form task and memory additions
+                        require approval.
+                      </p>
+                      {[
+                        ['projects.add_task', 'Add a task'],
+                        ['schedules.create', 'Create a schedule'],
+                        ['notify.user', 'Post a notification to Inbox'],
+                        ['notify.draw', 'Show a tile on Overview'],
+                        ['widgetScript', 'Run JavaScript to build widget views (also requires notify.draw)'],
+                        ['projects.complete_task', 'Complete task'],
+                        ['projects.add_note', 'Add project note'],
+                        ['memory.add', 'Add personal memory'],
+                        ['projects.create_task', 'Create a review task'],
+                        ['memory.note', 'Save an approval-gated memory note from a source']
+                      ].map(([key, title]) => (
+                        <Row title={title} key={key} desc={key + ' · ' + outputAccess(o, key)}>
+                          <Policy
+                            label={key}
+                            value={key === 'memory.note' && o[key] === 'allow' ? 'ask' : o[key]}
+                            change={(v) => change(key, v)}
+                          />
+                        </Row>
+                      ))}
+                    </>
                   )}
                 </section>
               </>
@@ -1222,5 +1240,138 @@ export default function Settings({ app }) {
         </div>
       )}
     </div>
+  )
+}
+
+function PairCode({ value }) {
+  const qr = qrcode(0, 'M')
+  qr.addData(value)
+  qr.make()
+  const size = qr.getModuleCount()
+  let path = ''
+  for (let y = 0; y < size; y++)
+    for (let x = 0; x < size; x++) if (qr.isDark(y, x)) path += 'M' + x + ' ' + y + 'h1v1h-1z'
+  return (
+    <svg
+      role="img"
+      aria-label="Pairing QR code"
+      style={{ width: 265, height: 265 }}
+      viewBox={`-4 -4 ${size + 8} ${size + 8}`}
+      shapeRendering="crispEdges"
+    >
+      <rect x="-4" y="-4" width={size + 8} height={size + 8} fill="white" />
+      <path d={path} fill="black" />
+    </svg>
+  )
+}
+function DeviceSettings({ app: { devices: d, run, sample } }) {
+  const send = (action, id) => run('devices', { action, id, sample })
+  return (
+    <>
+      <section className="panel">
+        <Row
+          title={sample ? 'Sample workspace' : 'Personal workspace'}
+          desc="Phones can read tasks and active chats, and send PA messages. Workspace access also shares project and memory documents, Overview, Inbox, input history and chat activity with every paired phone. Phones can mark notifications read and dismiss widgets. Allowed actions can run immediately. Enable approvals separately for each trusted phone."
+        >
+          {!d.session && !d.locked && !d.pairing && (
+            <button className="primary" onClick={() => send('begin')}>
+              <Plus />
+              Add device
+            </button>
+          )}
+        </Row>
+        {d.expanded === false && !d.pairing && (
+          <Row
+            title="Only tasks and chat are shared"
+            desc="Remove any phones you no longer trust before enabling workspace access."
+          >
+            <button className="primary" onClick={() => send('expand')}>
+              Enable workspace for all paired phones
+            </button>
+          </Row>
+        )}
+        {d.session && (
+          <Row title="Temporary daemon connection" desc="Restart in desktop mode to manage saved devices." />
+        )}
+        {d.error && (
+          <Row title={d.error}>
+            {!!d.ids.length && !d.locked && <button onClick={() => send('retry')}>Retry</button>}
+          </Row>
+        )}
+        {d.pairing && (
+          <div style={{ textAlign: 'center', padding: 18 }}>
+            {d.candidate ? (
+              <>
+                <h3>Does this ID match your phone?</h3>
+                <h2 style={{ justifyContent: 'center', fontFamily: 'monospace' }}>
+                  {d.candidate.slice(0, 12)}
+                </h2>
+                <button className="primary" onClick={() => send('approve', d.candidate)}>
+                  Allow device
+                </button>
+              </>
+            ) : d.qr ? (
+              <>
+                <PairCode value={d.qr} />
+                <p>In Proposer on Android, scan this code or choose a photo of it.</p>
+                <p>Expires after 90 seconds. Keep this code private.</p>
+              </>
+            ) : (
+              <p>Creating pairing code…</p>
+            )}
+            <button onClick={() => send('cancel')}>Cancel</button>
+          </div>
+        )}
+      </section>
+      <section className="panel">
+        <Row
+          title="Paired devices"
+          desc={
+            d.ids.length
+              ? d.mac
+                ? 'Iroh is listening. Keep Proposer running for phone access.'
+                : 'Starting phone access…'
+              : 'No paired phones in this workspace.'
+          }
+        />
+        {d.ids.map((id) => (
+          <Row
+            key={id}
+            title={'Android · ' + id.slice(0, 12)}
+            desc={<code style={{ wordBreak: 'break-all', userSelect: 'text' }}>{id}</code>}
+          >
+            {!d.session &&
+              d.expanded &&
+              !d.pairing &&
+              (d.reviewers.includes(id) ? (
+                <button onClick={() => send('disableReview', id)}>Disable approvals</button>
+              ) : (
+                <button
+                  className="secondary"
+                  onClick={() => {
+                    if (
+                      confirm(
+                        'Allow Android ' +
+                          id.slice(0, 12) +
+                          ' to view held text and exact tool requests, share sender information and approve or reject actions including file edits and external sends?'
+                      )
+                    )
+                      send('enableReview', id)
+                  }}
+                >
+                  Enable approvals
+                </button>
+              ))}
+            {!d.session && <button onClick={() => send('remove', id)}>Remove</button>}
+          </Row>
+        ))}
+        {d.mac && (
+          <Row
+            title="Mac ID"
+            desc={<code style={{ wordBreak: 'break-all', userSelect: 'text' }}>{d.mac}</code>}
+          />
+        )}
+      </section>
+    </>
   )
 }

@@ -31,12 +31,61 @@ const states = {
 export const isReviewFailure = (step) =>
   step?.actor === 'proposer' && step.outcome?.startsWith('Review failed.')
 
+const readerName = (backend) =>
+  ({ systemone: 'Jev', jev: 'Jev', safetype: 'SafeTypes', text: 'the text reader' })[backend] || 'the reader'
+
+export function reviewStatus(trace) {
+  const last = trace.steps.at(-1)
+  switch (trace.event?.state) {
+    case 'agent':
+      if (last?.decision === 'ask' || last?.decision === 'retry') {
+        const request = trace.steps.findLast((x) => x.decision === 'ask' && x.round === last.round)
+        return (
+          'Waiting for ' +
+          readerName(request?.backend) +
+          ' · Round ' +
+          last.round +
+          (last.decision === 'retry' ? ' · Correction requested' : '')
+        )
+      }
+      return last?.proposerRequest ? 'Waiting for Proposer to respond…' : 'Review in progress…'
+    case 'disclosure':
+      return 'Waiting for you to share or decline the reader’s answer.'
+    case 'pending':
+      return 'Waiting for your approval decision.'
+    case 'evaluating':
+      return 'Waiting for model review.'
+  }
+}
+
 export function timeline(trace, { chat = false } = {}) {
   const { steps } = trace
   const rows = []
+  // A single operation per event can be refreshed, reviewed and decided.
+  // Keep the journal intact, but render the current decision only.
+  const approval = steps.findLast(
+    (x) =>
+      x.state === 'pending' ||
+      x.state === 'superseded' ||
+      x.state === 'rejected' ||
+      (x.actor === 'owner' && ['authorised', 'dispatching'].includes(x.state))
+  )
+  const decisions = steps.filter((x) => x.actor === 'owner' && x.round)
+
   const add = (role, label, data, extra = {}) => rows.push({ role, label, data, ...extra })
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i]
+    if (s.state === 'pending' && s !== approval) continue
+    if (s.gate === 'execution' && s.approved && s.outcome === 'Recheck permission · ask' && approval) continue
+    if (s === approval && s.state !== 'pending') {
+      const request = steps.find((x) => x.gate === 'proposal' && x.policy === 'ask')
+      add(
+        'Approval',
+        s.outcome || (s.state === 'rejected' ? 'Rejected' : 'Approved by owner'),
+        request ? { ...s, request } : s
+      )
+      continue
+    }
     if (isReviewFailure(s)) {
       add('Error', s.outcome, s)
       continue
@@ -76,6 +125,32 @@ export function timeline(trace, { chat = false } = {}) {
         round: s.round,
         reason: s.reason
       })
+      // The host reserves Unknown before dispatch. Only a reader step proves a reply.
+      if (s.decision === 'ask' && (i < steps.length - 1 || trace.event?.state !== 'agent')) {
+        const answered = new Set()
+        for (let j = i + 1; j < steps.length; j++) {
+          const next = steps[j]
+          if (next.proposerRequest || next.decision === 'ask') break
+          if (next.question && next.round === s.round) answered.add(next.index)
+        }
+        const missing = questions.flatMap((_, n) => (answered.has(n) ? [] : [n]))
+        if (missing.length) {
+          const unknown = missing.every((n) => trace.interview?.[s.round - 1]?.[n]?.answer === 'Unknown')
+          add(
+            'Reader',
+            'No reply recorded from ' + readerName(backend),
+            { round: s.round, missing: missing.map((n) => n + 1) },
+            {
+              round: s.round,
+              warning: true,
+              note:
+                missing.map((n) => 'Q' + (n + 1)).join(', ') +
+                (unknown ? ' remained Unknown.' : ' unanswered.') +
+                ' No cause was recorded for these questions.'
+            }
+          )
+        }
+      }
       continue
     }
     if (s.question) {
@@ -99,19 +174,33 @@ export function timeline(trace, { chat = false } = {}) {
             ? 'One-word summary'
             : ['systemone', 'jev'].includes(s.backend)
               ? 'Jev answers'
-              : 'Answers',
+              : s.backend === 'safetype'
+                ? 'SafeTypes answers'
+                : 'Answers',
         { request: replies.map((x) => x.question), response: replies.map(({ question, ...rest }) => rest) },
         {
           round: s.round,
-          replies,
+          replies: replies.map((r) => {
+            if (!r.valid || !r.outcome) return r
+            const decided = decisions.some((x) => x.round === r.round && x.index === r.index)
+            const pending = trace.disclosures?.some((x) => x.round === r.round && x.index === r.index)
+            return {
+              ...r,
+              sharing: decided ? 'See sharing decision below' : pending ? 'Private until shared' : 'Withheld'
+            }
+          }),
           agent: [...new Set(replies.map((r) => r.agent).filter(Boolean))].join(' · '),
+          warning: invalid > 0,
           failed
         }
       )
+      const unavailable = replies.filter((x) => x.batchError).length
       const counts = []
-      if (replies.length - invalid - held) counts.push(replies.length - invalid - held + ' validated')
-      if (invalid) counts.push(invalid + ' rejected')
-      if (held) counts.push(held + ' held for approval')
+      if (replies.length - invalid - held)
+        counts.push(replies.length - invalid - held + ' passed format checks')
+      if (unavailable) counts.push(unavailable + ' unavailable for checking')
+      if (invalid > unavailable) counts.push(invalid - unavailable + ' rejected')
+      if (held) counts.push('Only text you share can reach Proposer')
       add(
         'Policy',
         counts.join(' · '),
@@ -125,6 +214,8 @@ export function timeline(trace, { chat = false } = {}) {
           }))
         },
         {
+          round: s.round,
+          warning: invalid > 0,
           note: invalid
             ? retry || (hint && steps[i + 1]?.attempt === 2)
               ? retry
@@ -132,7 +223,7 @@ export function timeline(trace, { chat = false } = {}) {
                 : 'One correction requested.'
               : hint
                 ? 'The topic was not accepted.'
-                : 'Rejected answers become Unknown.'
+                : 'Proposer gets Unknown for each missing or rejected answer.'
             : null
         }
       )
@@ -149,6 +240,11 @@ export function timeline(trace, { chat = false } = {}) {
     if (s.selected) {
       if (s.actor === 'proposer' && steps[i - 1]?.decision !== 'propose')
         add('Proposer', 'Propose a change', s, { call: s.selected })
+      if (s.policy === 'ask' && approval) {
+        if (s.actor !== 'proposer')
+          add(s.actor === 'pa' ? 'PA' : 'Proposer', 'Propose ' + s.selected.tool, s, { call: s.selected })
+        continue
+      }
       add(
         'Policy',
         { ask: 'Require owner approval', allow: 'Allowed by policy', off: 'Blocked by policy' }[s.policy] ??
@@ -185,5 +281,26 @@ export function timeline(trace, { chat = false } = {}) {
   }
   for (const item of trace.disclosures ?? [])
     add('Approval', 'Waiting for your decision', null, { round: item.round, item })
+  const operations = new Map(trace.operations?.map((op) => [op.event, op]))
+  const shown = new Set()
+  for (const row of rows) {
+    const s = row.data
+    if (!s) continue
+    const op = operations.get(s.child ?? trace.event?.id)
+    const tool = s.selected?.tool ?? s.tool
+    // Inspection tokens can precede a different operation on the same event.
+    if (op && (s.token ? s.token === op.token : tool === op.call.tool && s.policy !== 'off')) {
+      row.operation = op
+      row.call = op.call
+      row.compact = shown.has(op)
+      shown.add(op)
+      if (s.state === 'executed' && trace.version?.file === op.file) row.version = trace.version
+    } else if (s.toolCall?.args && !s.questions && !row.questions && !row.reply) {
+      row.call = { ...s.toolCall.args, tool: s.tool || s.toolCall.name }
+    } else if (row.call === s) {
+      const { tool, project, title } = s
+      row.call = { tool, project, ...(title && { title }) }
+    }
+  }
   return rows
 }

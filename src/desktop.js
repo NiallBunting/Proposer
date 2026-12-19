@@ -1,3 +1,6 @@
+import { workFor } from './chat-work.js'
+import { approvalView, disclosureRequests } from './approval-view.js'
+import { canRetryChat } from './assistant.js'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { canRetry, retryReview } from './review-failure.js'
@@ -9,9 +12,10 @@ import { digest, validProject } from './policy.js'
 import { App } from './app.js'
 import { settings } from './settings.js'
 import { editable } from './workspace.js'
-import { contactSettings, updateContact } from './contacts.js'
+import { contactSettings, isRoleAddress, updateContact } from './contacts.js'
 import { disclose, disclosures } from './agents.js'
 import { describe } from './reader.js'
+import { acknowledgeDisplay, displays } from './displays.js'
 
 // The flags the fixed reader derived, recomputed for the owner's trace view.
 const signalsFor = (b, id) => {
@@ -34,6 +38,7 @@ export class Desktop {
     this.sample = sample
     if (sample && !this.app.bus.one('SELECT id FROM events LIMIT 1')) this.seed()
     this.app.drain()
+    this.app.sweepDrafts()
   }
 
   seed() {
@@ -112,16 +117,22 @@ export class Desktop {
         `SELECT e.*,o.state AS action FROM events e LEFT JOIN operations o
       ON e.id=o.event WHERE e.parent IS NULL AND e.topic!='expired' ORDER BY e.id DESC`
       )
-      .map((e) => ({
-        ...e,
-        metadata: JSON.parse(e.metadata),
-        steps: bus.trace(e.id).steps,
-        commands: bus.all(
-          "SELECT e.id,e.state,count(t.rowid) AS steps FROM events e LEFT JOIN trace t ON t.event=e.id WHERE e.parent=? AND e.topic='proposer.command' GROUP BY e.id ORDER BY e.id",
-          e.id
-        )
-      }))
+      .map((e) => {
+        const event = { ...e, metadata: JSON.parse(e.metadata) }
+        const steps = bus.trace(e.id).steps
+        return {
+          ...event,
+          steps,
+          ...(e.topic === 'chat.received' && { work: workFor(bus, e.id, steps) }),
+          ...(canRetryChat(bus, event, steps) && { canRetryChat: true }),
+          commands: bus.all(
+            "SELECT e.id,e.state,count(t.rowid) AS steps FROM events e LEFT JOIN trace t ON t.event=e.id WHERE e.parent=? AND e.topic='proposer.command' GROUP BY e.id ORDER BY e.id",
+            e.id
+          )
+        }
+      })
     return {
+      ...displays(bus),
       threads: bus.all('SELECT * FROM threads ORDER BY rowid DESC'),
       jobs: taskJobs(files),
       jobBase: files.read('jobs.json', '@config'),
@@ -132,13 +143,7 @@ export class Desktop {
       memory: files.inventory('@memory'),
       events,
       ...contactSettings(bus),
-      pending: this.app.pending().map((op) => ({
-        ...op,
-        stale:
-          !op.external &&
-          !op.inspection &&
-          ((op.sandbox === false && this.app.options().sandbox) || op.base !== digest(files.readPlan(op)))
-      })),
+      pending: this.app.pending().map((op) => approvalView(this.app, op)),
       options: this.app.options(),
       config: files.read('policy.json', '@config')
     }
@@ -149,6 +154,11 @@ export class Desktop {
       b = a.bus
     let result
     switch (command) {
+      case 'dismissMessage':
+      case 'dismissTile':
+      case 'readMessage':
+        acknowledgeDisplay(b, data.id, command)
+        break
       case 'thread':
         result = a.thread(data)
         break
@@ -179,9 +189,17 @@ export class Desktop {
       case 'refreshProposal':
         result = a.refreshProposal(data.token)
         break
+      case 'disclosureRequests':
+        return disclosureRequests(b)
       case 'contactRequests':
         b.expireApprovals()
-        return { result: b.all('SELECT event,address,domain FROM contact_requests ORDER BY event DESC') }
+        return {
+          result: b
+            .all('SELECT event,address,domain FROM contact_requests ORDER BY event DESC')
+            // The renderer frames role requests as a domain question; it does
+            // not carry the contacts module into the browser bundle.
+            .map((row) => ({ ...row, role: isRoleAddress(row.address) }))
+        }
       case 'contact':
         updateContact(b, data)
         break
@@ -191,6 +209,26 @@ export class Desktop {
       case 'declineAll':
         result = a.declineAll()
         break
+      case 'moveFile':
+      case 'deleteFolder':
+      case 'deleteFile': {
+        const { id: project, file } = data
+        const folder = command === 'deleteFolder'
+        const trashId = command === 'moveFile' ? null : randomUUID()
+        const destination = trashId ? null : data.destination
+        b.transaction(() => {
+          const event = b.publish('owner.relocate', randomUUID(), {
+            project,
+            file,
+            destination,
+            trashId,
+            folder
+          })
+          b.run("UPDATE events SET state='done' WHERE id=?", event.id)
+          a.files.relocate(data, destination, trashId, folder)
+        })
+        break
+      }
       case 'folder':
         a.files.folder(data.file, data.id)
         break
@@ -268,8 +306,27 @@ export class Desktop {
         return JSON.parse(b.one('SELECT raw FROM quarantine WHERE event=?', data.id).raw)
       case 'trace':
         b.expireApprovals()
+        const trace = b.trace(data.id)
         return {
-          ...b.trace(data.id),
+          ...trace,
+          work: workFor(b, data.id, trace.steps),
+          ...(trace.event?.topic === 'file.changed' && {
+            fileKey: b.one("SELECT json_extract(raw,'$.key') AS key FROM quarantine WHERE event=?", data.id)
+              ?.key
+          }),
+          // Owner-only projection. The shared trace deliberately omits note text.
+          // Multiple proposals in one turn have separate operation events.
+          operations: b
+            .all(
+              `SELECT o.event,o.token,o.state,json_extract(plan,'$.call') AS args,
+                      json_extract(plan,'$.file') AS file,json_extract(plan,'$.sandbox') AS sandbox
+               FROM operations o WHERE o.event=? OR o.event IN
+                 (SELECT id FROM events WHERE parent=? AND topic='proposal.requested')`,
+              data.id,
+              data.id
+            )
+            .map(({ args, ...row }) => ({ ...row, call: JSON.parse(args) }))
+            .filter((op) => op.call?.tool),
           earlier: data.chat
             ? workerRuns(b, b.one('SELECT * FROM events WHERE id=?', data.id))
                 .filter((row) => row.id !== data.id)
@@ -293,13 +350,38 @@ export class Desktop {
             data.id
           )
         }
-      case 'history':
-        return b.all(
-          `SELECT v.* FROM versions v JOIN operations o USING(event)
-        WHERE o.state='executed' AND json_extract(o.plan,'$.call.project')=? AND v.file=? ORDER BY v.event DESC`,
-          data.id,
-          data.file
+      case 'history': {
+        // Trace earlier names backwards, stopping when a previous occupant left this path.
+        const history = []
+        let file = data.file,
+          until = Number.MAX_SAFE_INTEGER
+        const moves = b.all(
+          `SELECT id,metadata FROM events WHERE (topic='owner.relocate'
+          OR (topic IN ('workspace.changed','project.changed') AND json_extract(metadata,'$.trashId') IS NOT NULL))
+          AND json_extract(metadata,'$.project')=? ORDER BY id DESC`,
+          data.id
         )
+        for (const move of [...moves, { id: 0, metadata: '{}' }]) {
+          const change = JSON.parse(move.metadata)
+          const removedParent = change.folder && file.startsWith(change.file + '/')
+          if (!removedParent && move.id && change.destination !== file && change.file !== file) continue
+          history.push(
+            ...b.all(
+              `SELECT v.* FROM versions v JOIN operations o USING(event)
+            WHERE o.state='executed' AND json_extract(o.plan,'$.call.project')=? AND v.file=?
+            AND v.event>? AND v.event<? ORDER BY v.event DESC`,
+              data.id,
+              file,
+              move.id,
+              until
+            )
+          )
+          if (removedParent || change.file === file) break
+          file = change.file
+          until = move.id
+        }
+        return history
+      }
       default:
         throw Error('Unknown request')
     }

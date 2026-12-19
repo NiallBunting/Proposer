@@ -100,6 +100,24 @@ export function calendarFacts(body) {
   return facts
 }
 
+// A validated start lies inside the pull window when it falls after now and,
+// when a horizon is given, no further ahead than that: stamped times are
+// instants (floating stamps read as the owner's local wall clock), while a
+// date-only stamp covers the whole day and qualifies from today onward.
+export function isUpcoming(start, now = Date.now(), ahead = Infinity) {
+  const limit = now + ahead
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(start)
+  if (day) {
+    const local = (at) => {
+      const d = new Date(at)
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+    }
+    return start >= local(now) && start <= local(limit)
+  }
+  const stamp = Date.parse(start)
+  return stamp > now && stamp <= limit
+}
+
 // Captured diff and text, counted by the host: edited lines plus file length.
 export function fileFacts(raw) {
   const facts = {}

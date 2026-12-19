@@ -1,6 +1,8 @@
+import { displayOrigin } from './displays.js'
+import { verifyViews } from './widgets.js'
 import { requestContact } from './contacts.js'
 import { activeModels } from './models.js'
-import { taskJobs } from './jobs.js'
+import { taskJobs, currentWatcher, bindFile } from './jobs.js'
 import { route } from './routing.js'
 import { dream, dreamLimits, dreamTrigger, recordDream } from './dream.js'
 import { localTurn } from './assistant.js'
@@ -21,13 +23,20 @@ import { Bus, pendingApproval } from './bus.js'
 import { Workspace } from './workspace.js'
 import { metadata, reader, propose, memoryNote } from './mail.js'
 import { interrogate } from './guard.js'
-import { decide, digest, isDreamerFile, mode, readerOptions } from './policy.js'
+import { decide, digest, isDisplay, isDreamerFile, mode, readerOptions } from './policy.js'
 
-// The effective policy downgrades Allow for historical inputs and for PA
-// proposals, which always wait for a human. One formula, shared by batch
-// validation and actual staging so the two can never disagree.
-const demote = (policy, meta, actor) =>
-  policy === 'allow' && (meta.historical || (actor === 'pa' && meta.model)) ? 'ask' : policy
+// PA and Proposer share workspace permissions. Historical inputs still require review.
+const demote = (policy, meta, actor, tool) =>
+  policy === 'allow' && (meta.historical || (actor === 'pa' && meta.model && !tool.startsWith('workspace.')))
+    ? 'ask'
+    : policy
+
+// A chat that was opened but never written to is a draft: removing it loses
+// nothing. This predicate guards every removal, so a stale view can never
+// drop a chat with history and the built-in chat is never a draft.
+const draftChat = `id!='main' AND archived=0 AND title='New chat' AND NOT EXISTS(
+  SELECT 1 FROM events WHERE events.topic='chat.received'
+    AND coalesce(json_extract(events.metadata,'$.thread'),'main')=threads.id)`
 
 export class App {
   constructor(root) {
@@ -169,7 +178,12 @@ export class App {
   // rendered file (including unchanged text) again before installing it.
   planPolicy(config, actor, plan, permission = decide(config, actor, plan.call, plan.worker)) {
     const { call } = plan
+    if (permission === 'askOutside') permission = this.files.inside(plan) ? 'allow' : 'ask'
     if (permission === 'off' || actor !== 'proposer' || plan.worker !== 'dream.run') return permission
+    if (call.tool === 'memory.add')
+      return config['memory.maintain'] === 'off' || plan.after.length > dreamLimits(config)['MEMORY.md']
+        ? 'off'
+        : permission
     if (!call.tool.startsWith('workspace.')) return permission
     if (call.project === '@memory' && isDreamerFile(call.path)) return permission
     const target = this.files.hostPath(call.path, call.project).normalize('NFC').toLowerCase()
@@ -183,7 +197,22 @@ export class App {
     return permission
   }
 
+  // A manual follow-up pins the schedule as it stands when the owner sends it.
+  // A paused or removed job can still have a conversation, but cannot run itself.
+  followUpRevision(id) {
+    return digest(JSON.stringify(taskJobs(this.files).find((job) => job.id === id) ?? null))
+  }
+
   inScope(plan, actor) {
+    if (plan.call.tool === 'schedules.create' && plan.call.repeat === 'file') {
+      const binding = bindFile(this, plan.call.inputId, plan.call.target)
+      if (
+        !binding ||
+        binding.fileHash !== plan.call.fileHash ||
+        binding.watchRevision !== plan.call.watchRevision
+      )
+        return false
+    }
     if (
       plan.call.tool === 'schedules.create' &&
       !this.files.projects().includes(plan.call.target) &&
@@ -199,15 +228,21 @@ export class App {
     if (actor === 'proposer' && plan.proposerModel && !this.modelActive(plan.proposerModel)) return false
     if (actor === 'proposer' && plan.worker) {
       if (plan.worker === 'dream.run') return true
+      if (plan.worker === 'task.due' && typeof plan.followUpJob === 'string')
+        return this.followUpRevision(plan.followUpJob) === plan.jobRevision
       return (
         plan.worker === 'task.due' &&
-        taskJobs(this.files).some((job) => job.enabled && digest(JSON.stringify(job)) === plan.jobRevision)
+        taskJobs(this.files).some(
+          (job) =>
+            job.enabled && currentWatcher(this.files, job) && digest(JSON.stringify(job)) === plan.jobRevision
+        )
       )
     }
     if (actor === 'scheduler')
       return taskJobs(this.files).some(
         (job) =>
           job.enabled &&
+          currentWatcher(this.files, job) &&
           digest(JSON.stringify(job)) === plan.jobRevision &&
           job.target === plan.call.project &&
           job.title === plan.call.title
@@ -232,7 +267,13 @@ export class App {
     )
   }
 
-  thread({ id, title, project = '', archived = false }) {
+  thread({ id, title, project = '', archived = false, drop }) {
+    // Moving away from an untouched "New chat" erases it; the shared predicate
+    // keeps this safe even when the renderer's view is stale.
+    if (drop) {
+      this.bus.run(`DELETE FROM threads WHERE id=? AND ${draftChat}`, drop)
+      return
+    }
     if (
       typeof title !== 'string' ||
       !title.trim() ||
@@ -259,13 +300,20 @@ export class App {
     return id
   }
 
-  chat(text, thread = 'main', model = null, round = 0, previous = null) {
+  // Drafts left by a window that closed before anything was written do not
+  // survive into the next start.
+  sweepDrafts() {
+    this.bus.run(`DELETE FROM threads WHERE ${draftChat}`)
+  }
+
+  chat(text, thread = 'main', model = null, round = 0, previous = null, afterYield = false) {
     if (!this.options().chat || typeof text !== 'string' || (!round && !text.trim()) || text.length > 8000)
       throw Error('Chat disabled or message invalid')
     const row = this.bus.one('SELECT * FROM threads WHERE id=? AND archived=0', thread)
     if (!row) throw Error('Unknown or archived chat')
     return this.bus.transaction(() => {
-      const e = this.bus.publish('chat.received', previous ? 'continue/' + previous : randomUUID(), {
+      const origin = previous ? (round ? 'continue/' : 'retry/') + previous : randomUUID()
+      const e = this.bus.publish('chat.received', origin, {
         text,
         thread,
         project: row.project,
@@ -273,8 +321,11 @@ export class App {
         round,
         previous
       })
-      if (!round) dreamTrigger(this, e, { text })
-      if (model) this.bus.run("UPDATE events SET state='done' WHERE id=?", e.id)
+      if (!afterYield && !round && !previous) dreamTrigger(this, e, { text })
+      if (afterYield) {
+        this.bus.run("UPDATE events SET state='after_yield' WHERE id=?", e.id)
+        this.bus.log(e.id, { actor: 'owner', outcome: 'After yield' })
+      } else if (model) this.bus.run("UPDATE events SET state='done' WHERE id=?", e.id)
       if (row.title === 'New chat' && text)
         this.bus.run('UPDATE threads SET title=? WHERE id=?', text.trim().split('\n')[0].slice(0, 50), thread)
       return e.id
@@ -305,12 +356,8 @@ export class App {
       if (!this.inScope({ ...meta, call: { project: c?.project || config.fallback } }, actor))
         return b.log(event.id, { outcome: 'Input disabled or connection changed' })
       const models = activeModels(this.files.connections())
-      if (
-        models.chat &&
-        (outputs.length ||
-          config.workspaceTools ||
-          (config['memory.note'] !== 'off' && (!c?.project || c.project === '@memory')))
-      ) {
+      // A review can use search, reply or connected tools even with task creation disabled.
+      if (models.chat) {
         b.run("UPDATE events SET state='agent' WHERE id=?", event.id)
         return b.log(event.id, { actor, outcome: 'Proposer review queued', agent: models.chat.name })
       }
@@ -411,9 +458,34 @@ export class App {
     this.submit(event, actor, call)
   }
 
-  // One computation of the effective approval policy. Batch validation and
-  // actual staging both go through here, so a classified batch cannot disagree
-  // with what execution decides.
+  // Bind display output to its real event, including nested proposals and follow-ups.
+  displayAllowed(event, actor, model, project, worker) {
+    const source = displayOrigin(this.bus, event)
+    if (!source || !model || !this.modelActive(model)) return false
+    const { topic, metadata } = source
+    const meta = JSON.parse(metadata)
+    const config = this.options()
+    if (topic === 'chat.received') {
+      const thread = this.bus.one('SELECT project FROM threads WHERE id=? AND archived=0', meta.thread)
+      return (
+        actor === 'pa' &&
+        model === meta.model &&
+        config.chat &&
+        thread?.project === meta.project &&
+        project === (meta.project || config.fallback)
+      )
+    }
+    if (actor !== 'proposer') return false
+    if (topic === 'task.due') return worker === topic && project === meta.job.target
+    if (topic === 'dream.run') return worker === topic && project === '@memory'
+    const connection = this.files.connections().find((c) => c.id === meta.connection)
+    return (
+      !worker &&
+      project === (connection?.project || config.fallback) &&
+      this.inScope({ ...meta, call: { project } }, actor)
+    )
+  }
+
   planCall(event, actor, call) {
     const meta = JSON.parse(event.metadata)
     const config = this.options()
@@ -421,15 +493,29 @@ export class App {
     const change =
       permission === 'off'
         ? null
-        : this.files.plan(
-            call,
-            event.id,
-            (call.project === '@memory' && isDreamerFile(call.path)) || config.sandbox
-          )
+        : isDisplay(call.tool)
+          ? this.displayAllowed(
+              event,
+              actor,
+              actor === 'pa' ? meta.model : meta.proposerModel,
+              call.project,
+              meta.worker
+            )
+            ? { event: event.id, call, destination: call.tool === 'notify.user' ? 'Inbox' : 'Overview' }
+            : null
+          : this.files.plan(
+              call,
+              event.id,
+              (call.project === '@memory' && isDreamerFile(call.path)) || config.sandbox
+            )
     if (change && actor === 'proposer' && meta.worker)
-      Object.assign(change, { worker: meta.worker, jobRevision: meta.jobRevision })
+      Object.assign(change, {
+        worker: meta.worker,
+        jobRevision: meta.jobRevision,
+        followUpJob: meta.followUpJob
+      })
     const mode = change ? this.planPolicy(config, actor, change, permission) : 'off'
-    return { policy: demote(mode, meta, actor), change }
+    return { policy: demote(mode, meta, actor, call.tool), change }
   }
 
   submit(event, actor, call) {
@@ -453,7 +539,7 @@ export class App {
       return
     }
 
-    if (change.base === digest(change.after)) {
+    if (!isDisplay(call.tool) && !change.removal && change.base === digest(change.after)) {
       b.log(event.id, { outcome: 'unchanged' })
       return
     }
@@ -564,15 +650,15 @@ export class App {
       const plan = JSON.parse(row.plan)
       if (!this.inScope(plan, row.actor) || this.planPolicy(this.options(), row.actor, plan) === 'off')
         throw Error('Request no longer enabled')
+      if (isDisplay(plan.call.tool)) throw Error('Display requests have no file to refresh')
       if (plan.call.tool === 'memory.maintain')
         throw Error('Reject this stale memory proposal and run the job again.')
 
       const rePlanned = { ...plan, ...this.files.plan(plan.call, row.event, plan.sandbox) }
       const mode = this.planPolicy(this.options(), row.actor, rePlanned)
-      if (mode === 'off')
-        throw Error('Updated proposal exceeds current permissions or file limits')
+      if (mode === 'off') throw Error('Updated proposal exceeds current permissions or file limits')
       const meta = JSON.parse(this.bus.one('SELECT metadata FROM events WHERE id=?', row.event).metadata)
-      const next = JSON.stringify({ ...rePlanned, policy: demote(mode, meta, row.actor) })
+      const next = JSON.stringify({ ...rePlanned, policy: demote(mode, meta, row.actor, plan.call.tool) })
       const id = digest(next)
       this.bus.run('UPDATE operations SET plan=?,token=?,approved=0 WHERE token=?', next, id, token)
       this.bus.log(row.event, {
@@ -657,11 +743,19 @@ export class App {
         if (plan.event !== event.id) throw Error('event mismatch')
         const project = plan.call.project
         if (plan.sandbox === false && this.options().sandbox) return transition('blocked')
-        const current = this.files.readPlan(plan)
+        const display = isDisplay(plan.call.tool)
+        if (
+          display &&
+          !this.displayAllowed(event, op.actor, plan.paModel || plan.proposerModel, project, plan.worker)
+        )
+          return transition('blocked')
+        const current = display ? null : this.files.readPlan(plan)
         const recovered =
+          !display &&
           op.state === 'writing' &&
-          current === plan.after &&
-          this.files.exists(plan.file, project, plan.sandbox)
+          (plan.removal
+            ? !this.files.exists(plan.file, project, plan.sandbox) && this.files.removed(plan, token)
+            : current === plan.after && this.files.exists(plan.file, project, plan.sandbox))
         if (!recovered) {
           const trustedEdit =
             (op.actor === 'owner' ||
@@ -692,7 +786,26 @@ export class App {
             b.run('DELETE FROM versions WHERE event=?', event.id)
             return transition('pending')
           }
+          // The executed operation itself is the durable Inbox item or Overview tile.
+          // There is no file rename, version or secondary delivery to recover.
+          if (display) {
+            if (plan.call.tool === 'notify.draw' && (plan.call.html || plan.call.script)) {
+              try {
+                const views = verifyViews(plan.call)
+                if (Date.parse(plan.call.expiresAt) <= Date.now()) return transition('blocked')
+                b.log(op.event, { actor: 'host', outcome: 'Widget views verified', widgetViews: views })
+              } catch {
+                b.log(op.event, {
+                  actor: 'host',
+                  outcome: 'Widget failed verification. Check script output, markup and runtime limits.'
+                })
+                return transition('failed')
+              }
+            }
+            return transition('executed')
+          }
           if (
+            (plan.removal && !this.files.removalCurrent(plan)) ||
             digest(current) !== plan.base ||
             (!trustedEdit &&
               JSON.stringify({ ...plan, ...this.files.plan(plan.call, event.id, plan.sandbox) }) !== op.plan)
@@ -709,12 +822,12 @@ export class App {
             )
             return transition('writing')
           }
-          this.files.install(plan)
+          this.files.install(plan, token)
         }
         const changed = b.publish(
           project.startsWith('@') ? 'workspace.changed' : 'project.changed',
           'change/' + token,
-          { project, file: plan.file, token },
+          { project, file: plan.file, token, ...(plan.removal && { trashId: token }) },
           event
         )
         // A prioritisation edit must not schedule another prioritisation run.

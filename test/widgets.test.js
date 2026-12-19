@@ -1,0 +1,103 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { toolCatalog } from '../src/tool-catalog.js'
+import { decide } from '../src/policy.js'
+import { actionTools } from '../src/prompts.js'
+import { verifyViews, widgetTree } from '../src/widgets.js'
+
+const tile = {
+  project: '@memory',
+  tool: 'notify.draw',
+  title: 'Briefing',
+  message: 'Tasks',
+  columns: 2,
+  rows: 1,
+  expiresAt: '2099-01-01T00:00:00Z'
+}
+const policy = (extra, options = {}) => decide(options, 'proposer', { ...tile, ...extra }, 'task.due')
+
+test('widgets require a grid, a real future UTC deadline and closed HTML and script fields', () => {
+  assert.equal(policy({}), 'ask')
+  for (const invalid of [
+    { columns: undefined },
+    { rows: 0 },
+    { columns: 3 },
+    { rows: 1.5 },
+    { rows: 4 },
+    { expiresAt: undefined },
+    { expiresAt: '2000-01-01T00:00:00Z' },
+    { expiresAt: '2099-02-30T00:00:00Z' },
+    { expiresAt: '2099-01-01T12:00:00' },
+    { script: 'return (' },
+    { tabs: ['one', 'two'] },
+    { html: '<img src="https://invalid.test">text' },
+    { html: '<i onclick="run()">text</i>' },
+    { html: '<div style="background:url(x)">data</div>' },
+    { html: '<script>evil()</script>' },
+    { html: '<div>'.repeat(14) + 'text' },
+    { html: '<br>' },
+    { script: 'return html', tabs: ['a', 'a'] }
+  ])
+    assert.equal(policy(invalid), 'off', JSON.stringify(invalid))
+  assert.deepEqual(widgetTree('&lt;script&gt;'), ['<script>'])
+})
+
+test('script permission can only restrict a draw operation', () => {
+  const script = 'return "OK"'
+  const modes = ['off', 'ask', 'allow']
+  for (const draw of modes)
+    for (const widgetScript of modes) {
+      const options = { 'notify.draw': draw, widgetScript }
+      assert.equal(
+        policy({ script }, options),
+        modes[Math.min(modes.indexOf(draw), modes.indexOf(widgetScript))]
+      )
+      assert.equal(policy({}, options), draw)
+    }
+  assert.equal(policy({ script }, { 'notify.draw': 'allow' }), 'ask')
+  const offered = actionTools({
+    projects: ['@memory'],
+    options: { widgetScript: 'off' },
+    connections: [],
+    context: { worker: 'task.due' }
+  }).find((t) => t.function.name === 'notify_draw').function.parameters
+  assert.ok(!offered.properties.script && !offered.properties.tabs)
+  for (const name of ['columns', 'rows', 'expiresAt']) assert.ok(offered.required.includes(name))
+})
+
+test('the isolated guest sees no host bindings, validates every view, and stops stalled code', () => {
+  const views = verifyViews({
+    html: '<b style="color:#abcdef">Tasks</b>',
+    tabs: ['Today', 'Tomorrow'],
+    script:
+      'if ([typeof process,typeof require,typeof document,typeof fetch,typeof window,typeof WebSocket].some(x=>x!=="undefined")) throw Error(); return html + tab'
+  })
+  assert.equal(views[0].nodes[0].style.color, '#abcdef')
+  assert.equal(views[1].nodes[1], 'Tomorrow')
+  for (const script of [
+    'while(true){}',
+    'throw Error("private")',
+    'return index ? "<iframe>bad</iframe>" : "good"',
+    'return "x".repeat(9000)',
+    'return Promise.resolve("OK")',
+    'return "x".repeat(8000000)'
+  ]) {
+    assert.throws(() => verifyViews({ script, tabs: ['A', 'B'] }), /^Error: Invalid widget$/)
+  }
+})
+
+test('listing a disabled tool never authorizes it or gives a reader output access', () => {
+  const options = { 'notify.user': 'off', 'notify.draw': 'off' }
+  const params = { projects: ['@memory'], options, connections: [] }
+  const offered = actionTools(params).map((t) => t.function.name)
+  const catalog = toolCatalog(params)
+  for (const call of [tile, { project: '@memory', tool: 'notify.user', title: 'News', message: 'Ready' }]) {
+    const name = call.tool.replace('.', '_')
+    assert.equal(catalog.find((t) => t.fn.name === name).status, 'off')
+    assert.ok(!offered.includes(name))
+    for (const actor of ['proposer', 'pa', 'reader']) {
+      assert.equal(decide(options, actor, call), 'off')
+      assert.equal(decide({ [call.tool]: 'allow' }, actor, call), actor === 'reader' ? 'off' : 'allow')
+    }
+  }
+})

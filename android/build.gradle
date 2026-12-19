@@ -1,0 +1,17 @@
+plugins { id 'com.android.application' version '8.7.3' }
+android {
+    namespace 'org.proposer'
+    compileSdk 35
+    defaultConfig {
+        minSdk 26
+        targetSdk 35
+        versionCode 7
+        versionName '0.5.0'
+    }
+    sourceSets.main.jniLibs.srcDirs = ['native']
+}
+dependencies {
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+    // ZXing's camera permission flow calls ContextCompat and ActivityCompat.
+    implementation 'androidx.core:core:1.15.0'
+}

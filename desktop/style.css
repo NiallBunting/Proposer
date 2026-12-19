@@ -300,13 +300,9 @@ main {
   display: flex;
   flex-direction: column;
 }
-article.wide {
-  max-width: none;
+main > article {
   width: 100%;
-}
-article {
-  max-width: 1240px;
-  margin: auto;
+  overflow-wrap: anywhere;
   padding: 30px clamp(22px, 3.3vw, 56px) 55px;
   flex: 1;
   min-height: 0;
@@ -456,7 +452,7 @@ h4 {
   margin-bottom: 8px;
 }
 .approval {
-  height: 72px;
+  min-height: 72px;
 }
 .review {
   font-size: 12px;
@@ -505,8 +501,8 @@ h4 {
   background: #503578;
 }
 .tag {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  text-overflow: ellipsis;
   border-radius: 6px;
   padding: 4px 8px;
   font-size: 11px;
@@ -587,7 +583,7 @@ h4 {
 }
 .input {
   padding: 10px 18px;
-  height: 50px;
+  min-height: 50px;
 }
 .input strong {
   width: 145px;
@@ -779,7 +775,7 @@ pre {
     width: 186px;
     padding-inline: 8px;
   }
-  article {
+  main > article {
     padding: 22px;
   }
   .row {
@@ -903,8 +899,55 @@ pre {
     grid-template-columns: 1fr;
   }
 }
-.chatNav {
+.archiveList {
   flex-shrink: 0;
+}
+.chatLinks {
+  display: flex;
+  flex-shrink: 0;
+  margin-bottom: 3px;
+  border-radius: 7px;
+}
+.chatLinks.active {
+  background: #312944;
+  color: #c8b6ff;
+}
+.chatLinks > button {
+  margin: 0;
+}
+.chatLinks > button:not(.grow) {
+  padding: 10px 6px;
+}
+.chatLinks:not(:hover, :has(:focus-visible, :popover-open)) > button:not(.grow) {
+  opacity: 0;
+  pointer-events: none;
+}
+.chatLinks.active > button {
+  color: inherit;
+}
+.chatLinks > button:not(.grow) svg {
+  width: 15px;
+  height: 15px;
+}
+.chatLinks > button[popovertarget='chatOptions'] {
+  anchor-name: --chat-options;
+}
+#chatOptions {
+  position: fixed;
+  position-anchor: --chat-options;
+  inset: auto;
+  top: anchor(bottom);
+  left: anchor(left);
+  position-try-fallbacks: flip-block;
+  margin: 4px 0;
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 8px 22px #0006;
+}
+#chatOptions button {
+  margin: 0;
 }
 .threadList {
   border-left: 1px solid var(--line);
@@ -1237,7 +1280,7 @@ button.chosen {
   margin: 14px 0 6px;
 }
 .md p {
-  margin: 10px 0;
+  margin: 0;
 }
 .md code {
   background: #202129;
@@ -1498,7 +1541,23 @@ button.chosen {
   overflow: auto;
   margin-top: 6px;
 }
-.stepCall code {
+.stepCall .approvalFields {
+  margin: 8px 0 0;
+  padding: 0;
+  background: transparent;
+}
+.stepCall .fileLink {
+  text-decoration: underline;
+  background: transparent;
+  color: #cfc0fc;
+  padding: 4px 0;
+  text-align: left;
+  font-family: monospace;
+  white-space: normal;
+}
+.stepCall code,
+.stepCall .fileLink {
+  overflow-wrap: anywhere;
   display: block;
 }
 .stepDetails {
@@ -1557,36 +1616,55 @@ button.chosen {
 .inputTimeline article[data-role='Policy'] p {
   margin-bottom: 2px;
 }
-.proposerChat {
-  width: min(840px, 94vw);
-  max-height: 88vh;
-  padding: 0;
-  background: #1c1f29;
+.sourceBar {
+  background: #272b39;
+  justify-content: flex-start;
+  padding: 9px 20px;
+  border-radius: 0;
+  color: #c9b8fa;
+}
+.chatQueue {
+  max-height: 110px;
+  overflow: auto;
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 6px 0;
+}
+.waitingMessage {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.waitingMessage span {
+  min-width: 0;
+}
+.waitingMessage button {
+  opacity: 0;
+  padding: 3px;
+  flex: none;
   color: #d8e1ed;
-  border: 1px solid #393d4d;
-  border-radius: 16px;
-  overscroll-behavior: contain;
 }
-.proposerChat::backdrop {
-  background: #080a11cc;
+.waitingMessage:hover button,
+.waitingMessage button:focus-visible {
+  opacity: 1;
 }
-.proposerChat > header {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  background: #1c1f29;
-  padding: 14px 22px;
-  border-bottom: 1px solid #343844;
+@media (hover: none) {
+  .waitingMessage button {
+    opacity: 1;
+  }
 }
-.proposerChat .transcript {
-  padding: 18px clamp(20px, 5vw, 64px) 32px;
+.chatQueue strong {
+  color: #c9b8fa;
+}
+.transcript {
   overflow-wrap: anywhere;
 }
-:is(.proposerChat, .turnSteps) :is(.systemPrompt, .inputMessage) {
+.transcript :is(.systemPrompt, .inputMessage) {
   border: 0;
   padding: 0 0 14px;
 }
-:is(.proposerChat, .turnSteps) :is(.systemPrompt, .inputMessage) summary {
+.transcript :is(.systemPrompt, .inputMessage) summary {
   color: #c9b8fa;
   font-size: 15px;
 }
@@ -1598,59 +1676,34 @@ button.chosen {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.proposerChat .bubble {
+.transcript .bubble {
   margin: 12px 0 20px;
 }
-.proposerChat .me {
+.transcript .me {
   margin: 16px 0 22px auto;
 }
-.proposerChat .me strong {
+.transcript .me strong {
   display: block;
   font-size: 13px;
   color: #9fc9ff;
 }
-.proposerChat .me small {
+.transcript .me small {
   display: block;
   color: var(--dim);
 }
-.proposerChat .turnDivider {
+.transcript .turnDivider {
   margin: 22px 0 12px;
 }
-.proposerChat .stepQuestions {
+.transcript .stepQuestions {
   margin-bottom: 14px;
   --tone: #cbb2ff;
 }
-.proposerChat .stepAnswer {
+.transcript .stepAnswer {
   --tone: #9fc9ff;
 }
-.proposerChat .failed {
+.transcript .failed {
   color: #ffbf8c;
 }
-.proposerChat .commandBox {
-  position: sticky;
-  bottom: 0;
-  padding: 14px 22px;
-  background: #1c1f29;
-  border-top: 1px solid #343844;
-}
-.commandBox textarea {
-  min-height: 48px;
-  max-height: 120px;
-  resize: vertical;
-  field-sizing: content;
-  background: #262a36;
-}
-.commandBox [role='alert'] {
-  color: #ffc28e;
-}
-.proposerChat .transcript + .transcript {
-  border-top: 1px solid #343844;
-}
-
-.commandBox button {
-  white-space: nowrap;
-}
-
 .settingsContent .workspaceControls .pref {
   min-height: 56px;
   padding-block: 10px;
@@ -1660,6 +1713,11 @@ button.chosen {
 }
 .pollInterval input {
   width: 88px;
+}
+/* Without a fixed width the global input rule (width: 100%) squeezes the row's .grow to zero. */
+.budgetInput {
+  width: 88px;
+  flex-shrink: 0;
 }
 
 .reviewFailure {
@@ -1920,4 +1978,346 @@ button.chosen {
 }
 .scheduleDialog summary::-webkit-details-marker {
   display: none;
+}
+.fileGrid.treeHidden {
+  grid-template-columns: minmax(0, 1fr);
+}
+.treeRow {
+  display: flex;
+  align-items: center;
+}
+.treeRow button {
+  min-width: 0;
+}
+.treeRow .fold {
+  width: 20px;
+  flex: none;
+  padding: 2px;
+}
+.fileTree [data-drop='true'] {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+.fileTree [draggable='true'] {
+  cursor: grab;
+}
+.editorBar {
+  flex-wrap: wrap;
+}
+.md .checkItem {
+  list-style: none;
+}
+.md .checkItem input {
+  width: 16px;
+  height: 16px;
+  margin: 0 8px 0 -22px;
+  vertical-align: middle;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.md .liveText {
+  outline: none;
+  white-space: pre-wrap;
+  caret-color: currentColor;
+  min-height: 1lh;
+}
+.md li .liveText {
+  display: inline-block;
+  vertical-align: top;
+  width: 100%;
+}
+.md .checkItem .liveText {
+  width: calc(100% - 2px);
+}
+/* Reveal the editable marker in the gutter without moving the task label. */
+.md .taskMarkerSource {
+  display: none;
+}
+.md .checkItem:has(.liveText:focus) input {
+  visibility: hidden;
+}
+.md .liveText:focus .taskMarkerSource {
+  display: inline;
+}
+.md .checkItem .liveText:focus:not([data-plain]) {
+  text-indent: -2em;
+}
+.md .checkItem .liveText[data-plain] {
+  margin-left: -24px;
+  width: calc(100% + 22px);
+}
+.md pre .liveText {
+  display: block;
+}
+.md > p:only-child:empty::before {
+  content: 'Write in Markdown…';
+  color: var(--dim);
+  pointer-events: none;
+}
+.md :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, pre) {
+  cursor: text;
+}
+
+.briefing {
+  padding: 17px 19px;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--line);
+}
+.briefing sub strong {
+  color: var(--accent);
+}
+.briefing h3 {
+  margin: 7px 0;
+  font-size: 16px;
+}
+.briefing p {
+  white-space: pre-wrap;
+  line-height: 1.55;
+  max-height: 22em;
+  overflow: auto;
+}
+.widgetGrid {
+  grid-auto-rows: 265px;
+}
+.widgetTile {
+  display: flex;
+  flex-direction: column;
+}
+.widgetTile h3,
+.widgetTile > sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: none;
+}
+.widgetTile .displayContent {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.widgetTile p {
+  max-height: none;
+  overflow: visible;
+}
+.widgetViews {
+  margin-top: 10px;
+}
+.widgetTabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 12px;
+}
+.widgetTabs button {
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: var(--line);
+  font-size: 13px;
+}
+.widgetTabs button[aria-pressed='true'] {
+  color: #171323;
+  background: var(--accent);
+}
+.widgetContent {
+  line-height: 1.55;
+  isolation: isolate;
+}
+.widgetContent :is(h1, h2, h3, p, ul, ol) {
+  display: block;
+  margin: 6px 0;
+  white-space: normal;
+}
+.widgetContent h1 {
+  font-size: 24px;
+}
+.widgetContent h2 {
+  font-size: 20px;
+}
+.widgetContent h3 {
+  font-size: 17px;
+}
+.displayBar {
+  display: grid;
+  grid-template-columns: 28% 1fr auto;
+  gap: 10px;
+  margin-top: 10px;
+  align-items: center;
+  font-size: 13px;
+}
+.displayBar > div {
+  background: var(--line);
+}
+.displayBar i {
+  display: block;
+  background: var(--accent);
+  height: 8px;
+  border-radius: 4px;
+}
+.displayActions {
+  flex-wrap: wrap;
+  display: flex;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.toolCatalog > p,
+.toolCatalog details {
+  padding: 12px 19px;
+  border-top: 1px solid var(--line);
+}
+.toolCatalog p {
+  color: var(--dim);
+  line-height: 1.5;
+}
+.toolCatalog summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.toolCatalog summary .tag {
+  margin-left: 8px;
+  white-space: normal;
+}
+.toolCatalog details p {
+  margin: 10px 0;
+}
+
+.approval .grow strong,
+.approval .grow sub,
+.modal:has(.approvalInfo) h2,
+.approvalInfo,
+.modal:has(.approvalInfo) p {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.approval .grow sub {
+  display: block;
+  margin-top: 3px;
+}
+.approval .review {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.approvalInfo {
+  display: grid;
+  gap: 9px;
+  color: #c9cad6;
+}
+.approvalInfo b,
+.approval sub b {
+  color: #e3e4ef;
+  margin-right: 4px;
+}
+.approvalLinks {
+  display: flex;
+  gap: 8px;
+  margin: 5px 0 12px;
+}
+pre.approvalDiff {
+  padding: 6px 0;
+  text-align: left;
+}
+.approvalDiff span {
+  display: block;
+  padding: 0 12px;
+  min-height: 1.6em;
+}
+.approvalDiff .range {
+  color: #aaaace;
+  background: #242535;
+}
+.approvalDiff .addition {
+  color: #a8efc6;
+  background: #163629;
+}
+.approvalDiff .removal {
+  color: #ffb6bb;
+  background: #43252e;
+}
+.approvalFields {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px 16px;
+  background: #121218;
+  border-radius: 7px;
+  padding: 14px;
+  font-size: 13px;
+}
+.approvalFields dt {
+  text-transform: capitalize;
+  color: var(--dim);
+}
+.approvalFields dd {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 300px;
+  overflow: auto;
+}
+
+.sharingPreview {
+  border-left: 3px solid #d7a15c;
+  background: #27231f;
+  color: #f5e5cb;
+}
+
+.chatWork {
+  color: #a6aec7;
+  font-size: 14px;
+  line-height: 1.6;
+  margin-block: 12px;
+  overflow-wrap: anywhere;
+}
+.chatWork summary {
+  cursor: pointer;
+  padding-block: 5px;
+  width: fit-content;
+}
+.chatWork summary:hover,
+.workPoint {
+  color: #e5e8f0;
+}
+.workLog {
+  border-left: 1px solid #343643;
+  padding-left: 16px;
+  margin: 6px 0 16px 5px;
+}
+.workPoint,
+.workDetail {
+  white-space: pre-wrap;
+  margin: 10px 0;
+}
+.workPoint {
+  font-size: 15px;
+}
+.workDetail {
+  font-style: italic;
+}
+
+.chatWork,
+.chatWork details {
+  border: none;
+  padding: 0;
+}
+.workTool summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+}
+.workTool summary svg {
+  flex: none;
+}
+.workTool summary strong {
+  color: #d8e1ed;
+  flex: none;
+}
+.workTool summary span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workTool[open] summary svg:last-child {
+  transform: rotate(90deg);
 }

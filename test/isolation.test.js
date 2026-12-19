@@ -744,6 +744,7 @@ const loopbackProposer = (t, bodies) => {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(
         JSON.stringify({
+          usage: { prompt_tokens: 120, prompt_tokens_details: { cached_tokens: 80 } },
           choices: [
             {
               finish_reason: 'tool_calls',
@@ -849,6 +850,11 @@ test('a live review serialises no quarantine content into the real request', asy
   await live.evaluate()
   assert.equal(desk.app.bus.one('SELECT state FROM events WHERE id=?', id).state, 'no_action_needed')
   assert.equal(bodies.length, 1)
+  assert.deepEqual(desk.app.bus.trace(id).steps.find((s) => s.modelUsage)?.modelUsage, {
+    request: 1,
+    cached: 80,
+    total: 120
+  })
   // The real serialised request carries validated state but no quarantine content.
   const prompt = JSON.parse(bodies[0]).messages.map((m) => m.content).join('\n')
   assert.ok(prompt.includes('"hint":"invoice"'))
@@ -873,4 +879,65 @@ test('a declined answer never becomes a reusable summary', async (t) => {
   // ...and a declined answer never becomes one.
   assert.equal(s.live.b.one('SELECT count(*) AS n FROM shared_summaries WHERE input=?', a).n, 0)
   assert.equal(stateOf(s.live, a), 'no_action_needed')
+})
+
+test('tool continuations keep the exact prefix and append only newly checked results', async (t) => {
+  const bodies = []
+  const url = await loopbackProposer(t, bodies)
+  for (const worker of ['chat.received', 'dream.run', undefined]) {
+    const run = {}
+    const state = {
+      worker,
+      history: [],
+      calls: [],
+      markdown: {},
+      input: 'Review',
+      workspaceResults: [],
+      inputSearch: [],
+      turnsUsed: 0,
+      turnsRemaining: 4
+    }
+    const turn = async () => {
+      await proposerTurn(
+        { type: 'model', url, model: 'm' },
+        '',
+        'system',
+        state,
+        [{ function: { name: 'no_action_needed' } }],
+        {},
+        run
+      )
+      return JSON.parse(bodies.at(-1)).messages
+    }
+    const first = await turn()
+    state.inputSearch.push({ query: 'initial-search', matches: [] })
+    const searched = await turn()
+    assert.deepEqual(searched.slice(0, first.length), first)
+    state.workspaceResults.push({ name: 'read', args: { path: 'x' }, result: 'checked-file' })
+    state.turnsUsed++
+    state.turnsRemaining--
+    state.approvalPending = [{ tool: 'edit', count: 1 }]
+    const second = await turn()
+    assert.deepEqual(second.slice(0, searched.length), searched)
+    assert.equal(second.at(-2).tool_call_id, second.at(-3).tool_calls[0].id)
+    assert.equal(JSON.parse(second.at(-2).content), 'checked-file')
+    state.history.push([{ answer: 5 }])
+    state.calls.push({ name: 'safetype', args: {} })
+    state.inputSearch.push({ query: 'query-one', matches: [] })
+    state.turnsUsed++
+    state.turnsRemaining--
+    delete state.approvalPending
+    state.quarantineBody = 'never-send'
+    const third = await turn()
+    assert.deepEqual(third.slice(0, second.length), second)
+    assert.equal(third.at(-2).content, '[5]')
+    assert.deepEqual(JSON.parse(third.at(-1).content).current, {
+      turnsUsed: 2,
+      turnsRemaining: 2,
+      approvalPending: []
+    })
+    assert.doesNotMatch(JSON.stringify(third.slice(second.length)), /checked-file|never-send/)
+    state.workspaceResults.length = 0
+    assert.doesNotMatch(JSON.stringify(await turn()), /checked-file/)
+  }
 })

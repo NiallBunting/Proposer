@@ -1,3 +1,4 @@
+import { toolGroup } from '../src/tool-catalog.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
@@ -131,6 +132,29 @@ test('threads keep separate history and project defaults across reloads', (t) =>
   assert.throws(() => send('chat', { thread: id, text: 'tasks' }))
   const reopened = new Desktop(service.app.files.root)
   assert.equal(reopened.snapshot().threads.find((row) => row.id === id).archived, 1)
+  reopened.app.bus.db.close()
+})
+
+test('untouched new chats leave nothing behind', (t) => {
+  const { send, service } = fixture(t)
+  const root = service.app.files.root
+  const draft = send('thread', { title: 'New chat' }).result
+  const used = send('thread', { title: 'New chat' }).result
+  send('chat', { thread: used, text: 'hello' })
+  // A misleading title must not expose history to removal.
+  send('thread', { id: used, title: 'New chat', archived: false, project: '' })
+  send('thread', { drop: 'main' })
+  send('thread', { drop: used })
+  let ids = service.snapshot().threads.map((row) => row.id)
+  assert.ok(ids.includes('main') && ids.includes(used) && ids.includes(draft))
+  send('thread', { drop: draft })
+  ids = service.snapshot().threads.map((row) => row.id)
+  assert.ok(ids.includes('main') && ids.includes(used) && !ids.includes(draft))
+  // A window that closed before anything was written leaves no draft either.
+  const stray = send('thread', { title: 'New chat' }).result
+  const reopened = new Desktop(root)
+  const rows = reopened.snapshot().threads
+  assert.ok(!rows.some((row) => row.id === stray) && rows.some((row) => row.id === used))
   reopened.app.bus.db.close()
 })
 
@@ -379,6 +403,16 @@ test('tool budget validates and persists', (t) => {
   assert.equal(service.app.options().toolBudget, 5)
 })
 
+test('calendar read-ahead horizon validates and persists', (t) => {
+  const { service, change } = fixture(t)
+  assert.equal(service.app.options().calendarHorizonDays, 90)
+  for (const value of [-1, 1.5, '30', 3651]) assert.throws(() => change('calendarHorizonDays', value))
+  change('calendarHorizonDays', 0)
+  assert.equal(service.app.options().calendarHorizonDays, 0)
+  change('calendarHorizonDays', 3650)
+  assert.equal(service.app.options().calendarHorizonDays, 3650)
+})
+
 test('contact decisions bind the captured address and stay separate from task approvals', (t) => {
   const { send, service } = fixture(t)
   const { result: event } = send('email', input)
@@ -401,24 +435,27 @@ test('contact decisions bind the captured address and stay separate from task ap
     assert.throws(() => send('contact', { action: 'add', value }))
 })
 
-test('role usernames are always visible with the domain masked and prompt nothing', (t) => {
+test('role usernames are visible with the domain masked and prompt about the domain', (t) => {
   const { send, service } = fixture(t)
   const bus = service.app.bus
   const role = visibleSender(bus, 'No-Reply@Example.test')
   assert.match(role, /^No-Reply@[a-f0-9]{32}$/)
   assert.equal(visibleSender(bus, 'jane@example.test'), undefined)
-  // Role mail asks nothing and the stored sender carries the same domain code.
+  // Role mail prompts about the domain, not the username, and the stored
+  // sender carries the same domain code.
   const event = send('email', { from: 'No-Reply@Example.test', body: 'Your survey awaits' }).result
   const stored = service.snapshot().events.find((e) => e.id === event).metadata.sender
   assert.equal(stored.split('@')[1], role.split('@')[1])
-  assert.deepEqual(service.snapshot().contactRequests, [])
   const other = send('email', { from: 'jane@example.test', body: 'Hello there' }).result
   assert.deepEqual(
     send('contactRequests', {}).result.map((r) => r.event),
-    [other]
+    [other, event]
   )
-  // Allowing the domain unmasks it for the role username and codes the others.
-  send('contact', { action: 'add', value: 'example.test' })
+  // The domain grant on the role request unmasks it for the role username and
+  // codes the others; it clears both pending requests for the domain.
+  send('contact', { event, action: 'domain' })
+  assert.deepEqual(service.snapshot().contacts, ['example.test'])
+  assert.deepEqual(service.snapshot().contactRequests, [])
   assert.equal(visibleSender(bus, 'No-Reply@Example.test'), 'No-Reply@example.test')
   assert.match(visibleSender(bus, 'jane@example.test'), /^[a-f0-9]{32}@example\.test$/)
 })
@@ -449,29 +486,28 @@ test('a wildcard entry admits every username at the domain', (t) => {
     assert.throws(() => send('contact', { action: 'add', value }))
 })
 
-test('an address-only grant shares just the captured address', (t) => {
+test('the tray grant shares the address and recognises the domain', (t) => {
   const { send, service } = fixture(t)
   const bus = service.app.bus
-  // The tray option stores the exact address and clears its pending request.
+  // The tray option stores the exact address and its domain and clears the request.
   const { result: event } = send('email', { from: 'jane@example.test', body: 'Hello there' })
-  send('contact', { event, action: 'address' })
-  assert.deepEqual(service.snapshot().contacts, ['jane@example.test'])
+  send('contact', { event, action: 'both' })
+  assert.deepEqual(service.snapshot().contacts, ['example.test', 'jane@example.test'])
   assert.deepEqual(service.snapshot().contactRequests, [])
-  // Only this address is revealed. The domain was not whitelisted, so other
-  // usernames there stay hidden and still prompt individually.
+  // The address is revealed in full; the domain is recognised, so other
+  // usernames there show a stable code and no longer prompt individually.
   assert.equal(visibleSender(bus, 'jane@example.test'), 'jane@example.test')
-  assert.equal(visibleSender(bus, 'sam@example.test'), undefined)
-  const other = send('email', { from: 'sam@example.test', body: 'Another sender' }).result
-  assert.deepEqual(
-    service.snapshot().contactRequests.map((r) => r.event),
-    [other]
-  )
-  // Jane no longer prompts.
-  send('email', { from: 'jane@example.test', body: 'Me again' })
-  assert.deepEqual(
-    service.snapshot().contactRequests.map((r) => r.event),
-    [other]
-  )
+  assert.match(visibleSender(bus, 'sam@example.test'), /^[a-f0-9]{32}@example\.test$/)
+  send('email', { from: 'sam@example.test', body: 'Another sender' })
+  assert.deepEqual(service.snapshot().contactRequests, [])
+  // The narrow address-only tray grant is gone; a fresh sender is refused it.
+  const next = send('email', { from: 'kai@elsewhere.test', body: 'Hello' }).result
+  assert.equal(service.snapshot().contactRequests.length, 1)
+  assert.throws(() => send('contact', { event: next, action: 'address' }))
+  // The Settings list still accepts an exact address on its own.
+  send('contact', { action: 'add', value: 'lee@single.test' })
+  assert.equal(visibleSender(bus, 'lee@single.test'), 'lee@single.test')
+  assert.equal(visibleSender(bus, 'kim@single.test'), undefined)
 })
 
 test('schedule dates use the selected zone, inclusive ends and calendar days', (t) => {
@@ -503,4 +539,92 @@ test('schedule dates use the selected zone, inclusive ends and calendar days', (
   assert.equal(count('2027-11-30T08:00Z'), 4)
   assert.equal(count('2027-12-31T08:00Z'), 5)
   assert.equal(count('2028-10-31T08:00Z'), 7)
+})
+
+test('owner file moves retain versions, reject stale and unsafe changes and trash the original', (t) => {
+  const { service, send } = fixture(t)
+  const { files } = service.app
+  const id = '@memory'
+  const entry = (file) => ({ id, ...files.inventory(id).find((e) => e.file === file) })
+  send('folder', { id, file: 'Plans' })
+  send('document', { id, file: 'Draft.md' })
+  const original = entry('Draft.md')
+  send('save', { id, file: 'Draft.md', base: '', after: 'first' })
+  assert.throws(() => send('deleteFile', original), /changed/)
+  assert.throws(() => send('deleteFile', entry('USER.md')), /protected/)
+  assert.throws(() => send('deleteFile', entry('Plans')), /protected/)
+  send('document', { id, file: 'Taken.md' })
+  for (const destination of [
+    '../outside.md',
+    'Plans/../../escape.md',
+    'Taken.md',
+    'TASKS.md',
+    'Plans',
+    'missing/file.md'
+  ]) {
+    assert.throws(() => send('moveFile', { ...entry('Draft.md'), destination }))
+  }
+  const file = 'Plans/Outline.md'
+  send('moveFile', { ...entry('Draft.md'), destination: file })
+  assert.equal(files.exists('Draft.md', id), false)
+  assert.equal(files.read(file, id), 'first')
+  assert.equal(send('history', { id, file })[0].after, 'first')
+  send('deleteFile', entry(file))
+  assert.equal(files.exists(file, id), false)
+  const { trashId } = JSON.parse(
+    service.app.bus.one("SELECT metadata FROM events WHERE topic='owner.relocate' ORDER BY id DESC").metadata
+  )
+  assert.equal(readFileSync(join(files.root, 'trash', trashId, 'Outline.md'), 'utf8'), 'first')
+  send('document', { id, file })
+  assert.deepEqual(
+    send('history', { id, file }).map((v) => v.after),
+    ['']
+  )
+})
+
+test('folder trash checks descendants, preserves the tree and separates reused paths', (t) => {
+  const { service, send } = fixture(t)
+  const { files, bus } = service.app
+  const id = '@memory'
+  const folder = (file) => ({ id, ...files.inventory(id).find((e) => e.file === file) })
+  const create = (file) => send('folder', { id, file })
+  create('Plans')
+  create('Plans/Next')
+  const file = 'Plans/Next/Task.md'
+  send('document', { id, file })
+  const stale = folder('Plans')
+  send('save', { id, file, base: '', after: 'private draft' })
+  assert.throws(() => send('deleteFolder', stale), /changed/)
+  assert.throws(() => send('deleteFolder', folder(file)), /protected/)
+  assert.throws(() => send('moveFile', { ...folder('Plans'), destination: 'Other' }), /protected/)
+  assert.throws(() => send('deleteFolder', { id, file: '../memory' }), /protected/)
+  if (!folder('dreamer').file) create('dreamer')
+  assert.throws(() => send('deleteFolder', folder('dreamer')), /protected/)
+  if (!folder('dreamer/dreams').file) create('dreamer/dreams')
+  create('dreamer/dreams/archive')
+  assert.throws(() => send('deleteFolder', folder('dreamer/dreams/archive')), /protected/)
+  send('deleteFolder', folder('Plans'))
+  const { trashId } = JSON.parse(
+    bus.one("SELECT metadata FROM events WHERE topic='owner.relocate' ORDER BY id DESC").metadata
+  )
+  assert.equal(readFileSync(join(files.root, 'trash', trashId, file), 'utf8'), 'private draft')
+  assert.equal(folder('Plans').file, undefined)
+  create('Plans')
+  create('Plans/Next')
+  send('document', { id, file })
+  assert.deepEqual(
+    send('history', { id, file }).map((v) => v.after),
+    ['']
+  )
+})
+
+test('chat uses the Settings group for model calls and local tool names', () => {
+  for (const name of ['ls', 'grep', 'read', 'find', 'bash', 'write', 'edit', 'workspace.write'])
+    assert.equal(toolGroup(name), 'workspace')
+  for (const name of ['search_inputs', 'ask', 'create_task', 'memory_note', 'projects.add_task'])
+    assert.equal(toolGroup(name), 'proposer')
+  assert.equal(toolGroup('email_send'), 'mail')
+  assert.equal(toolGroup('calendar.create'), 'calendar')
+  assert.equal(toolGroup('files_create'), 'watcher')
+  assert.equal(toolGroup('folders.create'), 'watcher')
 })

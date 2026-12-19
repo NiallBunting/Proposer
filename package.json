@@ -7,14 +7,17 @@
   },
   "scripts": {
     "test": "node --test",
-    "start": "npm run build && electron .",
+    "start": "npm run link && npm run build && electron .",
     "cli": "node src/cli.js",
     "build": "esbuild desktop/ui.jsx --bundle --minify --outfile=desktop/bundle.js",
     "reader": "wat2wasm src/reader.wat -o src/reader.wasm",
-    "mac": "npm run build && node scripts/mac.js",
-    "smoke": "npm run build && node scripts/smoke.js",
+    "mac": "npm run link && npm run build && node scripts/mac.js",
+    "smoke": "npm run link && npm run build && node scripts/smoke.js",
     "protocols": "node scripts/protocols.js",
-    "memory-eval": "node scripts/memory-eval.js"
+    "memory-eval": "node scripts/memory-eval.js",
+    "daemon": "npm run build && cargo build --locked --manifest-path transport/Cargo.toml && electron . --daemon",
+    "android": "bash scripts/android.sh",
+    "link": "cargo build --locked --manifest-path transport/Cargo.toml"
   },
   "devDependencies": {
     "electron": "^45.7.0",
@@ -22,6 +25,7 @@
     "lucide-react": "^0.577.0",
     "playwright-core": "^1.66.0",
     "prettier": "^3.10.2",
+    "qrcode-generator": "^1.4.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "wabt": "^1.0.39"
@@ -30,11 +34,14 @@
   "productName": "Proposer",
   "version": "0.5.0",
   "dependencies": {
+    "acorn": "^8.19.2",
     "diff": "^9.0.0",
     "fast-xml-parser": "^5.12.1",
+    "htmlparser2": "^10.1.0",
     "imapflow": "^2.12.4",
     "mailparser": "^3.15.5",
     "nodemailer": "^10.6.7",
+    "quickjs-emscripten": "^0.32.0",
     "undici": "^7.30.5",
     "word-list": "^4.1.0"
   }

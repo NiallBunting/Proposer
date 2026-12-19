@@ -7,14 +7,11 @@ import { XMLParser, XMLValidator } from 'fast-xml-parser'
 import { join, dirname, isAbsolute, basename, sep } from 'node:path'
 import { realpathSync, lstatSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs'
 import { revision } from './file-input.js'
+import { calendarFacts, isUpcoming } from './input-facts.js'
 import { digest } from './policy.js'
 
-export const outputs = {
-  mail: ['email.send'],
-  watcher: ['files.create', 'folders.create'],
-  calendar: ['calendar.create'],
-  model: []
-}
+import { outputs } from './tool-names.js'
+export { outputs }
 export const fields = {
   mail: ['host', 'port', 'user', 'mailbox', 'smtp', 'smtpPort', 'from'],
   watcher: ['path'],
@@ -81,31 +78,185 @@ export function validateConnection(c, projects) {
 const modelDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
 const modelTimeout = (c) => (c.modelTimeoutMinutes ?? defaultModelTimeoutMinutes) * 60000
 
-async function http(url, options, timeout = 25000, request = fetch) {
-  const response = await request(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(timeout) })
+async function* boundedChunks(response) {
   if (!response.ok) throw Error('HTTP ' + response.status)
   let bytes = 0
-  const chunks = []
   for await (const chunk of response.body || []) {
     bytes += chunk.length
     if (bytes > 8 * 1024 * 1024) throw Error('Response too large')
-    chunks.push(chunk)
+    yield chunk
   }
-  return Buffer.concat(chunks).toString('utf8')
 }
 
-async function modelRequest(c, url, key, body) {
-  const raw = await http(
-    url,
-    {
+async function responseText(response) {
+  return Buffer.concat(await Array.fromAsync(boundedChunks(response))).toString('utf8')
+}
+
+async function http(url, options, timeout = 25000) {
+  return responseText(
+    await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(timeout) })
+  )
+}
+
+// Some servers mirror the same text across fields. Use one readable channel
+// and never render opaque signatures, encrypted blocks or ordinary output.
+// Shapes follow what OpenAI-compatible gateways actually emit (see the
+// oh-my-pi provider notes): plain reasoning strings, OpenRouter/Bifrost
+// `reasoning_details` entries (text and summary fragments; encrypted entries
+// carry opaque data), LiteLLM `thinking_blocks` — sometimes mirrored under
+// `provider_specific_fields` — and inline `<think>` spans.
+function thinkingText(delta) {
+  for (const field of [delta.reasoning_content, delta.reasoning, delta.reasoning_text, delta.thinking])
+    if (typeof field === 'string' && field) return field
+  const providerFields = delta.provider_specific_fields
+  for (const parts of [
+    delta.reasoning_details,
+    delta.thinking_blocks,
+    providerFields?.thinking_blocks,
+    delta.content
+  ]) {
+    if (!Array.isArray(parts)) continue
+    const text = parts
+      .map((part) => {
+        if (part?.type === 'reasoning.text' && typeof part.text === 'string') return part.text
+        if (part?.type === 'reasoning.summary' && typeof part.summary === 'string') return part.summary
+        if (part?.type === 'thinking' && typeof part.thinking === 'string') return part.thinking
+        return ''
+      })
+      .join('')
+    if (text) return text
+  }
+  return ''
+}
+
+// Keep tag fragments across SSE boundaries. Only explicitly marked spans
+// are displayable, even when the same chunk also contains normal prose.
+function taggedThinking() {
+  let inside = false,
+    pending = ''
+  return (content) => {
+    if (typeof content !== 'string') return ''
+    pending += content
+    let output = ''
+    while (pending) {
+      const tag = inside ? '</think>' : '<think>'
+      const index = pending.indexOf(tag)
+      if (index === -1) {
+        let keep = Math.min(tag.length - 1, pending.length)
+        while (keep && !pending.endsWith(tag.slice(0, keep))) keep--
+        if (inside) output += pending.slice(0, pending.length - keep)
+        pending = pending.slice(pending.length - keep)
+        break
+      }
+      if (inside) output += pending.slice(0, index)
+      pending = pending.slice(index + tag.length)
+      inside = !inside
+    }
+    return output
+  }
+}
+
+// Assemble a single choice before applying the same tool validator as JSON.
+// Only provider reasoning can leave this function while a call is incomplete.
+async function streamedTurn(response, turnBudget, progress) {
+  const calls = []
+  const tagged = taggedThinking()
+  const decoder = new TextDecoder()
+  let buffer = '',
+    reasoning = '',
+    finish,
+    usage,
+    done = false
+  const invalid = () => {
+    throw Error('Invalid model stream')
+  }
+  function read(line) {
+    if (!line.startsWith('data:')) return
+    const data = line.slice(5).trim()
+    if (done) invalid()
+    if (data === '[DONE]') {
+      done = true
+      return
+    }
+    let chunk
+    try {
+      chunk = JSON.parse(data)
+    } catch {
+      invalid()
+    }
+    if (!chunk || chunk.error) invalid()
+    if (chunk.usage) usage = chunk.usage
+    if (chunk.usage && !chunk.choices?.length) return
+    if (!Array.isArray(chunk.choices) || chunk.choices.length !== 1 || finish != null) invalid()
+    const choice = chunk.choices[0]
+    if (!choice || (choice.index ?? 0) !== 0) invalid()
+    const delta = choice.delta ?? {}
+    if (delta.refusal != null || delta.function_call != null) invalid()
+    const text = thinkingText(delta) || tagged(delta.content)
+    if (text && reasoning.length < 8000) {
+      // Some gateways send the entire growing transcript on each update.
+      reasoning = (reasoning.length >= 4 && text.startsWith(reasoning) ? text : reasoning + text).slice(
+        0,
+        8000
+      )
+      progress(reasoning)
+    }
+    if (delta.tool_calls != null && !Array.isArray(delta.tool_calls)) invalid()
+    for (const part of delta.tool_calls ?? []) {
+      const index = part?.index
+      if (!Number.isInteger(index) || index < 0 || index >= turnBudget || index > calls.length) invalid()
+      const call = (calls[index] ??= { function: { name: '', arguments: '' } })
+      if (part.type != null) {
+        if (part.type !== 'function') invalid()
+        call.type = part.type
+      }
+      for (const key of ['name', 'arguments']) {
+        const fragment = part.function?.[key]
+        if (fragment == null) continue
+        if (typeof fragment !== 'string') invalid()
+        call.function[key] += fragment
+        if (call.function[key].length > 16000) invalid()
+      }
+    }
+    finish = choice.finish_reason
+  }
+  for await (const chunk of boundedChunks(response)) {
+    buffer += decoder.decode(chunk, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop()
+    for (const line of lines) read(line.trim())
+  }
+  read((buffer + decoder.decode()).trim())
+  if (!['tool_calls', 'stop'].includes(finish)) invalid()
+  return { choices: [{ finish_reason: finish, message: { tool_calls: calls, reasoning } }], usage }
+}
+
+async function modelRequest(c, url, key, body, stream) {
+  const signal = AbortSignal.timeout(modelTimeout(c))
+  const send = (payload) =>
+    modelFetch(url, {
       dispatcher: modelDispatcher,
+      redirect: 'error',
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
-      body: JSON.stringify(body)
-    },
-    modelTimeout(c),
-    modelFetch
-  )
+      body: JSON.stringify(payload),
+      signal
+    })
+  let response = await send(body)
+  // Some compatible servers reject streaming tools before starting a turn.
+  if (stream && [400, 422].includes(response.status)) {
+    await response.body?.cancel()
+    const { stream_options, ...plain } = body
+    // A rejection can concern just the optional usage report.
+    response = await send(plain)
+    if ([400, 422].includes(response.status)) {
+      await response.body?.cancel()
+      response = await send({ ...plain, stream: false })
+    }
+  }
+  if (stream && response.headers.get('content-type')?.includes('text/event-stream'))
+    return streamedTurn(response, stream.turnBudget, stream.progress)
+  const raw = await responseText(response)
   try {
     return JSON.parse(raw)
   } catch {
@@ -179,23 +330,19 @@ const promptFields = new Set([
   'projects',
   'hint',
   'file',
+  'fileInputId',
+  'changedInputId',
   'titles',
   'fields',
-  'workspaceResults',
-  'inputSearch',
-  'roundsLeft',
-  'turnsUsed',
-  'turnsRemaining',
-  'inspectionsLeft',
-  'searchesLeft',
-  'takenActions',
-  'priorProposals',
-  'approvalPending'
+  'priorProposals'
 ])
+
+const counters = ['roundsLeft', 'turnsUsed', 'turnsRemaining', 'inspectionsLeft', 'searchesLeft']
+const additions = ['inputSearch', 'takenActions']
 
 // Recreate this input's conversation from the journal. Provider-specific call
 // identifiers, commentary and rejected answers are never replayed.
-export async function proposerTurn(c, key, system, state, tools, stats) {
+export async function proposerTurn(c, key, system, state, tools, stats, conversation = {}) {
   const started = Date.now()
   if ((c.provider ?? 'regular') !== 'regular') throw Error('Expected a regular proposer')
   const {
@@ -209,46 +356,100 @@ export async function proposerTurn(c, key, system, state, tools, stats) {
     turnBudget = 32
   } = state
   const context = { proposalLimit, turnBudget }
-  for (const [field, value] of Object.entries(state))
-    if (promptFields.has(field)) context[field] = value
+  for (const [field, value] of Object.entries(state)) if (promptFields.has(field)) context[field] = value
   const documents = Object.entries(markdown).map(([name, body]) => '## ' + name + '\n' + body)
   const prompt = [...documents, '## New input', input, JSON.stringify(context)].join('\n\n')
-  const messages = [
-    { role: 'system', content: system },
-    { role: 'user', content: prompt }
-  ]
-  history.forEach((batch, i) => {
-    const call = calls[i]
-    if (!call) {
-      // Interviews started before tool calling still have checked answers.
-      messages.push({ role: 'user', content: JSON.stringify({ previousAnswers: batch }) })
-      return
-    }
-    const id = 'round_' + (i + 1)
+  // Snapshot only allowlisted, host-checked data. The arrays grow in place
+  // during a run. Rebuild if earlier data changes or disappears.
+  const streams = {
+    history,
+    calls,
+    workspaceResults: state.workspaceResults ?? [],
+    steering: state.steering ?? []
+  }
+  for (const field of additions) streams[field] = state[field] ?? []
+  const previous = conversation.lengths
+  const resume =
+    conversation.system === system &&
+    conversation.prompt === prompt &&
+    Object.entries(streams).every(
+      ([key, rows]) =>
+        rows.length >= previous[key] &&
+        JSON.stringify(rows.slice(0, previous[key])) === conversation.snapshots[key]
+    )
+  const messages = resume
+    ? [...conversation.messages]
+    : [
+        { role: 'system', content: system },
+        { role: 'user', content: prompt }
+      ]
+  const start = (key) => (resume ? previous[key] : 0)
+  function appendTool(id, { name, args }, result) {
     messages.push(
       {
         role: 'assistant',
         content: null,
-        tool_calls: [
-          { id, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) } }
-        ]
+        tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }]
       },
-      { role: 'tool', tool_call_id: id, content: JSON.stringify(batch.map(({ answer }) => answer)) }
+      { role: 'tool', tool_call_id: id, content: JSON.stringify(result ?? null) }
     )
-  })
-  // The correction concerns the latest attempt, after all checked reader answers.
+  }
+  for (let i = start('history'); i < history.length; i++) {
+    const batch = history[i]
+    if (calls[i]) appendTool('round_' + (i + 1), calls[i], batch.map(({ answer }) => answer))
+    else {
+      // Interviews started before tool calling still have checked answers.
+      messages.push({ role: 'user', content: JSON.stringify({ previousAnswers: batch }) })
+    }
+  }
+  for (let i = start('workspaceResults'); i < streams.workspaceResults.length; i++) {
+    const entry = streams.workspaceResults[i]
+    appendTool('workspace_' + (i + 1), entry, entry.result)
+  }
+  const added = {}
+  for (const key of additions) {
+    const rows = streams[key].slice(start(key))
+    if (rows.length) added[key] = rows
+  }
+  const current = {}
+  for (const key of counters) if (state[key] !== undefined) current[key] = state[key]
+  if (Object.keys(current).length || Object.keys(added).length || state.approvalPending) {
+    current.approvalPending = state.approvalPending ?? []
+    const update = JSON.stringify({ added, current })
+    if (!resume && messages.length === 2) messages[1].content += '\n\n' + update
+    else messages.push({ role: 'user', content: update })
+  }
+  if (ownerNotice && (!resume || conversation.ownerNotice !== ownerNotice))
+    messages.push({ role: 'user', content: ownerNotice })
+  for (const text of streams.steering.slice(start('steering'))) messages.push({ role: 'user', content: text })
+  const baseline = {
+    system,
+    prompt,
+    ownerNotice,
+    messages: [...messages],
+    lengths: Object.fromEntries(Object.entries(streams).map(([key, rows]) => [key, rows.length])),
+    snapshots: Object.fromEntries(Object.entries(streams).map(([key, rows]) => [key, JSON.stringify(rows)]))
+  }
+  // A correction only applies to one attempt. Never replay rejected output.
   if (readerValidationError) messages.push({ role: 'user', content: readerValidationError })
-  // Owner rejections and held approvals are durable feedback for every later turn.
-  if (ownerNotice) messages.push({ role: 'user', content: ownerNotice })
-  const response = await modelRequest(c, chatEndpoint(c), key, {
-    model: c.model,
-    messages,
-    tools,
-    tool_choice: 'required',
-    // Independent calls may be batched regardless of the proposal limit.
-    parallel_tool_calls: true,
-    stream: false
-  })
+
+  const streaming = typeof stats?.onThinking === 'function'
+  const response = await modelRequest(
+    c,
+    chatEndpoint(c),
+    key,
+    {
+      model: c.model,
+      messages,
+      tools,
+      tool_choice: 'required',
+      // Independent calls may be batched regardless of the proposal limit.
+      parallel_tool_calls: true,
+      stream: streaming,
+      ...(streaming && { stream_options: { include_usage: true } })
+    },
+    streaming && { turnBudget, progress: stats.onThinking }
+  )
   const choice = response?.choices?.[0]
   const message = choice?.message
   if (stats) Object.assign(stats, { ms: Date.now() - started, usage: response?.usage })
@@ -270,7 +471,7 @@ export async function proposerTurn(c, key, system, state, tools, stats) {
     )
   )
     throw Object.assign(
-      Error(list.length > turnBudget ? 'Invalid proposal' : 'Expected one offered proposer tool'),
+      Error(list?.length > turnBudget ? 'Invalid proposal' : 'Expected one offered proposer tool'),
       {
         reviewCalls: (Array.isArray(list) ? list.map((c) => c?.function) : [message?.function_call])
           .filter(Boolean)
@@ -292,6 +493,9 @@ export async function proposerTurn(c, key, system, state, tools, stats) {
       })
     }
   })
+  if (stats && (streaming || state.worker === 'chat.received'))
+    stats.reasoning = thinkingText(message) || taggedThinking()(message.content)
+  Object.assign(conversation, baseline)
   return parsed.length === 1 ? parsed[0] : parsed
 }
 
@@ -350,8 +554,8 @@ export async function complete(c, key, system, prompt, stats) {
         if (choice?.finish_reason) finish = choice.finish_reason
         const delta = choice?.delta ?? choice?.message ?? {}
         if (unsupportedReply(delta)) sawTool = true
-        const think = delta.reasoning_content ?? delta.reasoning
-        if (typeof think === 'string' && think) reasoning += think
+        const think = thinkingText(delta)
+        if (think) reasoning += think
         if (typeof delta.content === 'string' && delta.content) {
           if (!ttft) ttft = Date.now() - t0
           content += delta.content
@@ -366,7 +570,7 @@ export async function complete(c, key, system, prompt, stats) {
     finish = json.choices?.[0]?.finish_reason
     const message = json.choices?.[0]?.message ?? {}
     content = message.content ?? ''
-    reasoning = message.reasoning_content ?? ''
+    reasoning = thinkingText(message)
     sawTool = unsupportedReply(message)
   }
   if (stats) {
@@ -499,6 +703,16 @@ export async function mailboxIdle(c, password, onUpdate, signal, Client = ImapFl
   }
 }
 
+// Items whose validated start lies ahead. Live pulls each one in once per
+// connection under a stable origin; change tracking stays separate.
+function upcomingRecords(entries) {
+  const upcoming = []
+  for (const [name, , body] of entries) {
+    const { start } = calendarFacts(body)
+    if (start && isUpcoming(start)) upcoming.push({ key: digest(name), change: 'added', body })
+  }
+  return upcoming
+}
 function delta(entries, cursor) {
   const records = []
   const next = Object.create(null)
@@ -596,7 +810,7 @@ export async function calendarFeed(c, cursor) {
     } else if (block) block.push(line)
   }
   if (block) throw Error('Unbalanced VEVENT in iCal feed')
-  return delta(entries, cursor)
+  return { ...delta(entries, cursor), upcoming: upcomingRecords(entries) }
 }
 export async function calendar(c, password, cursor) {
   if (isFeed(c)) return calendarFeed(c, cursor)
@@ -616,7 +830,7 @@ export async function calendar(c, password, cursor) {
     const body = prop['calendar-data']
     return [item.href, prop.getetag || digest(body), body.slice(0, 65536)]
   })
-  return delta(entries, cursor)
+  return { ...delta(entries, cursor), upcoming: upcomingRecords(entries) }
 }
 
 export async function poll(c, secret, root, cursor, latest = false, backfill = 0) {

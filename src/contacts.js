@@ -100,12 +100,12 @@ export function senderAlias(bus, from) {
   }).sender
 }
 
-// Whitelisted role usernames pass through without a decision; everyone else prompts.
+// Everyone prompts: personal senders about their address and domain, role
+// usernames about the domain, which the owner may want to unmask later.
 export function requestContact(bus, event, from) {
   const contact = parse(from)
   if (
     !contact?.address ||
-    isRoleAddress(contact.address) ||
     allowed(bus, contact.address) ||
     allowed(bus, contact.domain) ||
     wildcardAllowed(bus, contact.domain)
@@ -146,16 +146,20 @@ export function updateContact(bus, { action, value, event }) {
       else bus.run('DELETE FROM contacts WHERE value=?', entry)
       return
     }
-    // The tray offers three grants: this address only, this address plus its domain, or every username.
+    // Personal senders get two grants: this address plus its domain, or every
+    // username. A role username is already visible, so its request offers the
+    // domain alone or every username. An exact address on its own is still
+    // available under Settings → Email.
     const request = bus.one('SELECT address,domain FROM contact_requests WHERE event=?', event)
-    if (!request || !['both', 'all', 'address', 'decline'].includes(action))
+    if (!request || !['both', 'all', 'domain', 'decline'].includes(action))
       throw Error('Contact request unavailable')
-    if (action === 'address') add(request.address)
+    if (action === 'domain' && !isRoleAddress(request.address)) throw Error('Contact request unavailable')
     if (action === 'both') {
       add(request.address)
       add(request.domain)
     }
     if (action === 'all') add(wildcard(request.domain))
+    if (action === 'domain') add(request.domain)
     if (action === 'decline') bus.run('DELETE FROM contact_requests WHERE event=?', event)
     bus.log(event, { actor: 'owner', outcome: 'Sender disclosure decision: ' + action })
   })

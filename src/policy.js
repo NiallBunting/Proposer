@@ -1,4 +1,5 @@
 import { validTask, scheduleFields, addJob } from './jobs.js'
+import { validWidget } from './widgets.js'
 import { vocabulary } from './guard.js'
 import { createHash } from 'node:crypto'
 
@@ -25,30 +26,84 @@ const append = (file) => ({
 // Dreamer-maintained files stay small; oversized updates error instead of growing silently.
 export const memoryCaps = Object.freeze({ 'MEMORY.md': 2200, 'USER.md': 1375 })
 export const editable = (file) => /\.(md|txt|markdown|csv|json|yaml|yml|tsv|log|org)$/i.test(file)
-const workspaceChange = (edit) => ({
-  file: (c) => c.path,
-  valid: (c, config) =>
-    Object.keys(c).sort().join() === (edit ? 'after,before,path,project,tool' : 'after,path,project,tool') &&
-    typeof c.path === 'string' &&
-    (config?.sandbox === false
-      ? !!c.path && !c.path.includes('\0')
-      : editable(c.path) &&
-        c.path.split('/').every((part) => part && !part.startsWith('.') && !/[\\:\x00-\x1f]/.test(part))) &&
-    typeof c.after === 'string' &&
-    c.after.length <= 65536 &&
-    (!edit || (typeof c.before === 'string' && c.before.length > 0 && c.before.length <= 65536)),
-  render(c, before) {
-    if (!edit) return c.after
-    const start = before.indexOf(c.before)
-    if (start < 0 || before.lastIndexOf(c.before) !== start) throw Error('Edit needs one exact match')
-    const result = before.slice(0, start) + c.after + before.slice(start + c.before.length)
-    if (Buffer.byteLength(result) > 500000) throw Error('Edit too large')
-    return result
+const workspaceChange = (operation) => {
+  const edit = operation === 'edit'
+  const remove = operation === 'rm'
+  const fields = {
+    edit: 'after,before,path,project,tool',
+    write: 'after,path,project,tool',
+    rm: 'path,project,tool'
   }
-})
+  // Only fixed host guidance may reach the next model turn and the journal.
+  function validationError(c, config) {
+    if (Object.keys(c).sort().join() !== fields[operation])
+      return 'Supply exactly these arguments: ' + fields[operation].replace(',tool', '') + ',reason.'
+    if (typeof c.path !== 'string' || !c.path || c.path.includes('\0'))
+      return 'Use a nonempty path string without NUL characters.'
+    if (config?.sandbox !== false) {
+      if (c.path.split('/').some((part) => !part || part.startsWith('.') || /[\\:\x00-\x1f]/.test(part)))
+        return 'Use a relative path with / separators and no empty, hidden or dot segments, colons, backslashes or control characters.'
+      if (!editable(c.path))
+        return 'The path needs a supported text file extension. For a new Markdown note use a name like <hash>.md.'
+    }
+    if (!remove && (typeof c.after !== 'string' || c.after.length > 65536))
+      return 'Supply after as a string of at most 65536 UTF-16 code units.'
+    if (edit && (typeof c.before !== 'string' || !c.before || c.before.length > 65536))
+      return 'Supply before as a nonempty string of at most 65536 UTF-16 code units.'
+  }
+  return {
+    file: (c) => c.path,
+    validationError,
+    valid: (c, config) => !validationError(c, config),
+    render(c, before) {
+      if (remove) return ''
+      if (!edit) return c.after
+      const start = before.indexOf(c.before)
+      if (start < 0 || before.lastIndexOf(c.before) !== start) throw Error('Edit needs one exact match')
+      const result = before.slice(0, start) + c.after + before.slice(start + c.before.length)
+      if (Buffer.byteLength(result) > 500000) throw Error('Edit too large')
+      return result
+    }
+  }
+}
+export const isDisplay = (tool) => tool === 'notify.user' || tool === 'notify.draw'
+const label = (s, max) => typeof s === 'string' && !!s.trim() && s.length <= max && !/[\x00-\x1f]/.test(s)
+function validDisplay(c) {
+  const draw = c.tool === 'notify.draw'
+  return (
+    Object.keys(c).every(
+      (key) =>
+        ['tool', 'project', 'title', 'message'].includes(key) ||
+        (draw && ['columns', 'rows', 'expiresAt', 'bars', 'html', 'script', 'tabs'].includes(key))
+    ) &&
+    label(c.title, 120) &&
+    typeof c.message === 'string' &&
+    !!c.message.trim() &&
+    c.message.length <= 4000 &&
+    !c.message.includes('\0') &&
+    (!draw ||
+      (validWidget(c) &&
+        (c.bars === undefined ||
+          (Array.isArray(c.bars) &&
+            c.bars.length >= 1 &&
+            c.bars.length <= 10 &&
+            c.bars.every(
+              (bar) =>
+                bar &&
+                Object.keys(bar).sort().join() === 'label,value' &&
+                label(bar.label, 48) &&
+                Number.isFinite(bar.value) &&
+                bar.value >= 0
+            )))))
+  )
+}
+
 export const tools = Object.freeze({
-  'workspace.edit': workspaceChange(true),
-  'workspace.write': workspaceChange(false),
+  'notify.user': { valid: validDisplay },
+  'notify.draw': { valid: validDisplay },
+  'workspace.edit': workspaceChange('edit'),
+  'workspace.write': workspaceChange('write'),
+  'workspace.rm': workspaceChange('rm'),
   'schedules.create': {
     file: 'jobs.json',
     valid: (c) =>
@@ -123,11 +178,14 @@ export const tools = Object.freeze({
   'projects.add_task': {
     file: 'TASKS.md',
     valid: (call) =>
-      Object.keys(call).sort().join() === 'project,title,tool' &&
+      Object.keys(call).sort().join() ===
+        (call.draft === true ? 'draft,project,title,tool' : 'project,title,tool') &&
       typeof call.title === 'string' &&
       /^[^\r\n]{1,200}$/.test(call.title),
-    render: (call, before) =>
-      before + (before && !before.endsWith('\n') ? '\n' : '') + '- [ ] ' + call.title + '\n'
+    render: (call, before, event) =>
+      call.draft
+        ? tools['projects.create_task'].render(call, before, event)
+        : before + (before && !before.endsWith('\n') ? '\n' : '') + '- [ ] ' + call.title + '\n'
   }
 })
 
@@ -136,6 +194,7 @@ export function mode(config, name) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('invalid policy')
   if (!Object.hasOwn(config, name)) return name === 'memory.maintain' ? 'allow' : 'ask'
   const value = config[name]
+  if (name.startsWith('workspace.') && value === 'askOutside') return value
   if (!['allow', 'ask', 'off'].includes(value)) throw Error('invalid policy')
   return value
 }
@@ -161,29 +220,35 @@ export function decide(config, actor, call, worker) {
     if (/^dreamer\/dreams\//i.test(call.path)) return 'off'
     return 'allow'
   }
+  if (isDisplay(call.tool)) {
+    const permission =
+      (actor === 'proposer' || actor === 'pa') &&
+      (validProject(call.project) || call.project === '@memory') &&
+      validDisplay(call)
+        ? mode(config, call.tool)
+        : 'off'
+    if (permission === 'off' || call.script === undefined) return permission
+    const script = config.widgetScript ?? 'ask'
+    if (script === 'ask' || script === 'allow') return script === 'ask' ? 'ask' : permission
+    return 'off'
+  }
+  const privileged = [
+    'workspace.rm',
+    'workspace.edit',
+    'workspace.write',
+    'projects.create_task',
+    'memory.note',
+    'schedules.create',
+    'projects.add_task',
+    'projects.complete_task',
+    'projects.add_note',
+    'memory.add'
+  ]
   const allowed = {
-    proposer: [
-      'projects.create_task',
-      'memory.note',
-      'workspace.edit',
-      'workspace.write',
-      'projects.add_note',
-      'projects.complete_task',
-      'schedules.create'
-    ],
+    proposer: privileged,
+    pa: privileged,
     dream: ['memory.maintain'],
-    scheduler: ['projects.add_task'],
-    pa: [
-      'workspace.edit',
-      'workspace.write',
-      'projects.create_task',
-      'memory.note',
-      'schedules.create',
-      'projects.add_task',
-      'projects.complete_task',
-      'projects.add_note',
-      'memory.add'
-    ]
+    scheduler: ['projects.add_task']
   }
   if (
     !Object.hasOwn(allowed, actor) ||

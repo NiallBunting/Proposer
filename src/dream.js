@@ -176,7 +176,7 @@ export function dream(app, event, name) {
     }
     const last = b.one('SELECT last FROM checkpoints WHERE job=?', name)?.last || 0
     const rows = b.all(
-      "SELECT id,metadata FROM events WHERE topic='chat.received' AND id>? AND id<? ORDER BY id LIMIT 500",
+      "SELECT id,metadata FROM events WHERE topic='chat.received' AND state!='after_yield' AND id>? AND id<? ORDER BY id LIMIT 500",
       last,
       event.id
     )
@@ -236,7 +236,7 @@ export function reviewEvidence(app, before, models) {
   const conversations = bus
     .all(
       `SELECT id,created,metadata FROM events
-    WHERE topic='chat.received' AND id<? AND (json_extract(metadata,'$.model') IS NULL OR json_extract(metadata,'$.model')=?)
+    WHERE topic='chat.received' AND state!='after_yield' AND id<? AND (json_extract(metadata,'$.model') IS NULL OR json_extract(metadata,'$.model')=?)
     ORDER BY id DESC LIMIT 16`,
       before,
       chat

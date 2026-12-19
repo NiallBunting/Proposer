@@ -4,3 +4,8 @@ node_modules/
 .proposer-sample/
 desktop/bundle.js
 dist/
+/transport/target/
+/android/.gradle/
+/android/build/
+/android/native/
+/android/local.properties

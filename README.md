@@ -15,6 +15,8 @@ USER.md, SOUL.md, AGENT.md and MEMORY.md are seeded, sent to model prompts by de
 itself works like a project page. New installations open the **Sample workspace**; switch to
 **My workspace** at the bottom left before configuring your accounts.
 
+[Connect an Android phone](docs/references/android.md) to receive Inbox alerts, [review approvals](docs/references/android.md#approve-from-android) and chat with the PA while the Mac runs in the background.
+
 ## Connect a tool
 
 1. Under **Settings → Active tools**, expand Email, File / Folder Watcher or Calendar. Add a
@@ -25,11 +27,15 @@ itself works like a project page. New installations open the **Sample workspace*
    intervals share the longest one until you save a new value.
 2. Enter the endpoint and enable live input when ready. **Test connection** verifies credentials;
    **Check now** polls once. The first check baselines the source without replaying history.
+   Calendar connections also pull in items that start in the future, so the proposer knows what
+   is coming and can propose what to do about it; one check pulls at most 25 of them and later
+   checks continue. **Read ahead** under the Calendar tool page sets how far into the future
+   counts as coming up (default 90 days, 0 disables the pull).
 3. **Settings → Proposer → Outputs** chooses Ask, Allow or Off for internal review tasks and
-   summaries: Ask creates an exact request in Approvals, Allow performs explicit calls
+   summaries: Ask creates an exact request in Inbox → Approvals, Allow performs explicit calls
    immediately, Off hides the form and fails execution. Each connection has its own Tools tab
    with the same three modes for its agent tools (email.send, files.create, folders.create,
-   calendar.create): Ask waits in Approvals, Allow runs the validated call straight away and Off
+   calendar.create): Ask waits in Inbox → Approvals, Allow runs the validated call straight away and Off
    removes the tool from the agent. Every privileged agent — Proposer, PA, scheduled runs and
    the Dreamer — obeys the same per-connection mode, so an Allow output can execute without a
    separate decision. One-time triggers such as backfilling history live under the
@@ -42,6 +48,27 @@ itself works like a project page. New installations open the **Sample workspace*
    more than 25 changes at once is recorded as the baseline instead of queueing approvals. Calendar
    connections are either a CalDAV collection, polled with a REPORT and the only kind that creates
    items, or a read-only iCal feed link, polled with a GET and needing no account.
+
+## Working with files
+
+In **Projects** or **Memory**, use the panel button beside **New file** to hide or show
+the file tree. Use a folder’s arrow to fold it. Drag a file onto a folder to move it,
+or onto the workspace name at the top of the tree to return it to the root.
+
+Select a file and use the pencil to rename it, including its extension. Select a file or folder and
+use the trash button to move it to workspace trash after confirmation. This includes
+all subfolders and hidden files. To recover a file or folder, use **Show in Finder** in Settings,
+open the active storage folder (`workspace` or `sample`), then sort the folders in `trash`
+by creation date to find the item. Move it back in Finder and refresh.
+Renaming and moving preserve retained version history. Links inside notes stay unchanged.
+Managed root documents, the Dreamer root and its session archive stay in place.
+
+In **Live preview**, type directly into a paragraph, heading or list item. Click a checkbox
+to toggle it, or click the task text to edit the full line, including `- [ ]` or `- [x]`.
+Removing the space between the dash and brackets immediately turns the line into plain text.
+Press Enter to render the finished line and continue typing on the next one. For example,
+`### test` becomes a level-three heading. Moving to another line or pressing Escape also renders edits.
+**Edit** shows the full source, including blank lines. Both views share a draft. Choose **Save changes** to record a version. Raw HTML remains plain text.
 
 ## Memory
 
@@ -59,15 +86,83 @@ under `memory/<source folder>/<sender or connection>/<timestamp>.md`.
 
 ## PA conversations
 
-Expand an activity row in Chat to inspect a document read, tool request or policy decision.
+On desktop, return to the same chat within an hour of your last edit to resume an
+unsent message. Sending, clearing the text or closing the window removes the draft.
+An open editor keeps its text while you pause.
+
+On desktop, hover over **Chat** or tab to it to reveal **+** and **⋯** on the right.
+Select **+** to start a conversation. A chat left without a message leaves no
+trace: it disappears when you move on, and drafts from a closed session are
+removed on the next start.
+Use **Archive chat** in the conversation header to remove it from the sidebar.
+Choose **⋯ → Archived chats** beside **Chat** to browse the archive. Open a chat
+to read it or select **Restore chat** in its header to continue the conversation.
+
+**Settings → Storage → Delete inactive chats after** defaults to **Never**.
+If you choose a period, cleanup counts from the last message in each active or
+archived chat. Archiving does not reset the clock. Chats with unresolved actions
+stay until those actions are settled. Saved files and versions are kept separately.
+
+**View Proposer chat**, **View Schedule chat** and Dreamer’s **See last chat** open
+in Chat. The conversation appears at the top of the sidebar until you switch chats
+or leave Chat. Choose **View input** above the messages to inspect the source.
+Reopen the conversation from its source to see the history and any pending decisions.
+
+While a model works, you can keep typing in the desktop composer.
+
+- **Steer** (Command+Enter or Ctrl+Enter) adds a correction to the current turn.
+  Proposer waits for the in-flight response, discards its proposed calls and sends
+  your corrections together on the next request. This uses the existing turn budget.
+  Steer appears while a model request is in flight and another request is available.
+  It cannot undo a call that has already started.
+- **After yield** (Enter) queues a separate message. Messages run in order when
+  the current turn finishes or pauses for a decision. Leaving Chat keeps the queue.
+  A follow-up never grants approval. Shift+Enter adds a line.
+
+To cancel one waiting message, hover over its row or tab to it and select **×**.
+This works in both queues until the Mac starts using that message. In
+[Android PA chats](docs/references/android.md#browse-the-workspace), tap the visible **×**.
+
+**Working…** opens while the model works. If the model streams reasoning, **Thinking…**
+shows the current step as it arrives. Each step folds into **Thinking details**
+when the model finishes that call. Models that return a single response show
+any available details after the call finishes.
+
+Each tool row shows its Settings icon, the tool name and its reason on one line. Expand
+it to read the full reason, input and any recorded outcome. Automatic follow-ups
+stay together. When the reply arrives, reopen **Worked for…** or **Work details**
+above it to see those steps. They stay with the chat. The input number opens the
+full processing history, including prompt diagnostics when recorded.
+
+**Thinking details** appears only when the provider returns separate reasoning text.
+The Mac keeps up to 64 recent excerpts of 8,000 characters each in memory for up to
+15 minutes. Restarting the app clears them. These excerpts never enter chat history
+sent to the model. See [Android chat access](docs/references/android.md#what-the-phone-can-access).
+
 Review a pending change inline or use **Details** for the full review. After a decision,
 open the input number to see the [event and resulting file change](docs/references/approvals.md#read-the-processing-history).
 The footer shows the selected project and model access. Task, Note and Schedule insert
 command prefixes into the draft. Shift+Enter adds a line.
 
-Each thread keeps its own history and preferred project. With a regular model enabled for chat,
+If settings interrupt the latest PA message, Proposer retries once with fresh
+context when the same model is still active and the request is safe to repeat.
+On desktop, **Continue** below a failed message sends the original text again
+in the same thread with the current model, project and permissions. This also
+works on older messages. Check any later work in the thread before continuing.
+Proposer skips retries for turns that may have run Bash or staged an action.
+
+Each thread keeps its own history and preferred project. At 40,000 characters of
+formatted chat history, Proposer starts shortening older exchanges in the background.
+It aims for about 34,000 characters and allows up to 48,000 while catching up.
+The system prompt and current request stay separate and intact.
+
+The PA sees excerpts from the beginning and end of longer messages. Proposer keeps
+the opening exchange in view and flags gaps if older exchanges have to be skipped.
+Scroll up for the originals and repeat any critical detail the PA may be missing.
+
+With a regular model enabled for chat,
 the PA uses Proposer’s function calls and workspace permissions. It can inspect files,
-propose one action at a time and answer with `reply`. Model writes still require approval.
+propose one action at a time and answer with `reply`. PA and Proposer share the same [workspace permissions](docs/references/approvals.md#workspace-tools).
 Without a model, local commands work:
 
 | Message                                                   | Result                                                    |
@@ -76,6 +171,7 @@ Without a model, local commands work:
 | `read @memory MEMORY.md`, `read <project> PROJECT.md`     | Read a managed text file, including nested paths          |
 | `task Pack a charger`, `done Pack a charger`              | Add a task or complete one unambiguous open task          |
 | `note Hotel has a lift`, `remember I prefer a quiet room` | Append a project note or personal memory proposal         |
+| `watch #42 Review new deadlines`                            | Propose a schedule for edits to the file from Input #42   |
 | `schedule 09:00 Check invoices`                           | Propose a daily schedule for the thread's project         |
 
 ### Search earlier inputs
@@ -85,6 +181,13 @@ job the instruction “Look for football matches and report their dates.” The 
 Proposer, scheduled jobs and Dreamer can search retained mail, watched file changes
 and calendar updates. Search works locally on keywords. Include likely terms such
 as the airline or team name if a broad search misses something.
+
+You can also give the PA an input number, a watched file hash or an exact path.
+For example, ask “What changed in Input #42?” or “When notes/travel.md changes,
+check for new booking deadlines.” The PA can match a full path or a path relative
+to the watched folder against retained inputs. A path you type into chat is visible
+to the chat model. Use an input number to keep the name private. If the file has
+only been baselined, use the watcher's backfill to capture an input first.
 
 For “Who sent me the email about ordering fish?”, the PA can search for “ordering fish”
 and request the captured sender of a matching email. Open **Review disclosure** and
@@ -108,7 +211,7 @@ so two attempts can take up to twice the configured time.
 
 Enable a regular model with OpenAI-compatible function calling under **Settings → Models**. It automatically runs separate
 reader, proposer and PA chats. PA workspace and tools are on, including access to
-memory and listed project documents. PA model writes still require approval.
+memory and listed project documents. Workspace file changes default to **Ask for all**.
 Without a regular model, inputs use the local keyword reader and PA commands stay local.
 
 **Choose a provider you trust with raw inputs.** The reader gets watched text and diffs
@@ -122,7 +225,7 @@ Set the [maximum proposals per input](docs/references/approvals.md#proposal-limi
 in **Settings → Proposer → General**. The assistant chooses the tools for each input.
 
 For an order email, the proposer can suggest saving the reference and delivery date
-and draft a reply if the sender needs an answer. Review each separately in Approvals.
+and draft a reply if the sender needs an answer. Review each separately in Inbox → Approvals.
 Approving an email sends it through the configured SMTP connection. Approving the
 memory note only saves the note. Routine confirmations may need no action.
 
@@ -182,9 +285,66 @@ You can also ask the PA, for example “Schedule a review of my invoices every M
 London time through June 2027, starting a new chat each time.” Review the proposed schedule
 before approving it. Use **Edit** on the saved schedule to change, pause or remove it.
 
+For an event trigger, choose **Run on → File change** and enter a captured file's
+input number from **Inputs**. Choose the watcher's project if it has one. The
+schedule follows that path within that watcher, even after the original input
+expires. It runs alongside normal input review on future captured text changes,
+including recreation at the same path. It skips deletions, identical rewrites,
+backfills and suppressed bursts. After a rename or watcher configuration change,
+select a fresh input. Check the run history under **Scheduled**. The reader and
+output approvals still apply. Without a regular model, short single-line
+instructions follow the usual scheduled task fallback.
+
+Ordinary replies stay in the schedule chat. Approving a schedule grants no publishing
+permission. With a regular model enabled, choose one output in the job instructions.
+
+- **notify.user** posts to **Inbox**. Try “Summarise open tasks due today and send the
+  briefing to my Inbox.” The badge counts pending decisions and unread messages.
+  **Mark as read** keeps the message. **Dismiss** removes a read or unread notification
+  from Inbox across devices. The run remains in Inputs until the event expires.
+  **View source chat** opens the run.
+- **notify.draw** replaces this schedule’s **Overview** tile. Try “Every morning, show
+  a 2 × 1 briefing on Overview until noon London time today. Add Today and Tomorrow
+  tabs with the tasks due on each day.” Each new tile requires a future expiry and a
+  size of 1–2 columns by 1–3 rows. **Dismiss** hides it until the next published update.
+  Older tiles without an expiry stay until dismissed, replaced or removed by event retention.
+
+Both tools default to **Ask** under **Settings → Proposer → Outputs**. Review the exact
+output in **Inbox → Approvals**. Set either tool to **Allow** for automatic publishing
+by Proposer, scheduled runs, follow-ups and Dreamer or **Off** to disable it. PA model
+writes and historical reviews still require approval. Each scheduled run can propose one output. Published
+items expire with their events and are visible to [paired devices with workspace access](docs/references/android.md#browse-the-workspace).
+
+**Settings → Prompts → Proposer tools** shows the shared catalog,
+including disabled tools and their model names. For example,
+`notify.draw` appears as `notify_draw` in a model call. In **Settings → Proposer →
+Outputs**, each permission lists which agents can use it. Readers have no output access.
+A turn’s **Available tools** shows what was actually offered given its project,
+connections, inputs and remaining budget. A reader question needs an input or search match.
+A new tile replaces the previous one for that schedule, PA thread, Dreamer job or input.
+
+For interactive widgets, **Run JavaScript to build widget views** is a separate
+permission under **Settings → Proposer → Outputs**. It defaults to **Ask**. Both
+permissions must allow automatic publication for a scripted widget to appear
+unattended. Text, bars and formatted HTML still work with JavaScript off.
+
+Review the dimensions, expiry, markup and any script before approving. The Mac
+verifies all views before publishing. A failed update leaves the previous tile in
+place. Expiry removes the tile from Overview, while the run stays in history.
+See the [widget contract and verification limits](docs/dev/invariants.md#overview-widgets).
+
 After a run, open **View Schedule chat** or **Settings → Dreamer → See last chat** to inspect calls, respond
 to requests and send follow-ups. A regular model gets Proposer’s enabled actions and workspace
 tools without input-reader questions. The model receives up to six recent turns. Each Dreamer run starts a new chat. All jobs in that run share it. Schedules keep separate histories by saved configuration.
+You can reopen an earlier run from Inputs and send a new command even after editing, pausing
+or deleting its schedule. The chat retains the original instructions and project. New work uses
+current permissions. A changed schedule invalidates earlier proposals. Continuing a chat leaves
+the schedule paused or deleted if it was already inactive.
+
+Start a PA message or agent follow-up with `/finish` to allow twice the configured model turns
+(64 by default). Direct requests like “Please finish the report” and “Keep going until done”
+also get this extension. Tool limits and approval requirements still apply.
+
 Without a model, a schedule proposes a task under the task policy for single-line instructions
 up to 200 characters. Longer instructions need a model.
 

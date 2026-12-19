@@ -1,3 +1,39 @@
+import { createHmac, createHash } from 'node:crypto'
+
+export function fileIdentity(bus, watcher, key) {
+  return createHmac('sha256', bus.one('SELECT key FROM secrets').key)
+    .update(JSON.stringify(['watcher', watcher, key]))
+    .digest('hex')
+}
+
+export function currentWatcher(files, job) {
+  if (job.repeat !== 'file') return true
+  return files
+    .connections()
+    .some(
+      (c) =>
+        c.type === 'watcher' &&
+        c.enabled &&
+        (!c.project || c.project === job.target) &&
+        createHash('sha256').update(JSON.stringify(c)).digest('hex') === job.watchRevision
+    )
+}
+
+// Resolve only retained watcher captures. Never accept a path or identity from inference.
+export function bindFile(app, inputId, target) {
+  if (!Number.isSafeInteger(inputId) || inputId < 1) return
+  const row = app.bus.one(
+    `SELECT metadata, raw FROM events JOIN quarantine ON event=id
+    WHERE id=? AND topic='file.changed'`,
+    inputId
+  )
+  if (!row) return
+  const { connection, revision } = JSON.parse(row.metadata)
+  const { key } = JSON.parse(row.raw)
+  if (!key || !currentWatcher(app.files, { repeat: 'file', target, watchRevision: revision })) return
+  return { watchRevision: revision, fileHash: fileIdentity(app.bus, connection, key) }
+}
+
 export const scheduleFields = [
   'title',
   'time',
@@ -7,7 +43,10 @@ export const scheduleFields = [
   'date',
   'endDate',
   'timeZone',
-  'newChat'
+  'newChat',
+  'inputId',
+  'watchRevision',
+  'fileHash'
 ]
 const validDate = (value) =>
   typeof value === 'string' &&
@@ -28,8 +67,31 @@ function clock(timeZone) {
 function fields(input) {
   return Object.fromEntries(scheduleFields.filter((k) => Object.hasOwn(input, k)).map((k) => [k, input[k]]))
 }
+function validInstructions(job) {
+  return (
+    typeof job.title === 'string' &&
+    job.title.length <= 4000 &&
+    !job.title.includes('\0') &&
+    !!job.title.trim() &&
+    (job.newChat === undefined || typeof job.newChat === 'boolean') &&
+    typeof job.target === 'string' &&
+    (job.target === '@memory' || /^[a-z0-9][a-z0-9-]{0,55}$/.test(job.target))
+  )
+}
 export function validTask(job) {
-  const { repeat = 'weekly', date, endDate, timeZone, newChat = false } = job
+  const { repeat = 'weekly', date, endDate, timeZone } = job
+  if (repeat === 'file') {
+    return (
+      Number.isSafeInteger(job.inputId) &&
+      job.inputId > 0 &&
+      ['time', 'days', 'date', 'endDate', 'timeZone'].every((k) => !Object.hasOwn(job, k)) &&
+      ['watchRevision', 'fileHash'].every(
+        (k) => typeof job[k] === 'string' && /^[a-f0-9]{64}$/.test(job[k])
+      ) &&
+      validInstructions(job)
+    )
+  }
+  if (['inputId', 'watchRevision', 'fileHash'].some((k) => Object.hasOwn(job, k))) return false
   if (timeZone !== undefined) {
     if (typeof timeZone !== 'string' || timeZone.length > 100) return false
     try {
@@ -40,13 +102,9 @@ export function validTask(job) {
   }
   return (
     ['once', 'daily', 'weekly', 'monthly', 'yearly'].includes(repeat) &&
-    typeof newChat === 'boolean' &&
+    validInstructions(job) &&
     (date === undefined ? ['daily', 'weekly'].includes(repeat) : validDate(date)) &&
     (endDate === undefined || (repeat !== 'once' && validDate(endDate) && (!date || endDate >= date))) &&
-    typeof job.title === 'string' &&
-    job.title.length <= 4000 &&
-    !job.title.includes('\0') &&
-    !!job.title.trim() &&
     typeof job.time === 'string' &&
     /^([01]\d|2[0-3]):[0-5]\d$/.test(job.time) &&
     (job.days === undefined
@@ -54,9 +112,7 @@ export function validTask(job) {
       : Array.isArray(job.days) &&
         job.days.length > 0 &&
         job.days.length <= 7 &&
-        job.days.every((day) => Number.isInteger(day) && day >= 0 && day <= 6)) &&
-    typeof job.target === 'string' &&
-    (job.target === '@memory' || /^[a-z0-9][a-z0-9-]{0,55}$/.test(job.target))
+        job.days.every((day) => Number.isInteger(day) && day >= 0 && day <= 6))
   )
 }
 export function taskJobs(files) {
@@ -84,6 +140,17 @@ export function editJob(app, input, newId) {
   if (remove && id) rows.splice(index, 1)
   else {
     const job = { id: id || newId, ...fields(input), enabled }
+    if (job.repeat === 'file') {
+      const old = rows[index]
+      if (old?.repeat === 'file' && old.inputId === job.inputId && old.target === target) {
+        job.fileHash = old.fileHash
+        job.watchRevision = old.watchRevision
+      } else {
+        const binding = bindFile(app, job.inputId, target)
+        if (!binding) throw Error('Choose a captured file input from an enabled watcher in this project.')
+        Object.assign(job, binding)
+      }
+    }
     if (
       !validTask(job) ||
       typeof enabled !== 'boolean' ||
@@ -97,7 +164,7 @@ export function editJob(app, input, newId) {
 export function dueTasks(app, now) {
   let changed = false
   for (const job of taskJobs(app.files)) {
-    if (!job.enabled) continue
+    if (!job.enabled || job.repeat === 'file') continue
     const parts = Object.fromEntries(
       clock(job.timeZone)
         .formatToParts(now)

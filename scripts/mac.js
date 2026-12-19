@@ -33,8 +33,10 @@ renameSync(resources + '/default_app.asar', stage + '/default_app.asar')
 run('plutil', '-remove', 'ElectronAsarIntegrity', plist)
 const dir = resources + '/app'
 mkdirSync(dir + '/desktop', { recursive: true })
-for (const f of ['style.css', 'index.html', 'bundle.js', 'main.js', 'preload.cjs'])
+for (const f of ['style.css', 'index.html', 'bundle.js', 'main.js', 'phone.js', 'preload.cjs'])
   cpSync('desktop/' + f, dir + '/desktop/' + f)
+cpSync('transport/target/debug/proposer-link', contents + '/MacOS/proposer-link')
+run('codesign', '--force', '--sign', '-', contents + '/MacOS/proposer-link')
 cpSync('src', dir + '/src', { recursive: true })
 const lock = JSON.parse(readFileSync('package-lock.json'))
 for (const [path, info] of Object.entries(lock.packages)) {

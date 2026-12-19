@@ -1,0 +1,15 @@
+[package]
+name = "proposer-link"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib","rlib"]
+
+[dependencies]
+iroh = "1.7"
+tokio = { version="1",features=["full"] }
+anyhow = "1"
+hex = "0.4"
+[target.'cfg(target_os="android")'.dependencies]
+jni = "0.21"

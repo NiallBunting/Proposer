@@ -210,7 +210,19 @@ export async function inspectWorkspace(app, home, projects, name, args, approved
   if (host) {
     const target = app.files.hostPath(path || '.', project)
     if (name === 'bash') return runShell(target, command)
-    if (name === 'ls') return readdirSync(target).slice(0, 100).join('\n').slice(0, limit)
+    if (name === 'ls') {
+      const stat = lstatSync(target, { throwIfNoEntry: false })
+      if (stat?.isFile()) return basename(target) + '  ' + stat.size
+      if (!stat?.isDirectory()) fail()
+      return readdirSync(target)
+        .slice(0, 100)
+        .map((child) => {
+          const entry = lstatSync(join(target, child), { throwIfNoEntry: false })
+          return entry?.isDirectory() ? child + '/' : entry?.isFile() ? child + '  ' + entry.size : child
+        })
+        .join('\n')
+        .slice(0, limit)
+    }
     if (name === 'read') return app.files.readPlan({ file: target, sandbox: false }).slice(0, limit)
   }
   const grants = app.extraFiles()
@@ -221,28 +233,37 @@ export async function inspectWorkspace(app, home, projects, name, args, approved
       ? extraNames(grants).map((file, i) => ({ file, read: () => extraText(grants[i], home) }))
       : inventory
           .filter((e) => e.editable)
-          .map(({ file }) => ({ file, read: () => app.files.read(file, project) }))
+          .map(({ file, size }) => ({ file, size, read: () => app.files.read(file, project) }))
   if (name === 'read') {
     const entry = entries.find((e) => e.file === path)
     if (!entry) fail()
     return entry.read().slice(0, limit)
+  }
+  // A file path asked of ls shows that file's size instead of an empty listing.
+  if (name === 'ls' && path !== '.') {
+    const self = entries.find((e) => e.file === path)
+    if (self) return self.size === undefined ? path : path + '  ' + self.size
   }
   if (name === 'bash') {
     if (entries.length > 500) fail()
     return bash(entries, command)
   }
   const result = []
+  const seen = new Set()
   let size = 0
   const listing = name === 'ls' || name === 'find'
   const candidates = listing
     ? entries.concat(inventory.filter((e) => e.folder).map((e) => ({ file: e.file + '/' })))
     : entries
-  for (const { file, read } of candidates.slice(0, 500)) {
+  for (const { file, size: fileSize, read } of candidates.slice(0, 500)) {
     if (name === 'ls') {
       const prefix = path === '.' ? '' : path + '/'
       if (file !== prefix && file.startsWith(prefix)) {
         const child = file.slice(prefix.length).match(/^[^/]+\/?/)[0]
-        if (!result.includes(child)) result.push(child)
+        if (!seen.has(child)) {
+          seen.add(child)
+          result.push(child.endsWith('/') || fileSize === undefined ? child : child + '  ' + fileSize)
+        }
       }
     } else if (name === 'find') {
       if (file.toLowerCase().includes(query.toLowerCase())) result.push(file)

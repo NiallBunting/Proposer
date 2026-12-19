@@ -7,6 +7,7 @@ export class Bus {
     this.db.exec(`
       PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS checkpoints(job TEXT PRIMARY KEY,last INTEGER);
+      CREATE TABLE IF NOT EXISTS chat_windows(thread TEXT PRIMARY KEY, through_id INTEGER, skipped_id INTEGER);
       CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,title TEXT,project TEXT,archived INTEGER DEFAULT 0);
       INSERT OR IGNORE INTO threads(id,title,project) VALUES('main','General','');
       CREATE TABLE IF NOT EXISTS secrets(key BLOB);
@@ -178,7 +179,7 @@ export function approvalRows(bus, eventId, exceptToken = null) {
   return {
     operations: bus.all(
       `${tree}
-       SELECT json_extract(plan,'$.call.tool') AS tool FROM operations
+       SELECT token,event,actor,state,json_extract(plan,'$.call.tool') AS tool FROM operations
        WHERE event IN (SELECT id FROM tree)
        AND (? IS NULL OR token<>?)
        AND (
@@ -201,4 +202,25 @@ export function approvalRows(bus, eventId, exceptToken = null) {
 export function pendingApproval(bus, eventId, exceptToken = null) {
   const { operations, heldAnswers } = approvalRows(bus, eventId, exceptToken)
   return operations.length > 0 || heldAnswers > 0
+}
+
+// Capture the exact pending token before the model runs. Never give it to the model.
+// PA messages are independent inputs, so only offer an unambiguous thread-local draft.
+export function revisionTarget(bus, id) {
+  const event = bus.one('SELECT topic,metadata FROM events WHERE id=?', id)
+  const chat = event.topic === 'chat.received'
+  const rows = chat
+    ? bus.all(
+        `SELECT o.token,o.event,o.actor,o.state,json_extract(plan,'$.call.tool') AS tool
+    FROM operations o JOIN events e ON e.id=o.event
+    WHERE e.topic='chat.received' AND e.id<? AND coalesce(json_extract(e.metadata,'$.thread'),'main')=?
+    AND o.state='pending' AND json_extract(o.plan,'$.policy')='ask' LIMIT 2`,
+        id,
+        JSON.parse(event.metadata).thread ?? 'main'
+      )
+    : approvalRows(bus, id).operations
+  if (rows.length !== 1) return
+  const [row] = rows
+  if (row.state !== 'pending' || ![chat ? 'pa' : 'proposer', 'external'].includes(row.actor)) return
+  return row
 }

@@ -17,6 +17,7 @@ export function settings(config, projects, connections = []) {
     modelTimeoutMinutes: defaultModelTimeoutMinutes,
     proposalLimit: 2,
     toolBudget: 32,
+    calendarHorizonDays: 90,
     eventDays: 0,
     conversationDays: 0,
     email: true,
@@ -62,6 +63,7 @@ export function settings(config, projects, connections = []) {
       (['eventDays', 'conversationDays'].includes(name) &&
         (!Number.isInteger(value) || value < 0 || value > 3650)) ||
       (name === 'modelTimeoutMinutes' && (!Number.isInteger(value) || value < 1 || value > 1440)) ||
+      (name === 'calendarHorizonDays' && (!Number.isInteger(value) || value < 0 || value > 3650)) ||
       (['dreamMemoryLimit', 'dreamUserLimit'].includes(name) &&
         (!Number.isInteger(value) || value < 1 || value > 65536))
     )
@@ -73,8 +75,22 @@ export function settings(config, projects, connections = []) {
     if (![true, false, 'off', 'ask', 'allow'].includes(value)) throw Error('Invalid setting ' + key)
     values[key] = typeof value === 'boolean' ? (value ? 'allow' : 'off') : value
   }
+  values.widgetScript = config.widgetScript ?? 'ask'
+  if (!['ask', 'allow', 'off'].includes(values.widgetScript)) throw Error('Invalid widget script permission')
   for (const key of Object.keys(tools)) values[key] = mode(config, key)
   return values
+}
+
+// Tool modes are checked for each call. Keep context and disclosure settings
+// stable across a model request, including sandbox and reader access.
+const liveModes = new Set([
+  ...Object.keys(tools),
+  ...Object.values(inspections).map(({ key }) => key),
+  'widgetScript',
+  'modelTimeoutMinutes'
+])
+export function turnContext(options) {
+  return Object.fromEntries(Object.entries(options).filter(([key]) => !liveModes.has(key)))
 }
 
 export function attached(options, actor, target) {

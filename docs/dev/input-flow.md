@@ -34,7 +34,16 @@ Use the [isolated CLI exercise](testing.md#isolated-cli-exercise) to trace
 [Live connections](../../src/live.js) use [host adapters](../../src/connectors.js)
 and per-source cursors. A new connection baselines existing items. Calendar
 connections are either CalDAV collections or read-only iCal feed links; feeds
-carry no credentials, are polled with a plain GET and never create events. For a routing
+carry no credentials, are polled with a plain GET and never create events.
+Calendar polls also report items whose validated start lies ahead. Live pulls
+each of them in once as an ordinary reviewed input under the stable origin
+`calendar/upcoming/<connection>/<key>`, so repeat polls, a rebaselined cursor and
+retries do not duplicate it; one check pulls at most 25 and later checks continue.
+The shared `calendarHorizonDays` setting bounds the window in days (0 disables the
+pull while change detection continues).
+A delta record for a key pulled the same check is dropped instead of reviewed
+twice. Expiry deletes events, so an expired upcoming item can be pulled in again
+by a later check. For a routing
 problem, check the source pin, then the validated hint and owner description against
 project files, then the fallback project. Inspect the recorded reason in Inputs.
 
@@ -51,10 +60,17 @@ The watcher compares hashed relative paths and revisions. [Capture](../../src/fi
 checks the opened file against the inspected device, inode, size, modification time and
 link count. The host processes files individually, commits the new file_baseline rows,
 quarantine records and cursor together, and supplies the captured diff and text to
-the reader. The proposer instead receives the hashed relative-path key in its input
-line and context, so it can tell when inputs concern the same file without seeing the
-path. A watcher's **Trust file names** setting replaces the key with the real relative
-path for that connection's reviews; it is off by default. A rewrite whose captured text equals the baseline publishes nothing, so inode
+the reader. Proposer receives an HMAC of the watcher ID and relative-path digest,
+keyed with the journal secret. The same file has a stable identity within one watcher.
+**Trust file names** replaces this label with the relative path in the input.
+
+For eligible [watched edits](../references/approvals.md#view-proposer-chat), the host
+offers the current HMAC in the tool schema even when file names are trusted.
+Single calls and batches resolve it against the captured path and current watcher
+before ordinary workspace validation. The approval and version bind the resolved file.
+The cursor digest and baseline remain unchanged.
+
+A rewrite whose captured text equals the baseline publishes nothing, so inode
 and mtime jitter cannot kick off the same change twice. A removal uses the previous snapshot. Comparisons have a work limit.
 Older cursors seed unchanged files silently. Missing history is labelled in the owner view.
 See [watched files](../../README.md#watched-files) for size, storage and cleanup.
@@ -265,6 +281,19 @@ so a resumed interview keeps its budget. Source availability, revision and
 project scope are checked again before a reader gets the original. A project
 filter admits unassigned sources and sources assigned to that project.
 
+An exact `Input #42` query resolves an earlier event. A watcher HMAC or
+`file:<path>` selects the newest retained event per matching identity. The host
+compares exact paths only against captured records, without opening a supplied
+path. File matches include a keyed identity and change kind. A match describes
+a snapshot and cannot establish that a file currently exists.
+
+A model can propose a [file schedule](../../README.md#scheduled-and-dreamer)
+using its current file input ID or an earlier file match. The host resolves the
+identity and watcher revision again at execution. Live ingestion publishes
+one `task.due` per matching job and input in the cursor transaction. The run
+uses one search slot to resolve the triggering input for guarded questions.
+No raw text is copied into the job or run.
+
 The PA and other workers use the same native function calls,
 [schemas](../../src/prompts.js) and [reader validation](../../src/agents.js).
 Only a returned integer `inputId` can select an earlier input. Omit it only
@@ -280,3 +309,23 @@ event removes the reference. Pending text, a declined answer or a raw snippet
 never becomes a search result. The reader still
 receives the source under the configured reader policy. Match membership can
 reveal whether a term occurs, so IDs are evidence and are not anonymous.
+
+## Prompt reuse during tool calls
+
+Chat, Proposer and Dreamer keep a per-run message prefix in memory. Checked reader
+answers and workspace inspections become tool messages. Each update lists newly
+added searches and actions under `added`. The latest `current` replaces earlier
+budgets and pending approval counts. Corrections apply to one attempt only.
+For workspace write, edit and removal proposals, the host records the failed
+argument rule in the input trace and sends it to the model on the next turn
+if budget remains. Guidance omits rejected values. A corrected proposal
+still goes through normal policy and approval checks.
+Resuming after a pause reconstructs the prompt from approved state. Changes to
+the system prompt, documents or previous results also rebuild the prefix.
+The host still computes the offered tools and validates each call every turn.
+
+A provider can reuse matching input tokens. Changing tool schemas can reduce
+reuse even with identical messages. In the event trace, `modelUsage` records
+the request number, cached input tokens and total input tokens when available.
+Zero is a reported miss. Missing counts mean unknown. Compare cached / total
+on follow-up requests, excluding providers that omit cache statistics.

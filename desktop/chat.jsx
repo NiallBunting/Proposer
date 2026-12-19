@@ -1,9 +1,14 @@
+import { toolIcons } from './tool-icons.js'
 import { activeModels } from '../src/models.js'
-import { createPortal } from 'react-dom'
-import React, { useEffect, useState, useRef } from 'react'
+import React, { useEffect, useState, useRef, useMemo, useSyncExternalStore } from 'react'
 import {
+  X,
+  ChevronRight,
   Plus,
   MessageSquare,
+  Ellipsis,
+  ArrowLeft,
+  ArchiveRestore,
   Archive,
   Pencil,
   ArrowUp,
@@ -13,17 +18,89 @@ import {
   Check,
   ShieldCheck,
   Bot,
-  Clock3,
+  RotateCw,
   ArrowUpRight
 } from 'lucide-react'
 
-import Timeline from './timeline.jsx'
+import { chatTurns, waitingSteers } from '../src/chat-work.js'
+import { took, speeds, Disclosure, Transcript, ReviewStatus } from './timeline.jsx'
+
+function ToolRow({ tool, group, reason, result, input }) {
+  const Icon = toolIcons[group] || toolIcons.proposer
+  return (
+    <details className="workTool">
+      <summary title={reason}>
+        <Icon size={15} />
+        <strong>{tool}</strong>
+        <span>{reason || result}</span>
+        <ChevronRight size={14} />
+      </summary>
+      {reason && <div>{reason}</div>}
+      <pre>{input}</pre>
+      {result && <div>{result}</div>}
+    </details>
+  )
+}
+
+function Work({ turn, open, thinking, extra, children }) {
+  return (
+    <details className="chatWork" open={turn.active}>
+      <summary>{turn.label}</summary>
+      <div className="workLog">
+        {children}
+        {turn.items.map((item, i) => {
+          if (item.status) return <div key={i}>Action · {item.status}</div>
+          if (item.point)
+            return (
+              <div className="workPoint" key={i}>
+                {item.point}
+              </div>
+            )
+          if (item.detail)
+            return (
+              <details key={item.key} open={item.streaming}>
+                <summary>{item.streaming ? 'Thinking…' : 'Thinking details'}</summary>
+                <div className="workDetail">{item.streaming ? thinking || item.detail : item.detail}</div>
+              </details>
+            )
+          return <ToolRow key={i} {...item} />
+        })}
+        {/* Mounted straight from the thinking channel until the next snapshot
+            refresh carries the same item through workFor. */}
+        {extra && (
+          <details key={extra.key} open>
+            <summary>Thinking…</summary>
+            <div className="workDetail">{thinking || extra.detail}</div>
+          </details>
+        )}
+        {turn.events.map((e) => {
+          const stats = e.steps.find((s) => s.reply && s.ms !== undefined)
+          return (
+            <div key={e.id}>
+              {stats && (
+                <div className="thinkingBox">
+                  {[stats.model, took(stats.ms), speeds(stats)].filter(Boolean).join(' · ')}
+                </div>
+              )}
+              <button className="quiet outcome" onClick={() => open({ type: 'trace', id: e.id })}>
+                Input #{e.id} · View history <ArrowUpRight />
+              </button>
+            </div>
+          )
+        })}
+      </div>
+    </details>
+  )
+}
 
 export function Decision({ op, app }) {
   const [busy, set] = useState(false)
   async function decide(approve) {
     set(true)
-    await app.run('review', { token: op.token, approve })
+    await app.run('review', { token: op.token, approve }, (state) => {
+      if (state === 'closed') app.notify('Request already closed or replaced. Check the latest chat.')
+      if (state === 'blocked') app.notify('Settings changed. Send a new message to continue.')
+    })
     set(false)
   }
   return (
@@ -33,7 +110,11 @@ export function Decision({ op, app }) {
         {op.call.tool}
       </h2>
       <p>{op.destination || app.name(op.call.project) + ' / ' + op.file}</p>
-      <pre>{op.external || op.inspection ? JSON.stringify(op.call, null, 2) : op.after}</pre>
+      <pre>
+        {op.external || op.inspection || op.call.tool.startsWith('notify.')
+          ? JSON.stringify(op.call, null, 2)
+          : op.after}
+      </pre>
       <footer>
         <button onClick={() => app.open({ type: 'review', op })}>
           Details <ArrowUpRight />
@@ -59,34 +140,232 @@ export function Decision({ op, app }) {
   )
 }
 
-export default function Chat({ app, sidebar }) {
-  const { threads, events, projects, options, run, connections, pending, open } = app
-  const [opening, starting] = useState(false)
-  const [id, select] = useState(() => sessionStorage.getItem(app.storage) || 'main'),
-    [archive, show] = useState(false),
-    [editing, edit] = useState(false),
-    [drafts, setDrafts] = useState({}),
+export function selectedChat({ threads, storage, project, events }) {
+  if (typeof project === 'number') {
+    const source = events?.find((e) => e.id === project || e.commands.some((c) => c.id === project))
+    if (!source) return null
+    const name =
+      source.topic === 'task.due' ? 'Schedule' : source.topic === 'dream.run' ? 'Dreamer' : 'Proposer'
+    return { id: source.id, source, name, title: name + ' chat · #' + source.id }
+  }
+  if (project === 'archive') return null
+  const active = threads.filter((t) => !t.archived)
+  return (
+    threads.find((t) => t.id === project) ||
+    active.find((t) => t.id === sessionStorage.getItem(storage)) ||
+    active[0]
+  )
+}
+
+export function ChatNav({ app, Icon, opening, create }) {
+  const { page, go, threads, pending, events } = app
+  const active = page === 'Chat'
+  const current = active && selectedChat(app)
+  const thread = current?.id
+  const chats = threads.filter((t) => !t.archived)
+  if (current?.source) chats.unshift(current)
+  const menu = useRef(null)
+  const list = useRef(null)
+  useEffect(() => {
+    if (current?.source && list.current) list.current.scrollTop = 0
+  }, [thread])
+  const change = (id) => {
+    sessionStorage.setItem(app.storage, id)
+    go('Chat', id)
+  }
+  return (
+    <>
+      <div className={'chatLinks' + (active ? ' active' : '')}>
+        <button className="grow" onClick={() => go('Chat')}>
+          <Icon />
+          Chat
+        </button>
+        <button aria-label="New chat" title="New chat" disabled={opening} onClick={create}>
+          <Plus />
+        </button>
+        <button aria-label="Chat options" title="Chat options" popoverTarget="chatOptions">
+          <Ellipsis />
+        </button>
+        <div popover="auto" id="chatOptions" ref={menu}>
+          <button
+            onClick={() => {
+              menu.current.hidePopover()
+              go('Chat', 'archive')
+            }}
+          >
+            <Archive />
+            Archived chats
+          </button>
+        </div>
+      </div>
+      {active && chats.length > 0 && (
+        <div className="threadList">
+          <div className="threads" ref={list}>
+            {chats.map((t) => {
+              const count = pending.filter((p) =>
+                events.some(
+                  (e) =>
+                    e.id === p.event && e.topic === 'chat.received' && (e.metadata.thread || 'main') === t.id
+                )
+              ).length
+              return (
+                <button
+                  key={t.id}
+                  className={thread === t.id ? 'chosen' : ''}
+                  onClick={() => !t.source && change(t.id)}
+                >
+                  <MessageSquare />
+                  <span title={t.title}>{t.title}</span>
+                  {count > 0 && <b>{count}</b>}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+    </>
+  )
+}
+
+function useSourceMessages(app, source) {
+  const [trace, setTrace] = useState(null)
+  const id = source?.id
+  useEffect(() => {
+    if (!id) return
+    let current = true
+    app.run('trace', { id, chat: true }, (result) => {
+      if (current) setTrace(result)
+    })
+    return () => {
+      current = false
+    }
+  }, [id, app.events])
+  if (!id || trace?.event.id !== id) return []
+  return [...trace.earlier, trace]
+    .flatMap((t) => [t, ...t.commands])
+    .sort((a, b) => a.event.id - b.event.id)
+    .map((t) => {
+      const meta = JSON.parse(t.event.metadata)
+      return {
+        ...t.event,
+        trace: t,
+        steps: t.steps,
+        metadata: { text: meta.ownerCommand, job: meta.job?.title || meta.name },
+        work: { ...t.work, items: t.work.items.filter((i) => i.detail), active: t.event.state === 'agent' }
+      }
+    })
+}
+
+// Keep unsent text in this window only. An open editor never loses text
+// under the owner's cursor, even if they pause for more than an hour.
+const drafts = new Map()
+const draftKey = (storage, thread) => JSON.stringify([storage, thread])
+
+export function hasDraft(storage, thread) {
+  return drafts.has(draftKey(storage, thread))
+}
+
+function draftStore(key) {
+  const saved = drafts.get(key)
+  if (saved?.expires > Date.now()) return saved.store
+  if (saved) drafts.delete(key)
+  const listeners = new Set()
+  function fill(text) {
+    clearTimeout(drafts.get(key)?.timer)
+    if (text) {
+      const entry = { text, store, expires: Date.now() + 3600000 }
+      entry.timer = setTimeout(() => {
+        if (!listeners.size && drafts.get(key) === entry) drafts.delete(key)
+      }, 3600000)
+      drafts.set(key, entry)
+    } else drafts.delete(key)
+    for (const listener of listeners) listener()
+  }
+  const store = {
+    fill,
+    read: () => drafts.get(key)?.text || '',
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+        const entry = drafts.get(key)
+        if (!listeners.size && entry?.store === store && entry.expires <= Date.now()) drafts.delete(key)
+      }
+    }
+  }
+  return store
+}
+
+export default function Chat({ app, opening }) {
+  const { threads, events, projects, options, run, connections, pending, open, go } = app
+  const [editing, edit] = useState(false),
     [working, wait] = useState(null)
   const box = useRef(null)
-  const chats = threads.filter((t) => !!t.archived === archive)
-  const current = chats.find((t) => t.id === id) || chats[0]
+  const follow = useRef(true)
+  const current = selectedChat(app)
   const thread = current?.id
-  const messages = events
-    .filter((e) => e.topic === 'chat.received' && (e.metadata.thread || 'main') === thread)
-    .reverse()
+  const archive = !!current?.archived
+  const source = current?.source
+  const linked = useSourceMessages(app, source)
+  const history = source
+    ? linked
+    : events.filter((e) => e.topic === 'chat.received' && (e.metadata.thread || 'main') === thread).reverse()
+  const queued = history.filter((e) => e.state === 'after_yield')
+  const messages = history.filter((e) => !queued.includes(e))
+  const running = messages.find((e) => e.work.steerable) || messages.find((e) => e.work.active)
+  const busy = !!running || queued.length > 0
   const model = activeModels(connections).chat
-  const draft = drafts[thread] || ''
-  const fill = (text) => setDrafts((v) => ({ ...v, [thread]: text }))
-  const change = (next) => {
-    sessionStorage.setItem(app.storage, next || 'main')
-    select(next)
-    edit(false)
-  }
-  const update = (values) =>
-    run('thread', { ...current, archived: !!current.archived, ...values }, () => edit(false))
+  const enabled = source ? !!model : options.chat
+  const steering = waitingSteers(running)
+  const turns = chatTurns(messages)
+  const latest = turns.find((t) => t.events.includes(running)) || turns.at(-1)
+  const [partial, updatePartial] = useState(null)
+  // Streaming text rides its own channel and never waits for a full workspace
+  // snapshot. The snapshot mounts the same item on later refreshes.
   useEffect(() => {
-    if (box.current) box.current.scrollTop = box.current.scrollHeight
-  }, [thread, messages.length, working])
+    updatePartial(null)
+    return window.owner.onThinking((key, text) => updatePartial({ key, text }))
+  }, [thread])
+  const live = latest?.items.find((item) => item.streaming)
+  const streamEvent = partial && messages.find((e) => e.id === Number(partial.key.split('/')[0]))
+  const extra =
+    !live && streamEvent?.work.active && !streamEvent.work.items.some((i) => i.key === partial.key)
+      ? { key: partial.key, detail: partial.text }
+      : null
+  const thinking = live
+    ? partial?.key === live.key && partial.text.length > live.detail.length
+      ? partial.text
+      : live?.detail
+    : extra?.detail
+  const key = draftKey(app.storage, thread)
+  const store = useMemo(() => draftStore(key), [key])
+  const draft = useSyncExternalStore(store.subscribe, store.read)
+  const fill = store.fill
+  const update = (values) =>
+    run('thread', { ...current, archived: archive, ...values }, () => {
+      edit(false)
+      if (values.archived === true) go('Chat')
+      if (values.archived === false) {
+        sessionStorage.setItem(app.storage, thread)
+        go('Chat', thread)
+      }
+    })
+  useEffect(() => {
+    edit(false)
+    follow.current = true
+  }, [thread])
+  useEffect(() => {
+    if (box.current && follow.current) box.current.scrollTop = box.current.scrollHeight
+  }, [
+    thread,
+    messages.length,
+    working,
+    latest?.active,
+    latest?.items.length,
+    latest?.events.at(-1)?.steps.length,
+    thinking,
+    queued.length
+  ])
   const count = messages.filter((e) => e.metadata.text).length
   const lastOwner = messages.findLast((e) => e.metadata.text)
   const usage = messages.flatMap((e) => e.steps).findLast((s) => s.in || s.out)
@@ -95,67 +374,68 @@ export default function Chat({ app, sidebar }) {
     fill(prefix + draft)
     input.current?.focus()
   }
-  async function send(text) {
-    if (!text.trim() || working || opening) return
-    wait({ thread, text, last: messages.at(-1)?.id ?? 0 })
-    await run('chat', { text, thread }, () => fill(''))
+  async function send(text, steer = false) {
+    if (!text.trim() || !enabled || working || opening) return
+    follow.current = true
+    wait({ thread })
+    const command = steer ? 'steer' : source ? 'proposerCommand' : 'chat'
+    const data = steer
+      ? { id: running.id, text }
+      : source
+        ? { id: source.id, text, afterYield: busy }
+        : { thread, text, afterYield: busy }
+    const sent = drafts.get(key)
+    await run(command, data, () => {
+      if (sent && drafts.get(key) === sent) fill('')
+    })
     wait(null)
+  }
+  if (app.project === 'archive') {
+    const archived = threads.filter((t) => t.archived)
+    return (
+      <article>
+        <div className="heading">
+          <div>
+            <h1>Archived chats</h1>
+            <p>
+              {options.conversationDays
+                ? `Chats are deleted after ${options.conversationDays} days of inactivity once all actions are resolved.`
+                : 'Automatic chat deletion is off.'}
+            </p>
+          </div>
+          <button className="secondary" onClick={() => go('Chat')}>
+            <ArrowLeft />
+            Back to chats
+          </button>
+        </div>
+        {archived.length ? (
+          <section className="panel archiveList">
+            {archived.map((t) => (
+              <button className="row" key={t.id} onClick={() => go('Chat', t.id)}>
+                <MessageSquare />
+                <strong>{t.title}</strong>
+              </button>
+            ))}
+          </section>
+        ) : (
+          <div className="empty">No archived chats.</div>
+        )}
+      </article>
+    )
   }
   return (
     <>
-      {sidebar &&
-        createPortal(
-          <div className="threadList">
-            <button
-              disabled={opening}
-              onClick={async () => {
-                starting(true)
-                await run('thread', { title: 'New chat' }, (newId) => {
-                  show(false)
-                  change(newId)
-                })
-                starting(false)
-              }}
-            >
-              <Plus />
-              New chat
-            </button>
-            <div className="threads">
-              {chats.map((t) => {
-                const count = pending.filter((p) =>
-                  events.some(
-                    (e) =>
-                      e.id === p.event &&
-                      e.topic === 'chat.received' &&
-                      (e.metadata.thread || 'main') === t.id
-                  )
-                ).length
-                return (
-                  <button key={t.id} className={thread === t.id ? 'chosen' : ''} onClick={() => change(t.id)}>
-                    <MessageSquare />
-                    <span>{t.title}</span>
-                    {count > 0 && <b>{count}</b>}
-                  </button>
-                )
-              })}
-            </div>
-            <button
-              onClick={() => {
-                show(!archive)
-                change(null)
-              }}
-            >
-              <Archive />
-              {archive ? 'Active chats' : 'Archived chats'}
-            </button>
-          </div>,
-          sidebar
-        )}
       {!thread ? (
-        <div className="empty">No {archive ? 'archived' : 'active'} chats.</div>
+        <div className="empty">No active chats. Select + beside Chat to start one.</div>
       ) : (
         <section className="conversation">
           <header>
+            {archive && (
+              <button onClick={() => go('Chat', 'archive')}>
+                <ArrowLeft />
+                Archived chats
+              </button>
+            )}
             <div className="grow">
               {editing ? (
                 <form
@@ -182,19 +462,36 @@ export default function Chat({ app, sidebar }) {
                 {usage.in ?? '–'} in · {usage.out ?? '–'} out
               </span>
             )}
-            <button title="Rename chat" aria-label="Rename chat" onClick={() => edit(!editing)}>
-              <Pencil />
-            </button>
-            <button
-              aria-label={archive ? 'Restore chat' : 'Archive chat'}
-              title={archive ? 'Restore chat' : 'Archive chat'}
-              onClick={() => update({ archived: !archive })}
-            >
-              <Archive />
-            </button>
+            {!source && (
+              <>
+                {' '}
+                <button title="Rename chat" aria-label="Rename chat" onClick={() => edit(!editing)}>
+                  <Pencil />
+                </button>
+                <button
+                  aria-label={archive ? 'Restore chat' : 'Archive chat'}
+                  title={archive ? 'Restore chat' : 'Archive chat'}
+                  onClick={() => update({ archived: !archive })}
+                >
+                  {archive ? <ArchiveRestore /> : <Archive />}
+                </button>
+              </>
+            )}
           </header>
-          <div ref={box} className="messages">
-            {!messages.length && !working && (
+          {source && (
+            <button className="sourceBar" onClick={() => open({ type: 'trace', id: source.id })}>
+              View input #{source.id} <ArrowUpRight />
+            </button>
+          )}
+          <div
+            ref={box}
+            className="messages"
+            onScroll={({ currentTarget }) => {
+              follow.current =
+                currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight < 48
+            }}
+          >
+            {!source && !messages.length && !working && (
               <div className="welcome">
                 <Bot />
                 <h2>What can I help with?</h2>
@@ -208,39 +505,140 @@ export default function Chat({ app, sidebar }) {
                 </footer>
               </div>
             )}
-            {messages.map((e) => {
-              const op = pending.find((o) => o.event === e.id)
+            {turns.map((turn) => {
+              const first = turn.events[0]
+              const e = turn.events.at(-1)
+              const reply =
+                e.steps.find((s) => s.actor === (source ? 'proposer' : 'pa') && s.reply)?.reply ||
+                (source &&
+                  !e.trace.operations.length &&
+                  e.steps.findLast((s) => s.decision === 'no_action_needed')?.reason)
+              const ops = pending.filter(
+                (o) =>
+                  o.event === e.id ||
+                  e.trace?.children.some((c) => c.topic === 'proposal.requested' && c.id === o.event)
+              )
               return (
-                <div key={e.id}>
-                  {e === lastOwner && messages[0] !== e && (
+                <div key={first.id}>
+                  {first === lastOwner && messages[0] !== first && (
                     <div className="turnDivider">Your last message</div>
                   )}
-                  {e.metadata.text && <div className="bubble me">{e.metadata.text}</div>}
-                  <Timeline trace={e} compact pending={!!op} />
-                  {op ? (
-                    <Decision op={op} app={app} />
-                  ) : (
-                    <button className="quiet outcome" onClick={() => open({ type: 'trace', id: e.id })}>
-                      {e.action === 'executed' ? <Check /> : <Clock3 />}
-                      Input #{e.id} ·{' '}
-                      {e.state === 'disclosure' ? 'Review disclosure' : e.action || 'View history'}{' '}
-                      <ArrowUpRight />
+                  {first.metadata.text && <div className="bubble me">{first.metadata.text}</div>}
+                  {source && !e.parent && e.metadata.job && (
+                    <div className="bubble me">
+                      {e.metadata.job}
+                      <small>
+                        {' '}
+                        #{e.id} · {e.created}
+                      </small>
+                    </div>
+                  )}
+                  {turn.events.flatMap((event) =>
+                    event.steps
+                      .filter((s) => s.actor === 'owner' && s.steer)
+                      .slice(0, event.work.pendingSteers ? -event.work.pendingSteers : undefined)
+                      .map((s, i) => (
+                        <div className="bubble me" key={event.id + '-' + i}>
+                          <small>Steering · </small>
+                          {s.steer}
+                        </div>
+                      ))
+                  )}
+                  <Work
+                    turn={turn}
+                    open={open}
+                    thinking={turn === latest ? thinking : null}
+                    extra={extra && turn.events.includes(streamEvent) ? extra : null}
+                  >
+                    {e.trace && (
+                      <div className="transcript">
+                        <Transcript
+                          trace={e.trace}
+                          app={app}
+                          name={current.name}
+                          fileKey={e.trace.fileKey}
+                          retry={() => run('retryReview', { id: e.id })}
+                        />
+                      </div>
+                    )}
+                  </Work>
+                  {e.trace && <ReviewStatus trace={e.trace} />}
+                  {e.trace?.disclosures.map((item) => (
+                    <Disclosure
+                      key={item.token}
+                      item={item}
+                      decide={(token, approve) => run('disclose', { id: e.id, token, approve })}
+                    />
+                  ))}
+                  {reply && <div className="bubble">{reply}</div>}
+                  {e.trace?.operations
+                    .filter((op) => op.state !== 'pending')
+                    .map((op) => (
+                      <div className="outcome" key={op.token}>
+                        {op.call.tool} · {op.state}
+                      </div>
+                    ))}
+                  {ops.length
+                    ? ops.map((op) => <Decision key={op.token} op={op} app={app} />)
+                    : !source &&
+                      !reply &&
+                      !turn.active && (
+                        <button className="quiet outcome" onClick={() => open({ type: 'trace', id: e.id })}>
+                          {e.state === 'disclosure' ? 'Review disclosure' : e.action || 'View history'}{' '}
+                          <ArrowUpRight />
+                        </button>
+                      )}
+                  {!archive && e.canRetryChat && (
+                    <button
+                      className="secondary"
+                      disabled={opening || !!working || !options.chat || !model}
+                      title={model ? 'Retry this message with current settings' : 'Enable a chat model first'}
+                      onClick={async () => {
+                        await run('retryChat', { id: e.id })
+                      }}
+                    >
+                      <RotateCw /> Continue
                     </button>
                   )}
                 </div>
               )
             })}
-            {working?.thread === thread && (
-              <>
-                {!messages.some((e) => e.id > working.last && e.metadata.text === working.text) && (
-                  <div className="bubble me">{working.text}</div>
-                )}
-                <p>Working…</p>
-              </>
-            )}
+            {working?.thread === thread && !busy && <p>Working…</p>}
           </div>
           {!archive && (
             <div className="composer">
+              {(steering.length > 0 || queued.length > 0) && (
+                <div className="chatQueue">
+                  {[
+                    ['Steering', steering],
+                    ['After yield', queued.map((e) => ({ id: e.id, text: e.metadata.text }))]
+                  ].map(
+                    ([label, rows]) =>
+                      rows.length > 0 && (
+                        <div key={label}>
+                          <strong>
+                            {label} · {rows.length}
+                          </strong>
+                          {rows.map(({ id, steerId, text }, i) => (
+                            <div className="waitingMessage" key={steerId || id}>
+                              <span>
+                                {i + 1}. {text}
+                              </span>
+                              <button
+                                type="button"
+                                title="Cancel message"
+                                aria-label={'Cancel ' + label + ' message ' + (i + 1)}
+                                onClick={() => run('cancelQueued', { id, steerId })}
+                              >
+                                <X size={14} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )
+                  )}
+                </div>
+              )}
               <form
                 className="writeBox"
                 onSubmit={(e) => {
@@ -252,60 +650,82 @@ export default function Chat({ app, sidebar }) {
                   ref={input}
                   aria-label="Message"
                   value={draft}
-                  disabled={opening || !options.chat || !!working}
+                  disabled={opening || !enabled}
                   onChange={(e) => fill(e.target.value)}
                   maxLength={8000}
                   placeholder={
-                    options.chat
-                      ? 'Message your PA…   Shift + Enter for a new line'
-                      : 'Chat disabled in Settings'
+                    source
+                      ? enabled
+                        ? 'Message ' + current.name + '…'
+                        : 'Enable a regular model in Settings'
+                      : options.chat
+                        ? 'Message your PA…   Shift + Enter for a new line'
+                        : 'Chat disabled in Settings'
                   }
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault()
-                      send(draft)
+                      send(draft, running?.work.steerable && (e.metaKey || e.ctrlKey))
                     }
                   }}
                 />
                 <footer>
-                  {options['schedules.create'] !== 'off' && (
-                    <button type="button" onClick={() => insert('schedule 09:00 ')}>
-                      <Zap /> Schedule
+                  {!source && (
+                    <>
+                      {options['schedules.create'] !== 'off' && (
+                        <button type="button" onClick={() => insert('schedule 09:00 ')}>
+                          <Zap /> Schedule
+                        </button>
+                      )}
+                      <button type="button" onClick={() => insert('task ')}>
+                        <Plus /> Task
+                      </button>
+                      <button type="button" onClick={() => insert('note ')}>
+                        <Plus /> Note
+                      </button>
+                    </>
+                  )}
+                  <span className="spacer" />
+                  {running?.work.steerable && (
+                    <button
+                      type="button"
+                      title="Revise this turn before its next call (⌘/Ctrl + Enter)"
+                      disabled={!draft.trim() || !!working || !enabled}
+                      onClick={() => send(draft, true)}
+                    >
+                      Steer
                     </button>
                   )}
-                  <button type="button" onClick={() => insert('task ')}>
-                    <Plus /> Task
-                  </button>
-                  <button type="button" onClick={() => insert('note ')}>
-                    <Plus /> Note
-                  </button>
-                  <span className="spacer" />
                   <button
                     className="send"
-                    aria-label="Send"
-                    title="Send"
-                    disabled={!draft.trim() || !!working || !options.chat}
+                    aria-label={busy ? 'After yield' : 'Send'}
+                    title={busy ? 'Send after the current turn' : 'Send'}
+                    disabled={!draft.trim() || !!working || !enabled}
                   >
                     <ArrowUp />
-                    <span>Send</span>
+                    <span>{busy ? 'After yield' : 'Send'}</span>
                   </button>
                 </footer>
               </form>
               <footer>
-                <Folder />
-                <select
-                  disabled={opening}
-                  aria-label="Default chat project"
-                  value={current.project}
-                  onChange={(e) => update({ project: e.target.value })}
-                >
-                  <option value="">Default · {app.name(options.fallback)}</option>
-                  {projects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
+                {!source && (
+                  <>
+                    <Folder />
+                    <select
+                      disabled={opening}
+                      aria-label="Default chat project"
+                      value={current.project}
+                      onChange={(e) => update({ project: e.target.value })}
+                    >
+                      <option value="">Default · {app.name(options.fallback)}</option>
+                      {projects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                )}
                 <div className="spacer" />
                 <Cpu />
                 <span className="modelName">{model?.name || 'Local commands'}</span>

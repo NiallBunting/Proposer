@@ -15,11 +15,17 @@ const app = await electron.launch({
   timeout: 15000
 })
 // Two broken turns exhaust the review's single correction allowance before it fails.
-let failNextReview = 0
+let drawTile = false
+let failNextReview = false
+let reviewingInvoice = false
 const proposerTurns = []
+const firstThought = Promise.withResolvers()
+const nextFragment = Promise.withResolvers()
+const secondThought = Promise.withResolvers()
 // A watcher can finish between the email decision and the next UI refresh.
 const lastEmailTurn = () => proposerTurns.findLast((turn) => turn[1].content.includes('A new email'))
 const firstBatch = Promise.withResolvers()
+const reviewThought = Promise.withResolvers()
 const server = createServer((req, res) => {
   if (req.url === '/v1/chat/completions') {
     let body = ''
@@ -29,7 +35,27 @@ const server = createServer((req, res) => {
       try {
         const request = JSON.parse(body)
         const message = request.messages[1].content
-        const snapshot = JSON.parse(request.tools ? message.split('\n').at(-1) : message)
+        const parts = message.split('\n\n')
+        const snapshot = JSON.parse(
+          request.tools ? parts.findLast((part) => part.startsWith('{"proposalLimit":')) : message
+        )
+        if (request.tools) {
+          snapshot.workspaceResults = request.messages.filter((m) => m.tool_call_id?.startsWith('workspace_'))
+          snapshot.inputSearch = []
+          snapshot.takenActions = []
+          for (const content of [
+            parts.at(-1),
+            ...request.messages
+              .slice(2)
+              .filter((m) => m.role === 'user')
+              .map((m) => m.content)
+          ]) {
+            if (!content.startsWith('{"added":')) continue
+            const { added } = JSON.parse(content)
+            snapshot.inputSearch.push(...(added.inputSearch || []))
+            snapshot.takenActions.push(...(added.takenActions || []))
+          }
+        }
         if (JSON.parse(body).messages[0].content.includes('dictionary word'))
           content = snapshot.text?.includes?.('unclear subject') ? 'message' : 'invoice'
         if (snapshot.question) {
@@ -37,18 +63,26 @@ const server = createServer((req, res) => {
           content =
             snapshot.question === 'Summarise the booking.'
               ? 'A booking needs attention.'
-              : snapshot.correction
-                ? 'cabin 4417'
-                : snapshot.text
+              : typeof snapshot.text === 'object'
+                ? 'The invoice was updated.'
+                : snapshot.correction
+                  ? 'cabin 4417'
+                  : snapshot.text
         }
         if (request.tools) {
           proposerTurns.push(request.messages)
           const answered = request.messages.some((m) => m.role === 'tool')
-          const question = snapshot.hint === 'message' ? 'Summarise the booking.' : 'Cabin reference?'
+          const question = reviewingInvoice
+            ? 'What changed in the invoice?'
+            : snapshot.hint === 'message'
+              ? 'Summarise the booking.'
+              : 'Cabin reference?'
           const file = snapshot.connections?.find((t) => t.tool === 'files.create')
           const fn =
             snapshot.worker === 'chat.received'
-              ? file && message.includes('note.txt') && !snapshot.previousActivity.at(-1)?.result
+              ? file &&
+                snapshot.description?.includes('note.txt') &&
+                !snapshot.previousActivity.at(-1)?.result
                 ? {
                     name: 'files_create',
                     arguments: JSON.stringify({
@@ -90,9 +124,61 @@ const server = createServer((req, res) => {
                     name: answered ? 'no_action_needed' : 'ask',
                     arguments: JSON.stringify(answered ? { reason: 'Booking noted.' } : { question })
                   }
-          if (failNextReview > 0) {
-            failNextReview--
-            fn.arguments = '{broken'
+          if (snapshot.worker === 'task.due') {
+            fn.name = drawTile ? 'notify_draw' : 'notify_user'
+            fn.arguments = JSON.stringify({
+              title: drawTile ? 'Task chart' : 'Morning briefing',
+              ...(drawTile && {
+                columns: 1,
+                rows: 2,
+                expiresAt: new Date(Date.now() + 3600000).toISOString(),
+                tabs: ['Today', 'Tomorrow'],
+                html: '<b>Open tasks</b>',
+                script: 'return html + "<p>" + tab + " totals</p>"',
+                bars: [{ label: 'Tasks', value: 3 }]
+              }),
+              message: '<img src=x onerror=alert(1)>',
+              reason: 'Scheduled summary'
+            })
+          }
+          if (snapshot.source === 'file change' && !reviewingInvoice) {
+            fn.name = 'no_action_needed'
+            fn.arguments = JSON.stringify({ reason: 'Watcher output' })
+          } else if (failNextReview) {
+            // Malformed tool calls are recoverable within the turn budget.
+            // A provider failure exercises the owner's retry flow.
+            failNextReview = false
+            res.writeHead(503)
+            return res.end()
+          }
+          if (request.stream && snapshot.source === 'email' && fn.name === 'ask') {
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.write('data: {"choices":[{"delta":{"reasoning_text":"Checking the email"}}]}\n\n')
+            await reviewThought.promise
+            const delta = { tool_calls: [{ index: 0, type: 'function', function: fn }] }
+            return res.end(
+              'data: ' +
+                JSON.stringify({ choices: [{ delta, finish_reason: 'tool_calls' }] }) +
+                '\n\ndata: [DONE]\n\n'
+            )
+          }
+          if (snapshot.description === 'Hello there' && request.stream) {
+            const first = !snapshot.inputSearch.length
+            const call = first
+              ? {
+                  name: 'search_inputs',
+                  arguments: JSON.stringify({ query: 'cabin', reason: 'Find the booking' })
+                }
+              : fn
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            const emit = (delta, finish_reason = null) =>
+              res.write('data: ' + JSON.stringify({ choices: [{ delta, finish_reason }] }) + '\n\n')
+            emit({ reasoning_text: first ? 'Searching' : 'Synthetic' })
+            await (first ? firstThought : secondThought).promise
+            emit({ reasoning_content: first ? ' for details' : ' detail' })
+            if (first) await nextFragment.promise
+            emit({ tool_calls: [{ index: 0, type: 'function', function: call }] }, 'tool_calls')
+            return res.end('data: [DONE]\n\n')
           }
           return res.end(
             JSON.stringify({
@@ -101,6 +187,7 @@ const server = createServer((req, res) => {
                   message: {
                     role: 'assistant',
                     content: null,
+                    reasoning_content: 'Synthetic detail',
                     tool_calls: [{ id: 'call1', type: 'function', function: fn }]
                   },
                   finish_reason: 'tool_calls'
@@ -126,14 +213,101 @@ try {
   page.on('pageerror', (e) => console.error(e.message, e.stack))
   const text = (t) => page.getByText(t, { exact: !t.endsWith('workspace') }).first()
   const click = (t) => text(t).click()
-  const nav = (t) => page.locator('aside > button').filter({ hasText: t }).click()
+  const nav = (t) => page.locator('aside > button, .chatLinks > button').filter({ hasText: t }).click()
   await page.locator('.account').waitFor()
+  const viewport = await page.context().newCDPSession(page)
+  for (const width of [940, 1680]) {
+    await viewport.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height: 800,
+      deviceScaleFactor: 1,
+      mobile: false
+    })
+    for (const name of [
+      'Inbox',
+      'To-do',
+      'Projects',
+      'Memory',
+      'Chat',
+      'Inputs',
+      'Scheduled',
+      'Settings',
+      'Overview'
+    ]) {
+      await nav(name)
+      const fits = await page.locator('main').evaluate((main) => {
+        const preview = main.querySelector('.input .grow')
+        const original = preview?.textContent
+        if (preview) preview.textContent = 'x'.repeat(500)
+        const result =
+          main.firstElementChild.offsetWidth === main.clientWidth &&
+          [main, ...main.querySelectorAll('.row')].every((el) => el.scrollWidth <= el.clientWidth) &&
+          (!preview || getComputedStyle(preview).textOverflow === 'ellipsis')
+        if (preview) preview.textContent = original
+        return result
+      })
+      assert.ok(fits, `${name} should fit at ${width}px`)
+    }
+  }
+  await viewport.send('Emulation.clearDeviceMetricsOverride')
   await page.screenshot({ scale: 'css', path: join(dir, 'overview.png') })
   console.log(dir)
+  const chatRow = page.locator('.chatLinks')
+  const chatActions = () =>
+    chatRow
+      .locator(':scope > button[aria-label]')
+      .evaluateAll((buttons) => buttons.map((button) => getComputedStyle(button).opacity))
+  // Electron can run in the background where macOS suppresses pointer hover.
+  await viewport.send('DOM.enable')
+  await viewport.send('CSS.enable')
+  const { root } = await viewport.send('DOM.getDocument')
+  const { nodeId } = await viewport.send('DOM.querySelector', { nodeId: root.nodeId, selector: '.chatLinks' })
+  const hoverChat = (hover) =>
+    viewport.send('CSS.forcePseudoState', { nodeId, forcedPseudoClasses: hover ? ['hover'] : [] })
+  assert.deepEqual(await chatActions(), ['0', '0'])
+  await hoverChat(true)
+  assert.deepEqual(await chatActions(), ['1', '1'])
+  await page.getByRole('button', { name: 'New chat', exact: true }).click()
+  await page.locator('.threads button.chosen').filter({ hasText: 'New chat' }).waitFor()
+  await hoverChat(false)
+  await page.getByLabel('Archive chat', { exact: true }).click()
+  await page.locator('.threads button').filter({ hasText: 'New chat' }).waitFor({ state: 'hidden' })
+  assert.deepEqual(await chatActions(), ['0', '0'])
+  await hoverChat(true)
+  await page.getByLabel('Chat options').click()
+  await hoverChat(false)
+  await viewport.detach()
+  const trigger = await page.getByLabel('Chat options').boundingBox()
+  const popup = await page.locator('#chatOptions').boundingBox()
+  assert.ok(Math.abs(popup.x - trigger.x) < 1, 'Chat menu aligns with the options button')
+  assert.ok(Math.abs(popup.y - trigger.y - trigger.height - 4) < 1, 'Chat menu opens below the button')
+  await page.locator('#chatOptions button').click()
+  await page.getByRole('heading', { name: 'Archived chats' }).waitFor()
+  await page.screenshot({ scale: 'css', path: join(dir, 'archive.png') })
+  await page.locator('main .row').filter({ hasText: 'New chat' }).click()
+  await page.getByLabel('Restore chat').click()
+  await page.locator('.threads button.chosen').filter({ hasText: 'New chat' }).waitFor()
+  const composer = page.getByLabel('Message', { exact: true })
+  await composer.fill('Unsent message')
+  await nav('Overview')
+  await nav('Chat')
+  assert.equal(await composer.inputValue(), 'Unsent message')
+  await composer.fill('')
+  // A chat the owner never wrote to leaves nothing behind once they move on.
+  await nav('Overview')
+  await nav('Chat')
+  await page.locator('.threads button').filter({ hasText: 'New chat' }).waitFor({ state: 'hidden' })
+  await nav('Overview')
+  await page
+    .locator('.approval')
+    .filter({ hasText: 'Requesting permission to create task “Confirm the flight' })
+    .filter({ hasText: 'Triggered by' })
+    .waitFor()
   await click('Review')
+  await page.locator('.approvalDiff .addition').first().waitFor()
   await click('Approve')
   await text('Completed').waitFor()
-  await nav('Approvals')
+  await nav('Inbox')
   const senderRequest = page.locator('.contactReview').filter({ hasText: 'club@example.test' })
   await senderRequest.locator('select').selectOption('both')
   await senderRequest.getByRole('button', { name: 'Allow' }).click()
@@ -157,6 +331,8 @@ try {
   await page.locator('pre').filter({ hasText: 'Please confirm your flight booking.' }).waitFor()
   await page.keyboard.press('Escape')
   await nav('Scheduled')
+  await text('Scheduled tasks').waitFor()
+  assert.equal(await page.locator('.toolCatalog').count(), 0)
   for (const name of ['Run Dreamer now', 'Dreamer settings', 'View Dreamer chat'])
     assert.equal(await page.getByRole('button', { name }).count(), 0)
   await click('Show more')
@@ -172,9 +348,13 @@ try {
   await page.screenshot({ scale: 'css', path: join(dir, 'scheduled.png') })
   await click('Dreamer settings')
   await click('See last chat')
-  await page.getByRole('dialog', { name: 'Dreamer chat' }).getByLabel('Command Dreamer').waitFor()
-  await page.keyboard.press('Escape')
-  await page.keyboard.press('Escape')
+  const temporary = page.locator('.threads button').first()
+  await temporary.filter({ hasText: 'Dreamer chat' }).waitFor()
+  await page.getByLabel('Message', { exact: true }).waitFor()
+  await nav('Chat')
+  assert.equal(await page.locator('.threads button').filter({ hasText: 'Dreamer chat' }).count(), 0)
+  await nav('Settings')
+  await page.locator('.settingsNav').getByText('Dreamer').click()
   await text('Review PA conversations').waitFor()
   await page.getByLabel('MEMORY.md limit').waitFor()
   await page.getByLabel('USER.md limit').waitFor()
@@ -184,6 +364,14 @@ try {
   assert.ok((await promptEditor.getByLabel('Agent prompt').inputValue()).length > 0)
   await promptEditor.getByRole('button', { name: 'Discard' }).click()
   await nav('Settings')
+  await page.locator('.settingsNav').getByText('General', { exact: true }).click()
+  await page.locator('.settingsNav').getByText('Devices').click()
+  await click('Add device')
+  const qr = page.getByRole('img', { name: 'Pairing QR code' })
+  await qr.waitFor({ timeout: 15000 })
+  assert.ok((await qr.boundingBox()).width >= 250)
+  await page.locator('.settingsContent').getByText('Cancel', { exact: true }).click()
+  await qr.waitFor({ state: 'detached' })
   await page.locator('.settingsNav').getByText('General', { exact: true }).click()
   const modelTimeout = page.getByLabel('Model timeout (minutes)')
   assert.equal(await modelTimeout.inputValue(), '20')
@@ -195,6 +383,9 @@ try {
   assert.equal(await modelTimeout.inputValue(), '35')
   await page.locator('.settingsNav').getByText('Prompts').click()
   await text('Proposer tools').waitFor()
+  const toolNames = await page.locator('.toolCatalog summary strong').allTextContents()
+  assert.ok(toolNames.includes('notify.draw (notify_draw)'))
+  assert.ok(toolNames.includes('notify.user (notify_user)'))
   await page.locator('summary').filter({ hasText: 'safetype' }).first().click()
   await text('Proposer triage').waitFor()
   await page.locator('.settingsNav').getByText('Proposer').click()
@@ -213,6 +404,8 @@ try {
     await page.getByRole('switch', { name, exact: true, checked: true }).waitFor()
   }
   await click('Outputs')
+  const widgetAccess = page.locator('.pref').filter({ has: page.getByLabel('notify.draw', { exact: true }) })
+  assert.match(await widgetAccess.innerText(), /Proposer · Scheduled · Dreamer · PA chat/)
   await page.getByLabel('projects.create_task').selectOption('allow')
   // Saving the quiet period to the polling interval's own value must not collide
   // the two settings' reconciliation keys and duplicate the polling row.
@@ -229,7 +422,10 @@ try {
   await click('Add input')
   await click('Process input')
   await text('File change · TASKS.md').waitFor()
-  await page.keyboard.press('Escape')
+  const applied = page.locator('.stepCall').filter({ has: page.getByLabel('Applied changes') })
+  await applied.locator('.addition').filter({ hasText: 'Review invoice request' }).waitFor()
+  await applied.locator('.fileLink').click()
+  await page.locator('.editorPane').filter({ hasText: 'Review invoice request' }).waitFor()
   await nav('To-do')
   await text('Review invoice request').waitFor()
   const invoice = page.locator('.task').filter({ hasText: 'Review invoice request' }).first()
@@ -262,17 +458,26 @@ try {
   await page.locator('details').first().click()
   await text('Load this version').waitFor()
   await nav('Chat')
-  await click('New chat')
-  await page.locator('.threads button.chosen').filter({ hasText: 'New chat' }).waitFor()
   await page.getByLabel('Default chat project').selectOption('home-studio')
   await page.getByLabel('Message', { exact: true }).fill('task Check routing')
   await click('Send')
   await page.locator('.decision').filter({ hasText: 'Home studio / TASKS.md' }).waitFor()
   await page.screenshot({ scale: 'css', path: join(dir, 'chat.png') })
   await page.locator('.decision').getByText('Approve').click()
-  await page.locator('.outcome').filter({ hasText: 'executed' }).waitFor()
-  await page.locator('.turnSteps summary').filter({ hasText: 'projects.add_task' }).first().click()
-  await page.locator('.turnSteps details[open] pre').filter({ hasText: 'Check routing' }).waitFor()
+  await page.locator('.decision').waitFor({ state: 'hidden' })
+  await page.locator('.chatWork > summary').last().click()
+  await page.locator('.chatWork summary').filter({ hasText: 'projects.add_task' }).first().click()
+  await page.locator('.chatWork details[open] pre').filter({ hasText: 'Check routing' }).waitFor()
+  await page.getByLabel('Message', { exact: true }).fill('done Check routing')
+  await click('Send')
+  await nav('Inbox')
+  await page.locator('.approval').filter({ hasText: 'mark task complete' }).click()
+  const reviewDialog = page.getByRole('dialog')
+  await reviewDialog.locator('.removal').filter({ hasText: '-- [ ] Check routing' }).waitFor()
+  await reviewDialog.locator('.addition').filter({ hasText: '+- [x] Check routing' }).waitFor()
+  await reviewDialog.getByText('View chat').click()
+  await page.locator('.decision').getByText('Reject').click()
+  await page.locator('.decision').waitFor({ state: 'hidden' })
   await page.getByLabel('Message', { exact: true }).fill('note A draft to decline')
   await click('Send')
   await page.locator('.decision').filter({ hasText: 'A draft to decline' }).waitFor()
@@ -301,15 +506,108 @@ try {
   await page.getByLabel('Name', { exact: true }).fill('Outline')
   await click('Create')
   await text('Outline.md').waitFor()
+  await page.locator('.md p').click()
+  await page.keyboard.type('### test')
+  await page.keyboard.press('Enter')
+  await page.locator('.md h3').filter({ hasText: 'test' }).waitFor()
+  await page.keyboard.type('Next line')
+  await page.keyboard.press('Enter')
+  await page.keyboard.type('- [ ] Try it')
+  await page.keyboard.press('Enter')
+  await page.getByRole('checkbox', { name: 'Try it' }).waitFor()
+  await page.keyboard.type('Last line')
   await click('Edit')
-  await page.locator('.editor').fill('First milestone')
+  assert.equal(await page.locator('.editor').inputValue(), '### test\nNext line\n- [ ] Try it\nLast line')
+  await click('Live preview')
+  await page.locator('.md p').first().fill('## Updated')
+  await page.keyboard.press('ArrowDown')
+  await page.locator('.md h2').filter({ hasText: 'Updated' }).waitFor()
+  await page.locator('.md [data-line="2"]:focus').waitFor()
+  await page.locator('.md p').last().click()
+  await page.keyboard.press('Home')
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('Enter')
+  await page.keyboard.type('New')
+  await click('Edit')
+  assert.equal(
+    await page.locator('.editor').inputValue(),
+    '### test\n## Updated\n- [ ] Try it\nLast\nNew line'
+  )
+  await page.locator('.editor').fill('# Plan\n\n- [ ] First milestone\n- [ ] Second')
+  await click('Live preview')
+  await page.getByRole('checkbox', { name: 'First milestone' }).check()
+  const heading = page.locator('.md h1')
+  const taskLine = page.locator('.md li .liveText').last()
+  const beforeEdit = await taskLine.boundingBox()
+  await heading.click()
+  await page.keyboard.press('End')
+  await page.keyboard.type('s')
+  await taskLine.click()
+  assert.deepEqual(await taskLine.boundingBox(), beforeEdit)
+  assert.equal(await taskLine.innerText(), '- [ ] Second')
+  assert.equal(await page.getByText('Add a line', { exact: true }).count(), 0)
+  assert.ok(
+    await taskLine.evaluate((line) => {
+      const marker = getComputedStyle(line.firstElementChild)
+      const label = getComputedStyle(line)
+      return marker.font === label.font && marker.color === label.color
+    })
+  )
+  await page.keyboard.press('Home')
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('Delete')
+  assert.equal(await taskLine.innerText(), '-[ ] Second')
+  assert.ok(await taskLine.evaluate((line) => line.matches(':focus[data-plain]')))
+  await page.keyboard.type(' ')
+  assert.equal(await taskLine.innerText(), '- [ ] Second')
+  assert.equal(await taskLine.getAttribute('data-plain'), null)
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('Delete')
+  await page.keyboard.type('x')
+  await page.keyboard.press('Escape')
+  assert.ok(await page.getByRole('checkbox', { name: 'Second' }).isChecked())
+  await taskLine.click()
+  await taskLine.fill('Next milestone')
+  await page.keyboard.press('Escape')
+  const plainLine = page.locator('.md p').filter({ hasText: 'Next milestone' })
+  await plainLine.click()
+  await plainLine.fill('- [ ] Next milestone')
+  await page.keyboard.press('Escape')
+  assert.equal(await page.getByRole('checkbox', { name: 'Next milestone' }).isChecked(), false)
+  await click('Edit')
+  assert.equal(
+    await page.locator('.editor').inputValue(),
+    '# Plans\n\n- [x] First milestone\n- [ ] Next milestone'
+  )
   await click('Save changes')
   await text('File saved').waitFor()
+  await page.getByLabel('Rename file', { exact: true }).click()
+  await page.getByLabel('Name', { exact: true }).fill('Steps.md')
+  await click('Rename')
+  await page.getByLabel('Collapse Plans').click()
+  assert.equal(await page.locator('.fileTree').getByText('Steps.md').count(), 0)
+  await page.getByLabel('Expand Plans').click()
+  await page.locator('[title="Plans/Steps.md"]').dragTo(page.locator('.fileTree > button'))
+  await page.locator('[title="Steps.md"]').waitFor()
+  await page.getByLabel('Hide files').click()
+  await page.getByLabel('Show files').click()
   await page.screenshot({ scale: 'css', path: join(dir, 'workspace.png') })
+  page.once('dialog', (dialog) => dialog.accept())
+  await page.getByLabel('Delete file', { exact: true }).click()
+  await page.locator('.fileTree [title="Steps.md"]').waitFor({ state: 'detached' })
+  await page.locator('.fileTree [title="Plans"]').click()
+  page.once('dialog', (dialog) => dialog.accept())
+  await page.getByLabel('Delete folder', { exact: true }).click()
+  await page.locator('.fileTree [title="Plans"]').waitFor({ state: 'detached' })
   await nav('Settings')
   await page.locator('.settingsNav').getByText('Proposer').click()
   await click('New job')
   await page.getByLabel('Scheduled task title').fill('Check progress')
+  const scheduleTrigger = page.getByLabel('Schedule trigger')
+  await scheduleTrigger.selectOption('file')
+  assert.equal(await page.getByLabel('Task time').count(), 0)
+  await page.getByLabel('File input number').fill('42')
+  await scheduleTrigger.selectOption('clock')
   await page.locator('.scheduleDialog').screenshot({ scale: 'css', path: join(dir, 'schedule-editor.png') })
   await click('Advanced')
   await page.getByLabel('Time zone', { exact: true }).selectOption('Europe/London')
@@ -335,14 +633,18 @@ try {
   await nav('Settings')
   await page.locator('.settingsNav').getByText('Workspace', { exact: true }).click()
   const sandbox = page.getByRole('switch', { name: 'Sandbox', exact: true })
-  for (const name of ['read', 'ls', 'find', 'grep', 'bash', 'edit', 'write'])
+  for (const name of ['read', 'ls', 'find', 'grep', 'bash', 'edit', 'write', 'rm'])
     assert.deepEqual(
       await page
         .getByLabel('workspace.' + name)
         .locator('option')
         .allTextContents(),
-      ['Deny', 'Ask', 'Allow']
+      ['edit', 'write', 'rm'].includes(name)
+        ? ['Deny', 'Ask for all', 'Ask for outside', 'Allow']
+        : ['Deny', 'Ask', 'Allow']
     )
+  await page.getByLabel('workspace.rm').selectOption('askOutside')
+  await page.getByLabel('workspace.rm').selectOption('ask')
   const grep = page.getByLabel('workspace.grep')
   await grep.selectOption('ask')
   page.once('dialog', (d) => d.accept())
@@ -429,10 +731,13 @@ try {
   const watcher = page.locator('.inputTimeline [data-role="Watcher"] .stepLabel')
   assert.match(await watcher.innerText(), /^Waited \d+ seconds?$/)
   await click('View Proposer chat')
-  const reference = page.locator('.proposerChat .localReference')
+  const chat = page.locator('.conversation')
+  const inputBar = chat.locator('.sourceBar')
+  await chat.locator('.chatWork > summary').first().click()
+  const reference = chat.locator('.localReference')
   await reference.locator('summary').click()
   assert.match(await reference.locator('code').innerText(), /^[0-9a-f]{64}$/)
-  await page.keyboard.press('Escape')
+  await inputBar.click()
   await click('See more · File diff')
   await page.locator('.fileInput pre').filter({ hasText: '+Sample line for diff' }).waitFor()
   await page.keyboard.press('Escape')
@@ -452,9 +757,8 @@ try {
   await nav('Chat')
   await page.getByLabel('Message', { exact: true }).fill('Write note.txt in the watcher with content Hello')
   await click('Send')
-  await nav('Approvals')
-  await page.locator('button', { hasText: 'Review' }).first().waitFor()
-  await click('Review')
+  await nav('Inbox')
+  await page.locator('.approval').filter({ hasText: 'note.txt' }).getByText('Review').click()
   await click('Approve')
   await text('Completed').waitFor()
   assert.equal(readFileSync(join(watched, 'note.txt'), 'utf8'), 'Hello')
@@ -472,27 +776,64 @@ try {
   await click('Test connection')
   await page.locator('.result').filter({ hasText: 'Connected' }).first().waitFor()
   await nav('Chat')
+  failNextReview = true
   await page.getByLabel('Message', { exact: true }).fill('Hello there')
   await click('Send')
-  await text('Synthetic PA reply').waitFor()
-  const paTurn = page
-    .locator('.turnSteps')
-    .filter({ has: page.locator('.inputMessage pre').filter({ hasText: /^Hello there$/ }) })
-    .last()
-  for (const selector of ['.systemPrompt', '.inputMessage']) {
-    const details = paTurn.locator(selector).first()
-    await details.waitFor()
-    assert.equal(await details.getAttribute('open'), null)
+  const resume = page.getByRole('button', { name: 'Continue', exact: true })
+  await resume.click()
+  await page.locator('.chatWork[open] > summary').filter({ hasText: 'Working' }).waitFor()
+  const liveWork = page.locator('.chatWork[open]').last()
+  await liveWork.getByText('Searching', { exact: true }).waitFor()
+  const messageBox = page.getByLabel('Message', { exact: true })
+  async function cancelWaiting(mode) {
+    await messageBox.fill('Withdraw this message')
+    await click(mode)
+    const waiting = chat.locator('.waitingMessage').filter({ hasText: 'Withdraw this message' })
+    await waiting.waitFor()
+    const cancel = waiting.getByRole('button', { name: /Cancel/ })
+    await messageBox.hover()
+    assert.equal(await cancel.evaluate((el) => getComputedStyle(el).opacity), '0')
+    await waiting.hover()
+    assert.equal(await cancel.evaluate((el) => getComputedStyle(el).opacity), '1')
+    await cancel.click()
+    await waiting.waitFor({ state: 'detached' })
   }
-  assert.equal(await paTurn.locator('.inputMessage pre').first().textContent(), 'Hello there')
+  await cancelWaiting('Steer')
+  await messageBox.fill('Check the flight first')
+  await click('Steer')
+  await chat.locator('.chatQueue').filter({ hasText: 'Check the flight first' }).waitFor()
+  firstThought.resolve()
+  await liveWork.getByText('Searching for details', { exact: true }).waitFor()
+  nextFragment.resolve()
+  await liveWork.getByText('Synthetic', { exact: true }).waitFor()
+  await liveWork.getByText('Searching for details').waitFor({ state: 'hidden' })
+  const toolRow = liveWork.locator('.workTool summary').filter({ hasText: 'Find the booking' })
+  await toolRow.locator('svg.lucide-box').waitFor()
+  assert.match(await toolRow.innerText(), /search_inputs/)
+  await toolRow.click()
+  await liveWork.locator('pre').filter({ hasText: 'cabin' }).waitFor()
+  await cancelWaiting('After yield')
+  await messageBox.fill('projects')
+  await click('After yield')
+  await chat.locator('.chatQueue').filter({ hasText: '1. projects' }).waitFor()
+  secondThought.resolve()
+  await resume.waitFor({ state: 'hidden' })
+  await text('Synthetic PA reply').waitFor()
+  const paTurn = page.locator('.chatWork').filter({ hasText: 'Find the booking' }).last()
+  await paTurn.getByText('Checked', { exact: true }).waitFor({ state: 'attached' })
+  assert.equal(await paTurn.getAttribute('open'), null)
+  assert.equal(await paTurn.locator('.systemPrompt, .inputMessage').count(), 0)
+  await paTurn.locator(':scope > summary').click()
+  await paTurn.getByText('Checked', { exact: true }).waitFor()
+  await paTurn.getByText('Thinking details').last().click()
+  await paTurn.getByText('Synthetic detail').waitFor()
+  await chat.locator('.me').filter({ hasText: 'projects' }).last().waitFor({ timeout: 10000 })
   await nav('Inputs')
   await click('Add input')
   await page.locator('textarea[name=body]').fill('Invoice for cabin 4417. Private remainder.')
-  failNextReview = 2
+  failNextReview = true
   await click('Process input')
-  const failure = page
-    .locator('.inputTimeline .reviewFailure')
-    .filter({ hasText: 'Malformed tool arguments' })
+  const failure = page.locator('.inputTimeline .reviewFailure').filter({ hasText: 'HTTP 503' })
   await failure.getByRole('button', { name: 'Retry review' }).waitFor()
   assert.equal(await failure.locator('strong').innerText(), 'Error')
   await page
@@ -501,12 +842,17 @@ try {
     .first()
     .waitFor()
   await failure.locator('summary').click()
-  await page.locator('pre').filter({ hasText: '{broken' }).waitFor()
+  await failure.locator('pre').filter({ hasText: 'HTTP 503' }).waitFor()
   await failure.getByRole('button', { name: 'Retry review' }).click()
-  // The proposer request should be visible even while the reader is still busy.
-  await text('Ask the reader for a specific answer.').waitFor()
   await click('View Proposer chat')
-  const chat = page.getByRole('dialog', { name: 'Proposer chat' })
+  await chat.locator('.chatWork[open]').getByText('Checking the email', { exact: true }).waitFor()
+  await cancelWaiting('After yield')
+  reviewThought.resolve()
+  await temporary.filter({ hasText: 'Proposer chat' }).waitFor()
+  assert.match(
+    await chat.locator('.activity pre').filter({ hasText: 'notify.draw' }).first().textContent(),
+    /notify_draw/
+  )
   for (const selector of ['.systemPrompt', '.inputMessage']) {
     const details = chat.locator(selector).first()
     await details.waitFor()
@@ -526,49 +872,82 @@ try {
   assert.doesNotMatch(await chat.innerText(), /Private remainder/)
   firstBatch.resolve()
   await chat.getByText('Share answer').waitFor()
-  await page.keyboard.press('Escape')
+  await inputBar.click()
   await text('Processing history').waitFor()
   await click('Review disclosure (1)')
   await text('Share answer').waitFor()
   assert.doesNotMatch(JSON.stringify(proposerTurns), /4417|Private remainder/)
-  await click('Share answer')
+  await page.locator('.inputTimeline').getByText('Share answer', { exact: true }).click()
   await page.locator('.inputTimeline .stepLabel').filter({ hasText: 'No action needed' }).waitFor()
   await page.locator('.stepReleased').filter({ hasText: 'cabin 4417' }).waitFor()
-  await text('Correction attempt').waitFor()
-  await text('Ask the reader for a specific answer.').waitFor()
+  await page.locator('.inputTimeline').getByText('Correction attempt').first().waitFor()
+  await page.locator('.inputTimeline').getByText('Ask the reader for a specific answer.').first().waitFor()
   await page.locator('.inputTimeline').evaluate((el) => el.scrollIntoView({ block: 'start' }))
   await page.screenshot({ scale: 'css', path: join(dir, 'timeline.png') })
   await click('View Proposer chat')
+  await chat.locator('.chatWork > summary').first().click()
   await chat.getByText('no_action_needed', { exact: true }).click()
   await chat.locator('details[open] pre').filter({ hasText: 'Booking noted.' }).waitFor()
   await page.screenshot({ scale: 'css', path: join(dir, 'proposer.png') })
-  await chat.getByLabel('Command Proposer').fill('Save the cabin number to cabin.md')
-  await chat.getByText('Send command').click()
+  await chat.getByLabel('Message', { exact: true }).fill('Save the cabin number to cabin.md')
+  await chat.getByRole('button', { name: 'Send', exact: true }).click()
   await chat.locator('.decision').filter({ hasText: 'PROJECT.md' }).getByText('Approve').click()
   await chat.locator('.decision').filter({ hasText: 'cabin.md' }).waitFor()
   await page.screenshot({ scale: 'css', path: join(dir, 'command.png') })
+  await chat.locator('.decision').getByText('Details').click()
+  await page.getByRole('heading', { name: 'Write Tool — cabin.md' }).waitFor()
+  await page.locator('.approvalInfo').filter({ hasText: 'Save the requested reminder.' }).waitFor()
+  await page.locator('.approvalDiff .addition').filter({ hasText: '+Check cabin 4417' }).waitFor()
+  await click('View input')
+  await text('View Proposer chat').waitFor()
+  await click('View Proposer chat')
+  await chat.locator('.decision').getByText('Details').click()
+  await click('View chat')
   await chat.locator('.decision').getByText('Approve').click()
-  await chat.getByText('Change applied', { exact: true }).waitFor()
+  await chat.getByText('Change applied', { exact: true }).waitFor({ state: 'attached' })
   assert.equal(
     readFileSync(join(dir, 'home/workspace/projects/test-project/cabin.md'), 'utf8'),
     'Check cabin 4417'
   )
-  await click('Back to input')
+  await inputBar.click()
   await click('View Proposer chat')
   await chat.getByText('Save the cabin number to cabin.md').waitFor()
-  await click('Back to input')
+  await inputBar.click()
   await text('Processing history').waitFor()
   assert.match(JSON.stringify(lastEmailTurn()), /cabin 4417/)
   assert.doesNotMatch(JSON.stringify(proposerTurns), /Private remainder|Testing versions|First milestone/)
   assert.match(lastEmailTurn()[1].content, /## MEMORY.md[\s\S]*# Test project[\s\S]*A new email/)
   await page.keyboard.press('Escape')
+  await nav('Inputs')
   await page.locator('button.input').filter({ hasText: 'No action needed' }).first().waitFor()
   await click('Add input')
   await page.locator('textarea[name=body]').fill('An unclear subject')
   await click('Process input')
   await text('Share answer').waitFor()
   assert.doesNotMatch(JSON.stringify(proposerTurns), /booking needs attention/)
-  await click('Share answer')
+  await page.keyboard.press('Escape')
+  await nav('Inbox')
+  const sharing = page.locator('.approval').filter({ hasText: 'Summarise the booking.' })
+  await sharing.waitFor()
+  assert.match(await sharing.innerText(), /share the reader answer with Proposer/)
+  assert.doesNotMatch(await sharing.innerText(), /booking needs attention/)
+  await page.screenshot({ scale: 'css', path: join(dir, 'inbox-sharing.png') })
+  await sharing.getByText('Review').click()
+  await reviewDialog.locator('.sharingPreview').filter({ hasText: 'A booking needs attention.' }).waitFor()
+  assert.equal(await reviewDialog.locator('.inputTimeline').count(), 0)
+  await page.screenshot({ scale: 'css', path: join(dir, 'share-review.png') })
+  await reviewDialog.getByText('View chat').click()
+  await chat.getByText('Share answer').waitFor()
+  await nav('Inbox')
+  await sharing.click()
+  await reviewDialog.getByText('View input').click()
+  await text('Processing history').waitFor()
+  await page.keyboard.press('Escape')
+  await sharing.click()
+  await reviewDialog.getByText('Approve').click()
+  await sharing.waitFor({ state: 'hidden' })
+  await nav('Inputs')
+  await page.locator('button.input').filter({ hasText: 'Email received' }).first().click()
   await page.locator('.stepReleased').filter({ hasText: 'A booking needs attention.' }).waitFor()
   await page.locator('.inputTimeline .stepLabel').filter({ hasText: 'No action needed' }).waitFor()
   assert.match(JSON.stringify(lastEmailTurn()), /booking needs attention/)
@@ -580,11 +959,74 @@ try {
   await page.locator('.scheduleDialog').getByText('Save', { exact: true }).click()
   const card = page.locator('.scheduleCard').filter({ hasText: 'Check the run history' })
   await card.getByText('View Schedule chat').click({ timeout: 12000 })
-  await page.getByRole('dialog', { name: 'Schedule chat' }).getByLabel('Command Schedule').waitFor()
-  await click('Back to input')
+  await temporary.filter({ hasText: 'Schedule chat' }).waitFor()
+  await inputBar.click()
   await page.keyboard.press('Escape')
+  await nav('Scheduled')
   await card.getByText(/Run #\d+/).click()
   await text('Processing history').waitFor()
+  await page.keyboard.press('Escape')
+  await nav('Inbox')
+  await page.locator('.approval').filter({ hasText: 'Morning briefing' }).click()
+  await click('Approve')
+  const briefing = page.locator('.briefing').first()
+  await briefing.waitFor()
+  assert.equal(await briefing.locator('img').count(), 0)
+  await text('<img src=x onerror=alert(1)>').waitFor()
+  await click('Mark as read')
+  await briefing.getByText(/^Notification ·/).waitFor()
+  assert.equal(await page.getByText('Scheduled messages', { exact: false }).count(), 0)
+  await nav('Overview')
+  assert.equal(await page.locator('.briefing').count(), 0)
+  await nav('Inbox')
+  await click('View source chat')
+  await temporary.filter({ hasText: 'Schedule chat' }).waitFor()
+  await inputBar.click()
+  await page.getByRole('dialog').getByLabel('Close', { exact: true }).click()
+  await nav('Inbox')
+  await briefing.getByText('Dismiss', { exact: true }).click()
+  await briefing.waitFor({ state: 'detached' })
+  drawTile = true
+  await nav('Scheduled')
+  await click('New job')
+  await page.getByLabel('Scheduled task title').fill('Draw a chart')
+  await page.getByLabel('Task time').fill('00:00')
+  await page.locator('.scheduleDialog').getByText('Save', { exact: true }).click()
+  await nav('Inbox')
+  await page.locator('.approval').filter({ hasText: 'Task chart' }).click({ timeout: 15000 })
+  await click('Approve')
+  await page.getByRole('dialog').waitFor({ state: 'detached' })
+  assert.equal(await page.locator('.briefing .displayBar').count(), 0)
+  await nav('Overview')
+  await page.locator('.widgetTile .displayBar').filter({ hasText: 'Tasks' }).waitFor()
+  await text('Today totals').waitFor()
+  await page.locator('.widgetTabs').getByText('Tomorrow').click()
+  await text('Tomorrow totals').waitFor()
+  assert.equal(await page.locator('.widgetTile').evaluate((v) => v.style.gridRow), 'span 2')
+  assert.equal(await page.locator('.briefing img').count(), 0)
+  await click('Dismiss')
+  await page.locator('.briefing').waitFor({ state: 'detached' })
+  await nav('Settings')
+  await page.locator('.settingsNav').getByText('File / Folder Watcher', { exact: true }).click()
+  await page.locator('.settingsContent button.row.pref').filter({ hasText: watched }).click()
+  reviewingInvoice = true
+  writeFileSync(join(watched, 'invoice.txt'), 'Updated synthetic invoice')
+  await click('Check now')
+  await nav('Inbox')
+  const watchedRequest = page
+    .locator('.approval')
+    .filter({ hasText: 'Edit to ' })
+    .filter({ hasText: 'invoice.txt' })
+  await watchedRequest.waitFor({ timeout: 15000 })
+  assert.match(await watchedRequest.innerText(), /What changed in the invoice/)
+  await watchedRequest.screenshot({ scale: 'css', path: join(dir, 'watched-row.png') })
+  await watchedRequest.getByText('Review').click()
+  await reviewDialog.getByRole('heading', { name: 'Share reader answer — invoice.txt' }).waitFor()
+  await reviewDialog.locator('.sharingPreview').waitFor()
+  await reviewDialog.screenshot({ scale: 'css', path: join(dir, 'watched-review.png') })
+  await reviewDialog.getByRole('button', { name: 'Reject', exact: true }).click()
+  await watchedRequest.waitFor({ state: 'hidden' })
+  assert.equal(readFileSync(join(watched, 'invoice.txt'), 'utf8'), 'Updated synthetic invoice')
   console.log('Desktop workflows passed')
 } finally {
   server.close()

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React from 'react'
 import {
   RotateCcw,
   CircleAlert,
@@ -9,15 +9,16 @@ import {
   CircleCheck,
   Zap,
   ChevronRight,
-  Bot,
-  X
+  Bot
 } from 'lucide-react'
+import { toolLabel } from '../src/tool-catalog.js'
+import { CallFields, FileChanges } from './approval.jsx'
 import { Waiting } from './settings.jsx'
-import { timeline, promptFor, isReviewFailure } from './timeline.js'
+import { reviewStatus, timeline, promptFor, isReviewFailure } from './timeline.js'
 
 // Duration and token-rate text, in the spirit of Pine's chat metrics. Up is what the model read
 // before its first token; down is what it wrote afterwards.
-const took = (ms) =>
+export const took = (ms) =>
   ms < 1000
     ? `${Math.round(ms)} ms`
     : ms < 60000
@@ -31,7 +32,7 @@ const rate = (n) =>
       : n >= 20
         ? String(Math.round(n))
         : n.toFixed(1)
-const speeds = (s) => {
+export const speeds = (s) => {
   const parts = []
   if (s.ttft && s.in) parts.push(`↑ ${rate((s.in * 1000) / s.ttft)} t/s`)
   const write = (s.ms || 0) - (s.ttft || 0)
@@ -85,9 +86,7 @@ function Questions({ questions, replies }) {
                 <div className={'stepAnswer' + (!reply.valid ? ' failed' : '')}>
                   <small>Response</small>
                   {reply.valid
-                    ? reply.outcome
-                      ? 'Held for approval'
-                      : display(reply.answer)
+                    ? reply.sharing || display(reply.answer)
                     : reply.batchError || reply.issue || reply.outcome || 'Rejected'}
                 </div>
               ) : (
@@ -107,7 +106,7 @@ function Questions({ questions, replies }) {
     </ol>
   )
 }
-function Disclosure({ item, decide }) {
+export function Disclosure({ item, decide }) {
   const kind =
     item.field === 'full'
       ? 'entire input'
@@ -133,17 +132,66 @@ function Disclosure({ item, decide }) {
   )
 }
 
-function Activity({ row }) {
+function ToolDetails({ row, app, inChat = false }) {
+  const { call, operation, version, compact } = row
+  const { project, path, tool, ...fields } = call
+  const file = operation?.file || path
+  const memory = project === '@memory'
+  const entries = memory ? app.memory : app.projects.find((p) => p.id === project)?.entries
+  const available =
+    operation?.file && operation.sandbox !== 0 && entries?.some((e) => e.file === file && e.editable)
+  const target = [project, file].filter(Boolean).join(' · ')
+  const content = version ? (
+    <FileChanges op={version} applied />
+  ) : Object.keys(fields).some((k) => k !== 'reason' && fields[k] !== undefined) ? (
+    <CallFields call={{ tool, ...fields }} />
+  ) : tool === 'memory.note' ? (
+    <p>Note text unavailable in this record.</p>
+  ) : null
+  if (!target && !content) return null
+  return (
+    <div className="stepCall">
+      {(!inChat || (row.data.toolCall && row.data.toolCall.name !== tool)) && <code>{tool}</code>}
+      {available ? (
+        <button
+          className="fileLink"
+          title="Open current file"
+          onClick={() => (memory ? app.go('Memory', null, file) : app.go('Projects', project, file))}
+        >
+          {target}
+        </button>
+      ) : (
+        target && <code>{target}</code>
+      )}
+      {operation && row.data.child && (
+        <button className="quiet" onClick={() => app.open({ type: 'trace', id: operation.event })}>
+          View proposal #{operation.event} · {operation.state}
+        </button>
+      )}
+      {compact && content && !version ? (
+        <details>
+          <summary>Tool arguments</summary>
+          {content}
+        </details>
+      ) : (
+        content
+      )}
+    </div>
+  )
+}
+
+function Activity({ row, app }) {
   const { role, label, data, call, note } = row
-  const Icon = call ? Zap : icons[role] || CircleCheck
+  const Icon = row.warning ? CircleAlert : call ? Zap : icons[role] || CircleCheck
   return (
     <details className="activity">
       <summary>
         <Icon />
-        <strong>{call?.tool || role}</strong>
+        <strong>{data.toolCall?.name || call?.tool || role}</strong>
         <span>{[label, call?.title, note].filter(Boolean).join(' · ')}</span>
         <ChevronRight />
       </summary>
+      {call && <ToolDetails row={row} app={app} inChat />}
       {data.bash ? <BashDetails bash={data.bash} /> : <pre>{JSON.stringify(data, null, 2)}</pre>}
     </details>
   )
@@ -194,55 +242,17 @@ export function ReviewFailure({ trace, step, retry }) {
   )
 }
 
-export default function Timeline({ trace, retry, decide, deadline, compact = false, pending = false }) {
-  const rows = timeline(trace, { chat: compact })
+export default function Timeline({ app, trace, retry, decide, deadline }) {
+  const rows = timeline(trace)
   return (
-    <section className={compact ? 'turnSteps' : 'inputTimeline'}>
-      {!compact && (
-        <>
-          <h3>Processing history</h3>
-          <p>Reader answers are unverified. Policy checks their format and controls what can be shared.</p>
-        </>
-      )}
+    <section className="inputTimeline">
+      <h3>Processing history</h3>
+      <p>Reader answers are unverified. Policy checks their format and controls what can be shared.</p>
       {rows.map(
         (
           { role, label, round, questions, replies, agent, failed, data, reason, note, call, answer, item },
           i
         ) => {
-          if (compact && rows[i].reply)
-            return (
-              <React.Fragment key={i}>
-                <div className="bubble">{label}</div>
-                {data.ms !== undefined && (
-                  <div className="thinkingBox">
-                    <span>{[data.model, took(data.ms), speeds(data)].filter(Boolean).join(' · ')}</span>
-                    {compact && data.reasoning && (
-                      <details>
-                        <summary>Thinking points</summary>
-                        <pre>{data.reasoning}</pre>
-                      </details>
-                    )}
-                  </div>
-                )}
-              </React.Fragment>
-            )
-          if (compact && pending && data?.state === 'pending') return null
-          if (compact && data?.proposerRequest)
-            return (
-              <React.Fragment key={i}>
-                <PromptMessages request={data} />
-                <details className="activity">
-                  <summary>
-                    <Zap />
-                    <strong>Available tools</strong>
-                    <span>{data.agent}</span>
-                    <ChevronRight />
-                  </summary>
-                  <pre>{data.tools.join('\n')}</pre>
-                </details>
-              </React.Fragment>
-            )
-          if (compact) return <Activity key={i} row={rows[i]} />
           if (isReviewFailure(data))
             return (
               <article key={i} data-role={role}>
@@ -254,7 +264,7 @@ export default function Timeline({ trace, retry, decide, deadline, compact = fal
                 </div>
               </article>
             )
-          const Icon = icons[role] || CircleCheck
+          const Icon = rows[i].warning ? CircleAlert : icons[role] || CircleCheck
           return (
             <article key={item?.token ?? i} data-role={role}>
               <div className="stepIcon">
@@ -266,7 +276,7 @@ export default function Timeline({ trace, retry, decide, deadline, compact = fal
                   {round && <span>Round {round}</span>}
                   {agent && <span>{agent}</span>}
                 </div>
-                <div className="stepLabel">
+                <div className={rows[i].warning ? 'stepLabel failed' : 'stepLabel'}>
                   {role === 'Proposer' && <span>Decision · </span>}
                   {data?.state === 'waiting' && deadline ? <Waiting deadline={deadline} /> : label}
                 </div>
@@ -281,15 +291,7 @@ export default function Timeline({ trace, retry, decide, deadline, compact = fal
                   ) : (
                     <Questions questions={replies.map((x) => x.question)} replies={replies} />
                   ))}
-                {call && (
-                  <div className="stepCall">
-                    {call.title && <strong>{call.title}</strong>}
-                    <code>
-                      {call.tool}
-                      {call.project && ' · ' + call.project}
-                    </code>
-                  </div>
-                )}
+                {call && <ToolDetails row={rows[i]} app={app} />}
                 {answer !== undefined && <div className="stepReleased">{display(answer)}</div>}
                 {item && <Disclosure item={item} decide={decide} />}
                 {data && <More data={data} />}
@@ -302,113 +304,18 @@ export default function Timeline({ trace, retry, decide, deadline, compact = fal
   )
 }
 
-export function ProposerChat({ name, trace, close, app, decision, fileKey }) {
-  const dialog = useRef(null)
-  useEffect(() => {
-    const node = dialog.current
-    node.showModal()
-    return () => node.close()
-  }, [])
-  const [text, setText] = useState('')
-  const [sending, setSending] = useState(false)
-  const [error, setError] = useState('')
-  const scroll = useRef(false)
-  const turns = [...(trace.earlier || []), trace]
-    .flatMap((t) => [t, ...t.commands])
-    .sort((a, b) => a.event.id - b.event.id)
-  const latest = turns.at(-1)
-  useEffect(() => {
-    if (scroll.current && dialog.current) dialog.current.scrollTop = dialog.current.scrollHeight
-  }, [latest.event.id, latest.steps.length, latest.event.state])
-  async function submit(e) {
-    e.preventDefault()
-    if (!text.trim() || sending) return
-    setSending(true)
-    setError('')
-    try {
-      await app.run(
-        'proposerCommand',
-        { id: trace.event.id, text },
-        () => {
-          scroll.current = true
-          setText('')
-        },
-        setError
-      )
-    } finally {
-      setSending(false)
-    }
-  }
+export function ReviewStatus({ trace }) {
+  const status = reviewStatus(trace)
   return (
-    <dialog
-      ref={dialog}
-      onScroll={(e) => {
-        const el = e.currentTarget
-        scroll.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60
-      }}
-      className="proposerChat"
-      aria-label={name + ' chat'}
-      onKeyDown={(e) => e.stopPropagation()}
-      onCancel={close}
-      onMouseDown={(e) => e.stopPropagation()}
-    >
-      <header>
-        <h2>
-          <Brain /> {name} chat · Input #{trace.event.id}
-        </h2>
-        <button onClick={close} aria-label="Back to input">
-          Back to input <X />
-        </button>
-      </header>
-      {turns.map((turn) => (
-        <div key={turn.event.id} className="transcript">
-          {turn.event.parent && (
-            <div className="bubble me">{JSON.parse(turn.event.metadata).ownerCommand}</div>
-          )}
-          {['dream.run', 'task.due'].includes(turn.event.topic) && (
-            <div className="bubble me">
-              {JSON.parse(turn.event.metadata).job?.title || JSON.parse(turn.event.metadata).name}
-              <small>
-                #{turn.event.id} · {turn.event.created}
-              </small>
-            </div>
-          )}
-          <Transcript
-            name={name}
-            trace={turn}
-            fileKey={!turn.event.parent && fileKey}
-            retry={() => app.run('retryReview', { id: turn.event.id }, null, setError)}
-            decide={(token, approve) =>
-              app.run('disclose', { id: turn.event.id, token, approve }, null, setError)
-            }
-          />
-          {decision(turn.event.id)}
-        </div>
-      ))}
-      <form className="commandBox" onSubmit={submit}>
-        {error && <p role="alert">{error}</p>}
-        <div className="inline">
-          <textarea
-            aria-label={'Command ' + name}
-            placeholder={'Ask ' + name + ' to follow up on this input…'}
-            maxLength={8000}
-            value={text}
-            disabled={sending}
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) submit(e)
-            }}
-          />
-          <button className="primary" disabled={sending || !text.trim()}>
-            Send command
-          </button>
-        </div>
-      </form>
-    </dialog>
+    status && (
+      <p role="status">
+        <strong>{status}</strong>
+      </p>
+    )
   )
 }
 
-function Transcript({ name, trace, retry, decide, fileKey }) {
+export function Transcript({ app, name, trace, retry, fileKey }) {
   const rows = timeline(trace, { chat: true })
   const requests = trace.steps.filter((s) => s.proposerRequest)
   const modelRun = trace.steps.some((s) => s.decision || s.outcome === 'Agentic review queued')
@@ -434,12 +341,7 @@ function Transcript({ name, trace, retry, decide, fileKey }) {
       {rows.map((row, i) => {
         const { role, data, label, reason, questions, replies, answer, item, round } = row
         if (isReviewFailure(data)) return <ReviewFailure key={i} trace={trace} step={data} retry={retry} />
-        if (row.reply)
-          return (
-            <div key={i} className="bubble">
-              {label}
-            </div>
-          )
+        if (row.reply || item || data?.steer) return null
         if (data?.outcome === 'Command sent') return null
         if (data?.proposerRequest)
           return (
@@ -452,14 +354,23 @@ function Transcript({ name, trace, retry, decide, fileKey }) {
                 <summary>
                   <Zap />
                   <strong>Available tools</strong>
-                  <span>{data.tools.join(' · ')}</span>
+                  <span>{data.tools.map(toolLabel).join(' · ')}</span>
                   <ChevronRight />
                 </summary>
-                <pre>{data.tools.join('\n')}</pre>
+                <pre>{data.tools.map(toolLabel).join('\n')}</pre>
               </details>
             </React.Fragment>
           )
-        if (item) return <Disclosure key={item.token} item={item} decide={decide} />
+        if (row.warning && !replies)
+          return (
+            <div key={i} className="bubble me failed">
+              <strong>
+                {role} · {label}
+              </strong>
+              <p>{row.note}</p>
+              <More data={data} />
+            </div>
+          )
         if (replies)
           return (
             <div className="bubble me" key={i}>
@@ -472,13 +383,13 @@ function Transcript({ name, trace, retry, decide, fileKey }) {
           return (
             <div key={i}>
               {reason && <div className="bubble">{reason}</div>}
-              <Activity row={{ ...row, call: data.toolCall ? { tool: data.toolCall.name } : row.call }} />
+              <Activity row={row} app={app} />
               {questions?.length > 0 && <Questions questions={questions} />}
             </div>
           )
         return (
           <React.Fragment key={i}>
-            <Activity row={row} />
+            <Activity row={row} app={app} />
             {answer !== undefined && (
               <div className="bubble me">
                 <strong>{label}</strong>
@@ -488,7 +399,6 @@ function Transcript({ name, trace, retry, decide, fileKey }) {
           </React.Fragment>
         )
       })}
-      {trace.event.state === 'agent' && <p role="status">Review in progress…</p>}
     </>
   )
 }

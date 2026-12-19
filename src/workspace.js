@@ -4,10 +4,11 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   writeFileSync
 } from 'node:fs'
-import { join, dirname, resolve } from 'node:path'
+import { basename, join, dirname, relative, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { digest, editable, isDreamerFile, project, tools, validProject } from './policy.js'
 
@@ -176,6 +177,15 @@ function check(path, directory = false) {
   return !!info
 }
 
+function fixedFile(id, file) {
+  return (
+    /^(PROJECT|TASKS|NOTES|SUMMARY)\.md$/i.test(file) ||
+    (id === '@memory' &&
+      (keyFiles.some((name) => name.toLowerCase() === file.toLowerCase()) ||
+        /^dreamer\/dreams\//i.test(file)))
+  )
+}
+
 export class Workspace {
   constructor(root) {
     this.root = root
@@ -254,25 +264,97 @@ export class Workspace {
     const entries = []
     const visit = (prefix, depth) => {
       const base = dirname(this.path(prefix + 'placeholder', id))
+      const revisions = []
       for (const name of readdirSync(base).sort()) {
         if (!safeName(name)) continue
         const file = prefix + name
         const stat = lstatSync(join(base, name), { throwIfNoEntry: false })
-        if (stat?.isDirectory() && depth < 12) {
-          entries.push({ file, folder: true })
-          visit(file + '/', depth + 1)
-        } else if (stat?.isFile() && stat.nlink === 1) {
+        if (!stat) continue
+        const identity = [name, stat.dev, stat.ino, stat.ctimeMs, stat.size]
+        revisions.push(identity)
+        if (stat.isDirectory() && depth < 12) {
+          const folder = {
+            file,
+            folder: true,
+            deletable: !(id === '@memory' && /^dreamer(?:$|\/dreams(?:\/|$))/i.test(file))
+          }
+          entries.push(folder)
+          identity.push(visit(file + '/', depth + 1))
+          folder.revision = digest(JSON.stringify(identity))
+        } else if (stat.isFile() && stat.nlink === 1) {
           entries.push({
             file,
+            movable: !fixedFile(id, file),
+            revision: digest([stat.dev, stat.ino, stat.ctimeMs, stat.size].join(':')),
             modified: stat.mtimeMs,
             size: stat.size,
             editable: editable(file) && stat.size <= 500000
           })
         }
       }
+      return digest(JSON.stringify(revisions))
     }
     visit('', 1)
     return entries
+  }
+
+  trashPath(file, trashId, create = false) {
+    const trash = join(this.root, 'trash')
+    const dir = join(trash, trashId)
+    for (const path of [trash, dir]) {
+      if (!check(path, true) && create) mkdirSync(path, { mode: 0o700 })
+    }
+    const target = join(dir, basename(file))
+    if (create && check(target)) throw Error('Trash destination already exists')
+    return target
+  }
+
+  // Reuse managed path validation even with isolation off. A lexical prefix
+  // alone would treat a symlink to a host folder as part of the project.
+  inside({ file, call, sandbox = true }) {
+    if (sandbox) return true
+    try {
+      const local = relative(this.hostPath('.', call.project), file)
+      return resolve(this.path(local, call.project)) === file
+    } catch {
+      return false
+    }
+  }
+
+  removal(path) {
+    if (!check(path)) throw Error('Missing file')
+    const local = relative(realpathSync(this.root), realpathSync(path))
+    const managed = /^(memory|projects\/[^/]+)\/(.+)$/i.exec(local)
+    if (managed && fixedFile(managed[1].toLowerCase() === 'memory' ? '@memory' : '', managed[2]))
+      throw Error('Protected workspace file')
+    const { dev, ino, ctimeMs } = lstatSync(path)
+    if (dev !== lstatSync(this.root).dev) throw Error('Cannot move a file across volumes to workspace trash')
+    return { dev, ino, ctimeMs }
+  }
+
+  relocate({ id, file, revision }, destination, trashId, folder = false) {
+    const entries = this.inventory(id)
+    const source = entries.find((e) => e.file === file)
+    const allowed = folder ? trashId && source?.folder && source.deletable : source?.movable
+    if (!allowed || source.revision !== revision)
+      throw Error('Entry changed or protected. Refresh and try again.')
+    const from = this.path(file, id)
+    let to
+    if (trashId) {
+      to = this.trashPath(file, trashId, true)
+    } else {
+      to = this.path(destination, id)
+      const parent = destination.split('/').slice(0, -1).join('/')
+      if (parent && !entries.some((e) => e.folder && e.file === parent))
+        throw Error('Choose an existing folder')
+      if (
+        fixedFile(id, destination) ||
+        (id === '@memory' && isDreamerFile(file) !== isDreamerFile(destination))
+      )
+        throw Error('Choose a different name or keep the file in its memory area')
+      if (lstatSync(to, { throwIfNoEntry: false })) throw Error('That name is already in use')
+    }
+    renameSync(from, to)
   }
 
   folder(file, id) {
@@ -331,6 +413,8 @@ export class Workspace {
         throw Error('Unavailable workspace document')
     }
     const isolation = workspace && !sandbox ? { sandbox: false } : {}
+    if (call.tool === 'workspace.rm')
+      isolation.removal = this.removal(sandbox ? this.path(file, call.project) : file)
     const before = this.readPlan({ file, call, ...isolation })
     return {
       event,
@@ -342,8 +426,26 @@ export class Workspace {
     }
   }
 
-  install(plan) {
+  removalCurrent(plan) {
     const path = plan.sandbox === false ? plan.file : this.path(plan.file, plan.call.project)
+    const stat = lstatSync(path, { throwIfNoEntry: false })
+    return stat && ['dev', 'ino', 'ctimeMs'].every((key) => stat[key] === plan.removal[key])
+  }
+
+  removed(plan, token) {
+    const path = this.trashPath(plan.file, token)
+    if (!check(path)) return false
+    const { dev, ino } = lstatSync(path)
+    return (
+      dev === plan.removal.dev &&
+      ino === plan.removal.ino &&
+      digest(this.readPlan({ file: path, sandbox: false })) === plan.base
+    )
+  }
+
+  install(plan, token) {
+    const path = plan.sandbox === false ? plan.file : this.path(plan.file, plan.call.project)
+    if (plan.removal) return renameSync(path, this.trashPath(plan.file, token, true))
     mkdirSync(dirname(path), { recursive: true })
     check(path)
     const tmp = join(dirname(path), '.' + randomUUID())

@@ -3,10 +3,10 @@ import { Clock3, Moon, Play, ArrowUpRight, MessagesSquare, X, ChevronDown } from
 
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
 const zones = Intl.supportedValuesOf('timeZone')
-function ChatButton({ event, open }) {
+function ChatButton({ event, go }) {
   if (!event) return null
   return (
-    <button className="secondary" onClick={() => open({ type: 'trace', id: event.id, chat: true })}>
+    <button className="secondary" onClick={() => go('Chat', event.id)}>
       <MessagesSquare />
       View Schedule chat
     </button>
@@ -23,6 +23,7 @@ function Job({ job, app, close }) {
     return () => node.close()
   }, [])
   const { repeat = job.days?.length === 7 ? 'daily' : 'weekly', days = [], date, timeZone = zone } = draft
+  const file = repeat === 'file'
   const recurring = repeat !== 'once'
   const update = (values) => set({ ...draft, ...values })
   const toggle = (key, label, value = draft[key] ?? false, change = () => update({ [key]: !value })) => (
@@ -41,6 +42,11 @@ function Job({ job, app, close }) {
   )
   const save = () => {
     const data = { ...draft, repeat, timeZone, base }
+    if (file) {
+      for (const key of ['time', 'date', 'endDate', 'timeZone']) delete data[key]
+    } else {
+      for (const key of ['inputId', 'fileHash', 'watchRevision']) delete data[key]
+    }
     if (repeat !== 'weekly') delete data.days
     if (!recurring || !data.endDate) delete data.endDate
     run('job', data, () => {
@@ -72,104 +78,144 @@ function Job({ job, app, close }) {
           onChange={(e) => update({ title: e.target.value })}
         />
         <div className="scheduleGroup">
-          {toggle('repeat', 'Repeat task', recurring, () => update({ repeat: recurring ? 'once' : 'daily' }))}
-          {recurring && (
-            <label className="scheduleRow">
-              Repeat
-              <select aria-label="Repeat" value={repeat} onChange={(e) => update({ repeat: e.target.value })}>
-                {['Daily', 'Weekly', 'Monthly', 'Yearly'].map((x) => (
-                  <option key={x} value={x.toLowerCase()}>
-                    {x}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          {repeat === 'weekly' && (
-            <div className="scheduleRow">
-              On
-              <div className="days">
-                {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((d, i) => (
-                  <button
-                    key={d}
-                    aria-pressed={days.includes(i)}
-                    className={days.includes(i) ? 'chosen' : ''}
-                    onClick={() =>
-                      update({ days: days.includes(i) ? days.filter((n) => n !== i) : [...days, i] })
-                    }
-                  >
-                    {d}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
           <label className="scheduleRow">
-            {recurring ? 'Start date' : 'Date'}
-            <input
-              type="date"
-              value={date || ''}
-              onChange={(e) => update({ date: e.target.value || undefined })}
-            />
+            Run on
+            <select
+              aria-label="Schedule trigger"
+              value={file ? 'file' : 'clock'}
+              onChange={(e) =>
+                update(
+                  e.target.value === 'file'
+                    ? { repeat: 'file' }
+                    : { repeat: 'daily', time: draft.time || '09:00' }
+                )
+              }
+            >
+              <option value="clock">Date and time</option>
+              <option value="file">File change</option>
+            </select>
           </label>
-          <label className="scheduleRow">
-            Time
-            <span>
-              <input
-                aria-label="Task time"
-                type="time"
-                value={draft.time}
-                onChange={(e) => update({ time: e.target.value })}
-              />{' '}
-              {timeZone === 'Europe/London' ? 'United Kingdom Time' : timeZone.replaceAll('_', ' ')}
-            </span>
-          </label>
-          {recurring && (
+          {file ? (
             <label className="scheduleRow">
-              End repeat
-              <select
-                aria-label="End repeat"
-                value={draft.endDate === undefined ? 'never' : 'date'}
-                onChange={(e) => update({ endDate: e.target.value === 'never' ? undefined : date || '' })}
-              >
-                <option value="never">Never</option>
-                <option value="date">On date</option>
-              </select>
-            </label>
-          )}
-          {recurring && draft.endDate !== undefined && (
-            <label className="scheduleRow">
-              End date
+              File input #
               <input
-                aria-label="End date"
-                type="date"
-                min={date}
-                value={draft.endDate}
-                onChange={(e) => update({ endDate: e.target.value })}
+                type="number"
+                min="1"
+                aria-label="File input number"
+                value={draft.inputId || ''}
+                onChange={(e) => update({ inputId: Number(e.target.value) })}
               />
             </label>
+          ) : (
+            <>
+              {toggle('repeat', 'Repeat task', recurring, () =>
+                update({ repeat: recurring ? 'once' : 'daily' })
+              )}
+              {recurring && (
+                <label className="scheduleRow">
+                  Repeat
+                  <select
+                    aria-label="Repeat"
+                    value={repeat}
+                    onChange={(e) => update({ repeat: e.target.value })}
+                  >
+                    {['Daily', 'Weekly', 'Monthly', 'Yearly'].map((x) => (
+                      <option key={x} value={x.toLowerCase()}>
+                        {x}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {repeat === 'weekly' && (
+                <div className="scheduleRow">
+                  On
+                  <div className="days">
+                    {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((d, i) => (
+                      <button
+                        key={d}
+                        aria-pressed={days.includes(i)}
+                        className={days.includes(i) ? 'chosen' : ''}
+                        onClick={() =>
+                          update({ days: days.includes(i) ? days.filter((n) => n !== i) : [...days, i] })
+                        }
+                      >
+                        {d}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <label className="scheduleRow">
+                {recurring ? 'Start date' : 'Date'}
+                <input
+                  type="date"
+                  value={date || ''}
+                  onChange={(e) => update({ date: e.target.value || undefined })}
+                />
+              </label>
+              <label className="scheduleRow">
+                Time
+                <span>
+                  <input
+                    aria-label="Task time"
+                    type="time"
+                    value={draft.time}
+                    onChange={(e) => update({ time: e.target.value })}
+                  />{' '}
+                  {timeZone === 'Europe/London' ? 'United Kingdom Time' : timeZone.replaceAll('_', ' ')}
+                </span>
+              </label>
+              {recurring && (
+                <label className="scheduleRow">
+                  End repeat
+                  <select
+                    aria-label="End repeat"
+                    value={draft.endDate === undefined ? 'never' : 'date'}
+                    onChange={(e) => update({ endDate: e.target.value === 'never' ? undefined : date || '' })}
+                  >
+                    <option value="never">Never</option>
+                    <option value="date">On date</option>
+                  </select>
+                </label>
+              )}
+              {recurring && draft.endDate !== undefined && (
+                <label className="scheduleRow">
+                  End date
+                  <input
+                    aria-label="End date"
+                    type="date"
+                    min={date}
+                    value={draft.endDate}
+                    onChange={(e) => update({ endDate: e.target.value })}
+                  />
+                </label>
+              )}
+            </>
           )}
         </div>
         <details>
           <summary>
             Advanced <ChevronDown />
           </summary>
-          <div className="scheduleGroup">
-            <label className="scheduleRow">
-              Time zone
-              <select
-                aria-label="Time zone"
-                value={timeZone}
-                onChange={(e) => update({ timeZone: e.target.value })}
-              >
-                {[...new Set(['UTC', zone, timeZone, ...zones])].map((z) => (
-                  <option key={z} value={z}>
-                    {z === 'Europe/London' ? 'United Kingdom Time' : z.replaceAll('_', ' ')}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
+          {!file && (
+            <div className="scheduleGroup">
+              <label className="scheduleRow">
+                Time zone
+                <select
+                  aria-label="Time zone"
+                  value={timeZone}
+                  onChange={(e) => update({ timeZone: e.target.value })}
+                >
+                  {[...new Set(['UTC', zone, timeZone, ...zones])].map((z) => (
+                    <option key={z} value={z}>
+                      {z === 'Europe/London' ? 'United Kingdom Time' : z.replaceAll('_', ' ')}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
           <div className="scheduleGroup">{toggle('newChat', 'Start each run in new chat')}</div>
         </details>
         <div className="scheduleGroup">
@@ -207,10 +253,12 @@ function Job({ job, app, close }) {
           className="primary"
           disabled={
             !draft.title.trim() ||
-            !draft.time ||
-            (repeat === 'weekly' && !days.length) ||
-            (!date && !['daily', 'weekly'].includes(repeat)) ||
-            (recurring && draft.endDate !== undefined && (!draft.endDate || draft.endDate < date)) ||
+            (file
+              ? !(draft.inputId > 0 && Number.isSafeInteger(draft.inputId))
+              : !draft.time ||
+                (repeat === 'weekly' && !days.length) ||
+                (!date && !['daily', 'weekly'].includes(repeat)) ||
+                (recurring && draft.endDate !== undefined && (!draft.endDate || draft.endDate < date))) ||
             draft === job
           }
           onClick={save}
@@ -222,7 +270,7 @@ function Job({ job, app, close }) {
   )
 }
 function ScheduleCard({ job, app }) {
-  const { open, events } = app
+  const { open, events, go } = app
   const [editing, edit] = useState(false)
   const runs = events.filter((e) => e.topic === 'task.due' && e.metadata.job.id === job.id)
   const [selected, select] = useState()
@@ -244,7 +292,9 @@ function ScheduleCard({ job, app }) {
         <div className="grow">
           <strong>{job.title}</strong>
           <sub>
-            {cadence} · {job.time} {job.timeZone || zone}
+            {repeat === 'file'
+              ? 'File changes · Input #' + job.inputId
+              : cadence + ' · ' + job.time + ' ' + (job.timeZone || zone)}
             {job.endDate ? ' · Ends ' + job.endDate : ''} ·{' '}
             {app.projects.find((p) => p.id === job.target)?.name}
           </sub>
@@ -269,7 +319,7 @@ function ScheduleCard({ job, app }) {
             Run #{last.id}
             <ArrowUpRight />
           </button>
-          <ChatButton event={last} open={open} />
+          <ChatButton event={last} go={go} />
         </div>
       )}
       {editing && <Job app={app} job={job} close={() => edit(false)} />}

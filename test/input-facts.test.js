@@ -1,7 +1,26 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { calendarFacts, fileFacts, inputNote } from '../src/input-facts.js'
+import { calendarFacts, fileFacts, inputNote, isUpcoming } from '../src/input-facts.js'
 import { inputIntro } from '../src/prompts.js'
+
+test('isUpcoming judges stamped and date-only starts against now', () => {
+  const utcNow = Date.UTC(2026, 11, 17, 12)
+  assert.ok(isUpcoming('2026-12-17T13:00:00Z', utcNow))
+  assert.ok(!isUpcoming('2026-12-17T11:00:00Z', utcNow))
+  const localNow = new Date(2026, 11, 17, 12).getTime()
+  assert.ok(isUpcoming('2026-12-17T13:00:00', localNow))
+  assert.ok(!isUpcoming('2026-12-17T11:00:00', localNow))
+  // A date-only stamp covers the whole day: today already counts.
+  assert.ok(isUpcoming('2026-12-17', localNow))
+  assert.ok(!isUpcoming('2026-12-16', localNow))
+  assert.ok(isUpcoming('2026-12-18', localNow))
+  assert.ok(!isUpcoming('not-a-stamp', localNow))
+  // A horizon caps the window; without one any future start counts.
+  assert.ok(isUpcoming('2026-12-17T13:00:00', localNow, 3600000))
+  assert.ok(!isUpcoming('2026-12-17T13:00:00', localNow, 1800000))
+  assert.ok(!isUpcoming('2026-12-18', localNow, 3600000))
+  assert.ok(isUpcoming('2026-12-18', localNow, 86400000))
+})
 
 test('calendar UTC stamps validate and keep their zone', () => {
   const facts = calendarFacts('DTSTART:20261217T090000Z\r\nDTEND:20261217T100000Z')

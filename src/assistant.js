@@ -1,3 +1,7 @@
+import { chatHistory } from './chat-history.js'
+import { bindFile } from './jobs.js'
+import { turnContext } from './settings.js'
+import { toolCatalog } from './tool-catalog.js'
 import { inputSearch } from './input-search.js'
 import { activeModels } from './models.js'
 import { runAgents } from './agents.js'
@@ -8,30 +12,17 @@ import { keyContext } from './workspace.js'
 import { outputs, validateOutput } from './connectors.js'
 
 export const localCommand =
-  /^(?:(?:tasks|projects|tools|approvals)\??$|(?:task|done|note|remember|schedule(?=\s+\d\d:\d\d\s)|read|fact:|preference:|correction:)\s)/i
+  /^(?:(?:tasks|projects|tools|approvals)\??$|(?:task|done|note|remember|watch(?=\s+(?:input\s*#?|#)\d+\s)|schedule(?=\s+\d\d:\d\d\s)|read|fact:|preference:|correction:)\s)/i
 const schemas = {
-  'schedules.create':
-    'project=@config,target=project id,title=instructions up to 4000 characters,time=HH:MM,repeat=once/daily/weekly/monthly/yearly,date=YYYY-MM-DD start (required for once/monthly/yearly),days=weekday numbers Sunday 0 to Saturday 6 for weekly,optional endDate=inclusive YYYY-MM-DD for repeats (omit for never),timeZone=IANA zone,newChat=boolean for a fresh chat per run',
-  'projects.add_task': 'project,title',
-  'projects.complete_task': 'project,title (exact open task text without metadata)',
-  'projects.add_note': 'project,title',
-  'memory.add': 'project=@memory,title',
   'email.send': 'to,title,body',
   'calendar.create': 'title,start,end (UTC ISO including milliseconds)',
   'files.create': 'name,body',
   'folders.create': 'name'
 }
+// Internal tools come directly from the shared schemas. Only connected
+// outputs need a separate entry per enabled destination.
 export function capabilities(app) {
-  const config = app.options()
-  const list = [
-    'schedules.create',
-    'projects.add_task',
-    'projects.complete_task',
-    'projects.add_note',
-    'memory.add'
-  ]
-    .filter((tool) => config[tool] !== 'off')
-    .map((tool) => ({ tool, fields: schemas[tool] }))
+  const list = []
   for (const c of app.files.connections()) {
     if (!c.enabled) continue
     for (const tool of outputs[c.type] || []) {
@@ -56,6 +47,31 @@ export function localTurn(app, event, meta) {
   const project = meta.project || app.options().fallback
   const answer = (reply) => {
     app.bus.log(event.id, { actor: 'pa', reply })
+  }
+  const watch = /^watch\s+(?:input\s*#?|#)(\d+)\s+([\s\S]+)$/i.exec(text)
+  if (watch) {
+    const inputId = Number(watch[1])
+    const binding = bindFile(app, inputId, project)
+    if (!binding) return answer('Choose a retained file input from an enabled watcher in this project.')
+    const call = {
+      tool: 'schedules.create',
+      project: '@config',
+      target: project,
+      repeat: 'file',
+      inputId,
+      title: watch[2],
+      ...binding
+    }
+    if (decide(app.options(), 'pa', call) === 'off')
+      return answer('Check schedule permissions and use up to 4000 characters.')
+    answer(
+      'Schedule for future edits to the file from Input #' +
+        inputId +
+        ' in ' +
+        project +
+        '. Each run has its own output permissions.'
+    )
+    return call
   }
   if (/^schedule\s/i.test(text)) {
     const [, time, title] = /^schedule\s+(\d\d:\d\d)\s+(.+)$/i.exec(text) || []
@@ -118,9 +134,15 @@ export function localTurn(app, event, meta) {
   if (/^approvals\??$/i.test(text)) return answer(app.pending().length + ' pending.')
   if (/^tools\??$/i.test(text))
     return answer(
-      capabilities(app)
-        .map((c) => [c.name, c.tool].filter(Boolean).join(' · '))
-        .join('\n') || 'No outputs enabled.'
+      toolCatalog({
+        projects: [...app.files.projects(), '@memory'],
+        options: app.options(),
+        connections: capabilities(app),
+        bash: process.platform === 'darwin',
+        jev: !!activeModels(app.files.connections()).readers.jev
+      })
+        .map(({ label, status }) => label + ' · ' + status)
+        .join('\n')
     )
   if (/^read /i.test(text)) {
     const [, id, file] = /^read\s+(\S+)\s+(.+)$/i.exec(text) || []
@@ -138,39 +160,57 @@ export function localTurn(app, event, meta) {
 }
 
 export const modelSignature = (c) => digest(JSON.stringify(c))
+export function turnPolicy(app) {
+  const options = app.options()
+  const signature = (config) =>
+    modelSignature([turnContext(config), app.files.connections(), app.extraFiles(), app.files.projects()])
+  const binding = signature(options)
+  function refresh() {
+    const current = app.options()
+    if (signature(current) !== binding) return false
+    // The agent and its validators share this turn's options object.
+    Object.assign(options, current)
+    return true
+  }
+  return { options, binding, refresh }
+}
+
+// A failed chat may have already run a command or staged a child operation.
+// Never infer that those effects are safe to repeat from a model's reply.
+export function canRepeatChat(bus, id, steps) {
+  return (
+    !steps.some((s) => s.bash || s.toolCall?.name === 'bash' || s.outcome === 'Running approved bash') &&
+    !bus.one('SELECT 1 FROM operations WHERE event=?', id) &&
+    !bus.one('SELECT 1 FROM events WHERE parent=? OR origin=?', id, 'retry/' + id) &&
+    !bus.one("SELECT 1 FROM interviews WHERE event=? AND pending!='[]'", id)
+  )
+}
+
+export function canRetryChat(bus, event, steps) {
+  const last = steps.at(-1)
+  return (
+    event.topic === 'chat.received' &&
+    event.state === 'done' &&
+    !!event.metadata.model &&
+    !!event.metadata.text &&
+    last?.actor === 'pa' &&
+    !!last.error &&
+    canRepeatChat(bus, event.id, steps)
+  )
+}
+
 export async function assistantTurn(live, event) {
   const { app, b } = live
   const meta = JSON.parse(event.metadata)
-  const history = b
-    .all(
-      `SELECT e.id,e.metadata,o.state FROM events e LEFT JOIN operations o ON o.event=e.id
-    WHERE e.topic='chat.received' AND e.id<? AND COALESCE(json_extract(e.metadata,'$.thread'),'main')=?
-    ORDER BY e.id DESC LIMIT 16`,
-      event.id,
-      meta.thread
-    )
-    .reverse()
-    .map((row) => {
-      const steps = b.trace(row.id).steps
-      return {
-        user: JSON.parse(row.metadata).text.slice(0, 2000),
-        assistant: steps.find((s) => s.reply)?.reply?.slice(0, 2000),
-        tool: steps.find((s) => s.selected)?.selected?.tool,
-        result: row.state
-      }
-    })
+  const { history, afterReply } = chatHistory(b, event, meta.thread ?? 'main')
   const models = activeModels(app.files.connections())
-  const options = app.options()
+  const { options, binding, refresh } = turnPolicy(app)
   const projects = [...app.files.projects(), '@memory']
   const grants = app.extraFiles()
   const extras = options.workspaceTools ? extraNames(grants) : []
-  const connections = capabilities(app).filter((c) => c.connection)
-  const binding = () =>
-    modelSignature([app.options(), app.files.connections(), app.extraFiles(), app.files.projects()])
-  const initial = binding()
+  const connections = capabilities(app)
   const eligible = () => {
-    if (!options.chat || !app.modelActive(meta.model) || initial !== binding())
-      throw Error('Workspace access changed')
+    if (!options.chat || !app.modelActive(meta.model) || !refresh()) throw Error('Workspace access changed')
     return true
   }
   const request = meta.text || 'Continue only the last requested work, considering the recorded tool result.'
@@ -190,15 +230,14 @@ export async function assistantTurn(live, event) {
     source: event.topic,
     description: request,
     meta: { ...meta, worker: event.topic, name: meta.thread },
-    memory: options['memory.note'] !== 'off',
-    task: options['projects.create_task'] !== 'off',
     eligible,
     search: inputSearch(app, event.id, models, meta.project),
     actions: {
+      displayProject: meta.project || options.fallback,
       options,
       connections,
       extras,
-      binding: initial,
+      binding,
       bash: !options.sandbox || process.platform === 'darwin',
       context: {
         worker: event.topic,
@@ -218,6 +257,7 @@ export async function assistantTurn(live, event) {
           args,
           approved
         ),
+      bindFile: (id, target) => bindFile(app, id, target),
       validate: (call) => {
         if (decide(options, 'pa', call) === 'off') throw Error('Invalid proposal')
       },
@@ -236,10 +276,10 @@ export async function assistantTurn(live, event) {
           : app.planCall(event, 'pa', proposal.call).policy,
       approvalBlocked: () => app.approvalBlocked(event),
       // Single and batched calls share this execution path.
-      submit: async (proposals) => {
+      submit: async (proposals, replacement) => {
         let staged
         try {
-          staged = live.stageProposals(event, proposals, 'pa')
+          staged = live.stageProposals(event, proposals, 'pa', replacement)
           app.flushWrites()
         } catch (error) {
           if (!error.approvalPending) throw error
@@ -253,4 +293,5 @@ export async function assistantTurn(live, event) {
       }
     }
   })
+  afterReply()
 }
