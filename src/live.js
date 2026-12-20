@@ -1,5 +1,7 @@
+import { SourceMonitor } from './source-monitor.js'
+import { signature, identity, modelError, cleanError, location } from './connection-context.js'
 import { browserFailure, executionFeedback, watchedFailure } from './tool-feedback.js'
-import { available, pluginTools, plugins, hasTrigger, searchTools } from './plugins.js'
+import { available, pluginTools, plugins, searchTools } from './plugins.js'
 import { editableCapture, watchedBinding, prepareWatchedEdit, applyWatchedEdit } from './watched-edit.js'
 import { recentDecisions } from './outcomes.js'
 import { inputSearch } from './input-search.js'
@@ -15,9 +17,9 @@ import {
   canRepeatChat,
   canRetryChat
 } from './assistant.js'
-import { fileContext, fileChange, capture, revision } from './file-input.js'
-import { calendarFacts, inputNote, isUpcoming } from './input-facts.js'
-import { workerRuns, fileIdentity, taskJobs, bindFile } from './jobs.js'
+import { fileContext, revision } from './file-input.js'
+import { inputNote } from './input-facts.js'
+import { workerRuns, fileIdentity, bindFile } from './jobs.js'
 import { runAgents, textLimit } from './agents.js'
 import {
   dream,
@@ -32,7 +34,7 @@ import {
 import { keyContext } from './workspace.js'
 import { randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
-import { lstatSync, realpathSync, readFileSync, writeFileSync, existsSync, renameSync, watch as fsWatch } from 'node:fs'
+import { lstatSync, realpathSync, readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs'
 import {
   fields,
   outputs,
@@ -51,7 +53,6 @@ import {
 import { digest, decide, proposalError } from './policy.js'
 import { approvalRows, pendingApproval, revisionTarget } from './bus.js'
 
-const signature = (c) => digest(JSON.stringify(c))
 // Keep the cursor digest local. A model can refer only to this input's file,
 // even if another watcher has the same relative name.
 function watchedFile(bus, source, raw, home, options) {
@@ -90,54 +91,6 @@ function watchedFile(bus, source, raw, home, options) {
   }
 }
 
-const identity = (c) =>
-  JSON.stringify([
-    c.type,
-    c.host,
-    c.port,
-    c.user,
-    c.mailbox,
-    c.smtp,
-    c.smtpPort,
-    c.from,
-    c.path,
-    c.url,
-    ...(plugins[c.type]?.identity ?? []).map((key) => c[key])
-  ])
-const location = (c) =>
-  c.type === 'mail' ? c.from + ' via ' + c.smtp : c[plugins[c.type]?.destination] || c.path || c.url || c.name
-function modelError(error) {
-  if (error.message === 'Workspace access changed') return 'Workspace permissions changed. Please ask again.'
-  if (
-    /^(Invalid |Expected one offered|Unknown input|Input match|Unavailable |Unexpected arguments|Malformed tool)/.test(
-      error.message
-    )
-  )
-    return 'The model requested an invalid or unavailable tool or argument. Check the tool history and try again.'
-  if (error.name === 'TimeoutError') return 'Model timed out. Check that the server has loaded the model.'
-  if (/^HTTP (401|403)$/.test(error.message)) return 'Check the model API key and permissions.'
-  if (error.message === 'HTTP 404') return 'Check the model ID and API base URL (usually ending in /v1).'
-  if (
-    error instanceof SyntaxError ||
-    /^(Invalid PA response|Invalid model (choice|response|reply)|Expected one complete model response)$/.test(
-      error.message
-    )
-  )
-    return 'Unexpected model response. Check the API format and model capabilities.'
-  return cleanError(error.cause?.code ? error.cause : error)
-}
-const cleanError = (error) =>
-  /^HTTP \d+$|^Watch outside|^Select an existing|^Watch a smaller/.test(error.message)
-    ? error.message
-    : {
-        EAUTH: 'Authentication failed',
-        ENOTFOUND: 'Host not found',
-        ECONNREFUSED: 'Connection refused',
-        ENOENT: 'Path missing',
-        EEXIST: 'Already exists',
-        EACCES: 'Permission denied'
-      }[error.code] || 'Check endpoint, credentials and connectivity'
-
 export class Vault {
   constructor(root, codec) {
     this.file = join(root, 'config', 'credentials.json')
@@ -175,7 +128,7 @@ export class Live {
     this.home = home
     this.vault = new Vault(app.files.root, codec)
     this.b = app.bus
-    app.onFileWrite = (write) => this.recordFileWrite(write)
+    app.onFileWrite = (write) => this.sources.recordFileWrite(write)
     this.api = { poll, deliver, complete, jevChoice, jevBatch, proposerTurn, mailboxIdle, ...adapters }
     // Runtime transport settings must never alter connection identities or interview bindings.
     for (const name of ['poll', 'complete', 'jevChoice', 'jevBatch', 'proposerTurn']) {
@@ -190,10 +143,7 @@ export class Live {
     // The desktop shell sets this to push owner-view refreshes right after a
     // sync ingests changes, so new inputs appear without waiting for a tick.
     this.notify = null
-    this.watchers = new Map()
-    this.idles = new Map()
-    this.touchTimers = new Map()
-    this.waitTimers = new Map()
+    this.sources = new SourceMonitor(this)
     this.b.db
       .exec(`CREATE TABLE IF NOT EXISTS file_baseline(source TEXT, key TEXT, snapshot TEXT, PRIMARY KEY(source,key));
       CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, target TEXT, cursor TEXT, checked INTEGER, status TEXT);
@@ -285,459 +235,29 @@ export class Live {
       next.push(c)
     }
     this.app.save('@config', 'connections.json', old, JSON.stringify(next, null, 2) + '\n')
-    this.armWatchers()
-    this.armIdles()
+    this.sources.arm()
     const retargeted = remove || !prior || identity(prior) !== identity(this.find(id))
-    if (retargeted || !this.find(id)?.enabled) this.b.transaction(() => this.clearWait(id))
+    if (retargeted || !this.find(id)?.enabled) this.b.transaction(() => this.sources.clearWait(id))
     if (retargeted) {
       this.b.run('DELETE FROM file_baseline WHERE source=?', id)
       this.b.run('DELETE FROM sources WHERE id=?', id)
     } else this.b.run('UPDATE sources SET checked=0 WHERE id=?', id)
     return id
   }
-  // Native folder events accelerate detection; polling stays the correctness baseline.
-  armWatchers() {
-    for (const c of this.list())
-      if (c.type === 'watcher') this.armWatch(c)
-      else this.stopWatch(c.id)
+  sync(id, action) {
+    return this.sources.sync(id, action)
   }
-  armWatch(c) {
-    const sig = digest(JSON.stringify([c.path, c.enabled]))
-    if (this.watchers.get(c.id)?.sig === sig) return
-    this.stopWatch(c.id)
-    if (!c.enabled) return
-    try {
-      const { path, folder } = watchPath(c, this.home)
-      if (!folder) return
-      const watcher = fsWatch(path, { recursive: true }, () => this.touch(c.id))
-      watcher.on('error', () => this.stopWatch(c.id))
-      this.watchers.set(c.id, { sig, watcher })
-    } catch {
-      // Polling alone still covers the connection.
-    }
-  }
-  stopWatch(id) {
-    const current = this.watchers.get(id)
-    this.watchers.delete(id)
-    clearTimeout(this.touchTimers.get(id))
-    this.touchTimers.delete(id)
-    current?.watcher.close()
-  }
-  touch(id) {
-    clearTimeout(this.touchTimers.get(id))
-    this.touchTimers.set(
-      id,
-      setTimeout(() => {
-        this.touchTimers.delete(id)
-        const c = this.find(id)
-        if (c?.enabled && !this.busy.has(id)) this.sync(id).catch(() => {})
-      }, 300)
-    )
-  }
-  // IDLE pushes accelerate mail detection; the interval poll remains the baseline.
-  armIdles() {
-    for (const c of this.list())
-      if (c.type === 'mail') this.armIdle(c)
-      else this.stopIdle(c.id)
-  }
-  armIdle(c) {
-    const sig = digest(JSON.stringify([c.host, c.port, c.user, c.mailbox, c.enabled]))
-    if (this.idles.get(c.id)?.sig === sig) return
-    this.stopIdle(c.id)
-    if (!c.enabled) return
-    try {
-      const controller = new AbortController()
-      this.idles.set(c.id, { sig, controller })
-      this.api.mailboxIdle(c, this.vault.read(c), () => this.touch(c.id), controller.signal).catch(() => {})
-    } catch {
-      // Polling alone still covers the connection.
-    }
-  }
-  stopIdle(id) {
-    const current = this.idles.get(id)
-    this.idles.delete(id)
-    current?.controller.abort()
+  backfill(id, count) {
+    return this.sources.backfill(id, count)
   }
   stop() {
-    for (const id of [...this.watchers.keys()]) this.stopWatch(id)
-    for (const id of [...this.idles.keys()]) this.stopIdle(id)
-    for (const id of [...this.waitTimers.keys()]) {
-      clearTimeout(this.waitTimers.get(id))
-      this.waitTimers.delete(id)
-    }
-  }
-  // Watcher debounce: detected changes wait a configurable quiet period before
-  // ingestion so write bursts settle into one batch. The deadline is stored in
-  // source_waits and shown as a countdown in the source status; a newer change
-  // restarts it. The interval poll re-arms a timer lost with a restart.
-  holdWatch(c, response) {
-    const delay = this.app.options().watcherDelay
-    if (c.type !== 'watcher' || !(delay > 0) || !response.records.length) return null
-    const fingerprint = digest(JSON.stringify(response.cursor))
-    const wait = this.b.one('SELECT deadline,fingerprint,note FROM source_waits WHERE source=?', c.id)
-    if (wait?.fingerprint === fingerprint) {
-      const left = wait.deadline - Date.now()
-      if (left <= 0) return null
-      this.armWaitTimer(c.id, left)
-      return 'Waiting · ' + wait.note
-    }
-    const note = `${response.records.length} input(s) detected`
-    this.b.transaction(() => {
-      // Keep the path hash out of public metadata. Repeated writes retain the event ID.
-      const waiting = this.waitingFiles(c.id)
-      for (const record of response.records) {
-        if (waiting.delete(record.key)) continue
-        const meta = this.app.inputMetadata(c, record, false)
-        const { id } = this.b.publish('file.changed', 'watcher/' + randomUUID(), meta)
-        this.b.run("UPDATE events SET state='waiting' WHERE id=?", id)
-        this.b.run('INSERT INTO waiting_files VALUES(?,?,?)', c.id, record.key, id)
-        this.b.log(id, { state: 'waiting' })
-      }
-      this.finishUnused(waiting)
-      this.b.run(
-        'INSERT OR REPLACE INTO source_waits VALUES(?,?,?,?)',
-        c.id,
-        Date.now() + delay * 1000,
-        fingerprint,
-        note
-      )
-    })
-    this.armWaitTimer(c.id, delay * 1000)
-    this.notify?.()
-    return 'Waiting · ' + note
-  }
-  armWaitTimer(id, ms) {
-    clearTimeout(this.waitTimers.get(id))
-    this.waitTimers.set(
-      id,
-      setTimeout(() => {
-        this.waitTimers.delete(id)
-        this.sync(id).catch(() => {})
-      }, ms)
-    )
-  }
-  waitingFiles(source) {
-    return new Map(
-      this.b
-        .all('SELECT key,event FROM waiting_files WHERE source=?', source)
-        .map(({ key, event }) => [key, event])
-    )
-  }
-  // Reverted, suppressed or cancelled changes never enter the processing queue.
-  finishUnused(waiting) {
-    for (const id of waiting.values()) {
-      this.b.run("UPDATE events SET state='no_action_needed' WHERE id=?", id)
-      this.b.log(id, { state: 'no_action_needed', outcome: 'No action needed' })
-      this.b.run('DELETE FROM waiting_files WHERE event=?', id)
-    }
-  }
-  clearWait(id) {
-    this.finishUnused(this.waitingFiles(id))
-    clearTimeout(this.waitTimers.get(id))
-    this.waitTimers.delete(id)
-    this.b.run('DELETE FROM source_waits WHERE source=?', id)
-  }
-
-  async sync(id, action = 'sync') {
-    const c = this.find(id)
-    if (!c || this.busy.has(id)) throw Error('Connection busy or missing')
-    const test = action === 'test',
-      latest = action === 'latest'
-    if (!test && (!c.enabled || c.type === 'model' || (c.type === 'mail' && !this.app.options().email)))
-      throw Error('Enable the input first')
-    if (!hasTrigger(c)) throw Error('Configure the trigger first.')
-    if (latest && c.type !== 'mail') throw Error('Select a mailbox')
-    this.busy.add(id)
-    const target = digest(identity(c))
-    const old = this.b.one('SELECT * FROM sources WHERE id=?', id)
-    let cursor = old?.target === target ? JSON.parse(old.cursor) : null
-    let status
-    try {
-      const options = this.app.options()
-      const settings = Object.fromEntries(
-        Object.keys(plugins[c.type]?.settings ?? {}).map((key) => [key, options[key]])
-      )
-      const response = await this.api.poll(
-        c,
-        this.vault.read(c),
-        this.home,
-        test ? null : cursor,
-        latest,
-        0,
-        settings
-      )
-      if (signature(this.find(id)) !== signature(c)) throw Error('Settings changed')
-      // A workspace edit or overlapping watcher can advance this cursor
-      // while poll is awaiting its result. Discard the stale scan.
-      if (
-        c.type === 'watcher' &&
-        this.b.one('SELECT cursor FROM sources WHERE id=?', id)?.cursor !== old?.cursor
-      ) {
-        return Promise.resolve().then(() => this.sync(id, action))
-      }
-      if (test) {
-        status = 'Connected'
-        if (c.enabled && !cursor && response.cursor) {
-          this.b.transaction(() => {
-            this.commitFiles(c, response.updates, false)
-            this.store(id, target, response.cursor, 'Connected')
-          })
-          cursor = response.cursor
-          status = 'Connected · listening for new changes'
-        }
-      } else {
-        const baseline = !cursor && !latest
-        const records = response.records
-        // A burst far beyond normal traffic (scope changes, write storms) is
-        // recorded as the baseline instead of flooding approvals.
-        const burst = c.type === 'watcher' && !baseline && records.length > 25
-        const held = !burst && this.holdWatch(c, response)
-        if (held) status = held
-        else {
-          let pulled = []
-          this.b.transaction(() => {
-            pulled = c.type === 'calendar' ? this.pullUpcoming(c, response.upcoming) : []
-            const ingested = new Set(pulled.map((record) => record.key))
-            if (c.type === 'watcher' && response.updates) this.commitFiles(c, response.updates, !burst)
-            else if (!burst)
-              for (const record of records)
-                if (!ingested.has(record.key)) this.ingestRecord(c, record, latest)
-            if (c.type === 'watcher') this.clearWait(id)
-            this.store(id, target, response.cursor, 'Processing')
-          })
-          cursor = response.cursor
-          this.app.drain()
-          this.notify?.()
-          status = [
-            burst
-              ? `Recorded ${records.length} change(s) as baseline; burst limit is 25`
-              : baseline
-                ? 'Listening for new changes'
-                : `${records.length} input(s) checked`,
-            pulled.length ? `${pulled.length} upcoming pulled in` : ''
-          ]
-            .filter(Boolean)
-            .join(' · ')
-        }
-      }
-    } catch (error) {
-      status = 'Failed · ' + (c.type === 'model' ? modelError(error) : cleanError(error))
-    } finally {
-      this.busy.delete(id)
-    }
-    // Draining the queue can itself execute a file write.
-    if (c.type === 'watcher' && cursor)
-      this.b.run(
-        'UPDATE sources SET checked=?,status=? WHERE id=? AND target=?',
-        Date.now(),
-        status,
-        id,
-        target
-      )
-    else this.store(id, target, cursor, status)
-    return status
-  }
-
-  // Upcoming calendar items enter as ordinary reviewed inputs, one event per
-  // connection and item: the stable origin makes repeat polls, a rebaselined
-  // cursor and retries idempotent. The pass cap bounds how many reviews one
-  // check queues; later checks continue with the remaining items.
-  pullUpcoming(c, upcoming = []) {
-    // The shared calendar horizon bounds how far ahead counts as coming up;
-    // zero turns the pull off while change detection continues.
-    const days = this.app.options().calendarHorizonDays
-    if (!days) return []
-    const prefix = 'upcoming/' + c.id + '/'
-    const known = new Set(
-      this.b
-        .all('SELECT origin FROM events WHERE origin LIKE ?', 'calendar/' + prefix + '%')
-        .map(({ origin }) => origin.slice(9))
-    )
-    const pulled = []
-    const now = Date.now()
-    for (const record of upcoming) {
-      if (pulled.length >= 25 || known.has(prefix + record.key)) continue
-      const { start } = calendarFacts(record.body)
-      if (!start || !isUpcoming(start, now, days * 86400000)) continue
-      this.app.ingest(c, record, false, undefined, prefix + record.key)
-      pulled.push(record)
-    }
-    return pulled
-  }
-
-  // Import history without reviewing it: events settle immediately and stay
-  // searchable for input search and reader questions.
-  async backfill(id, count) {
-    const c = this.find(id)
-    if (!c || this.busy.has(id)) throw Error('Connection busy or missing')
-    if (!c.enabled || c.type === 'model') throw Error('Enable the input first')
-    if (c.type === 'mail' && !this.app.options().email) throw Error('Email input disabled')
-    if (!['mail', 'calendar', 'watcher'].includes(c.type)) throw Error('Only inputs can be backfilled')
-    const n = Math.max(1, Math.min(100, Number(count) || 25))
-    this.busy.add(id)
-    const target = digest(identity(c))
-    let status
-    try {
-      const response = await this.api.poll(c, this.vault.read(c), this.home, null, false, n)
-      if (signature(this.find(id)) !== signature(c)) throw Error('Settings changed')
-      let imported = 0
-      this.b.transaction(() => {
-        if (c.type === 'watcher') {
-          // Record the current folder as the baseline, then import each file.
-          this.commitFiles(c, response.updates, false)
-          for (const update of response.updates) {
-            const current = update.path && capture(update.path, update.rel, update.stat)
-            if (!current) continue
-            const eventId = this.app.ingest(
-              c,
-              { key: update.key, ...fileChange('added', null, current) },
-              true,
-              undefined,
-              'backfill/' + digest(JSON.stringify([c.id, update.key])),
-              { backfill: true }
-            )
-            if (eventId) imported++
-          }
-        } else {
-          for (const record of response.records) {
-            const origin =
-              c.type === 'calendar'
-                ? 'backfill/' + digest(JSON.stringify([c.id, record.key, record.body]))
-                : undefined
-            if (this.app.ingest(c, record, true, undefined, origin, { backfill: true })) imported++
-          }
-        }
-        this.store(id, target, response.cursor, 'Backfilled')
-      })
-      this.notify?.()
-      status =
-        'Backfilled ' +
-        imported +
-        (c.type === 'mail' ? ' message(s)' : c.type === 'calendar' ? ' event(s)' : ' file(s)')
-    } catch (error) {
-      status = 'Failed · ' + cleanError(error)
-    } finally {
-      this.busy.delete(id)
-    }
-    return status
-  }
-  ingestRecord(c, record, latest) {
-    const wait =
-      c.type === 'watcher' &&
-      this.b.one('SELECT event FROM waiting_files WHERE source=? AND key=?', c.id, record.key)
-    const inputId = this.app.ingest(c, record, latest, wait?.event)
-    if (
-      c.type === 'watcher' &&
-      !latest &&
-      record.change !== 'removed' &&
-      typeof record.content === 'string'
-    ) {
-      const hash = fileIdentity(this.b, c.id, record.key)
-      for (const job of taskJobs(this.app.files)) {
-        if (
-          job.enabled &&
-          job.repeat === 'file' &&
-          job.watchRevision === signature(c) &&
-          job.fileHash === hash
-        )
-          this.b.publish('task.due', 'file-task/' + job.id + '/' + inputId, { job, changedInputId: inputId })
-      }
-    }
-    if (wait) {
-      // Journal how long this input waited from first detection until commit.
-      const created = this.b.one('SELECT created FROM events WHERE id=?', wait.event)?.created
-      const secs = created
-        ? Math.max(0, Math.round((Date.now() - Date.parse(created.replace(' ', 'T') + 'Z')) / 1000))
-        : 0
-      this.b.log(wait.event, { state: 'waited', secs })
-      this.b.run('DELETE FROM waiting_files WHERE event=?', wait.event)
-    }
-  }
-  // Inside the execution transaction, advance only the written file. The
-  // quiet period creates events before commitFiles can compare text.
-  recordFileWrite({ target, content }) {
-    let file, stat
-    try {
-      file = realpathSync(target)
-      stat = lstatSync(file, { bigint: true })
-    } catch {
-      return
-    }
-    if (!stat.isFile()) return
-    for (const c of this.list()) {
-      if (c.type !== 'watcher') continue
-      const source = this.b.one(
-        'SELECT cursor FROM sources WHERE id=? AND target=?',
-        c.id,
-        digest(identity(c))
-      )
-      const cursor = source && JSON.parse(source.cursor)
-      if (!cursor) continue
-      let rel
-      try {
-        const { path, folder } = watchPath(c, this.home)
-        if (folder ? !file.startsWith(path + '/') : path !== file) continue
-        rel = folder ? file.slice(path.length + 1) : basename(file)
-      } catch {
-        continue // An unrelated watcher may be offline.
-      }
-      const parts = rel.split('/')
-      if (parts.length > 5 || parts.slice(0, -1).some((part) => part.startsWith('.'))) continue
-      const snapshot = capture(file, rel, stat)
-      // A different writer may already have replaced our output.
-      if (snapshot.content !== content) continue
-      const key = digest(rel)
-      cursor[key] = { rev: revision(stat) }
-      this.b.run('UPDATE sources SET cursor=? WHERE id=?', JSON.stringify(cursor), c.id)
-      this.b.run('INSERT OR REPLACE INTO file_baseline VALUES(?,?,?)', c.id, key, JSON.stringify(snapshot))
-    }
-  }
-  commitFiles(c, updates = [], publish) {
-    for (const { key, path, rel, stat, change } of updates) {
-      const current = path && capture(path, rel, stat)
-      if (publish && change) {
-        const old = this.b.one('SELECT snapshot FROM file_baseline WHERE source=? AND key=?', c.id, key)
-        const raw = fileChange(change, old && JSON.parse(old.snapshot), current)
-        // Inode and mtime jitter can replay one content change; publish only
-        // when the captured text actually differs from the baseline.
-        if (raw.diff !== 'No text changes' || change === 'added') this.ingestRecord(c, { key, ...raw }, false)
-      }
-      if (current)
-        this.b.run('INSERT OR REPLACE INTO file_baseline VALUES(?,?,?)', c.id, key, JSON.stringify(current))
-      else this.b.run('DELETE FROM file_baseline WHERE source=? AND key=?', c.id, key)
-    }
-  }
-  store(id, target, cursor, status) {
-    this.b.run(
-      'INSERT OR REPLACE INTO sources VALUES(?,?,?,?,?)',
-      id,
-      target,
-      JSON.stringify(cursor ?? null),
-      Date.now(),
-      status
-    )
+    this.sources.stop()
   }
   async background() {
     if (this.running) return false
     this.running = true
-    let changed = false
     try {
-      const now = Date.now()
-      const options = this.app.options()
-      const due = this.list().filter(
-        (c) =>
-          c.enabled &&
-          c.type !== 'model' &&
-          hasTrigger(c) &&
-          !this.busy.has(c.id) &&
-          (c.type !== 'mail' || options.email) &&
-          now - (this.b.one('SELECT checked FROM sources WHERE id=?', c.id)?.checked || 0) >=
-            options[c.type + 'Interval'] * 1000
-      )
-      this.armWatchers()
-      this.armIdles()
-      await Promise.allSettled(due.map((c) => this.sync(c.id)))
-      changed = due.length > 0
+      const changed = await this.sources.pollDue()
       return (await this.evaluate()) || changed
     } finally {
       this.running = false
@@ -1834,7 +1354,7 @@ export class Live {
     const finish = (state, body, failure) =>
       b.transaction(() => {
         b.run('UPDATE operations SET state=? WHERE token=?', state, token)
-        if (state === 'executed' && c.type === 'watcher' && body?.target) this.recordFileWrite(body)
+        if (state === 'executed' && c.type === 'watcher' && body?.target) this.sources.recordFileWrite(body)
         if (state === 'executed' && pluginTools[plan.call.tool]?.result === 'input') {
           if (typeof body !== 'string' || body.length > 65536) throw Error('Invalid plugin result')
           // Results belong to the caller. Only independent triggers start a new review.

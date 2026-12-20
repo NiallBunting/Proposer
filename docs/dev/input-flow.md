@@ -379,3 +379,8 @@ Backfill inserts already completed events and counts new rows only. A duplicate
 leaves any pending live review intact. Calendar imports compare against an empty
 collection and deduplicate by connection, item key and captured body. Normal
 first polls still establish a baseline and apply the upcoming event horizon.
+
+[SourceMonitor](../../src/source-monitor.js) owns poll scheduling, IMAP IDLE,
+native watches, quiet periods and cursor updates. It shares the connection busy
+set with output delivery. Live runs evaluation after due polls settle and stops
+the monitor when closing the workspace.
