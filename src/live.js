@@ -1,3 +1,4 @@
+import { agentActions } from './agent-actions.js'
 import { SourceMonitor } from './source-monitor.js'
 import { signature, identity, modelError, cleanError, location } from './connection-context.js'
 import { browserFailure, executionFeedback, watchedFailure } from './tool-feedback.js'
@@ -7,7 +8,7 @@ import { recentDecisions } from './outcomes.js'
 import { inputSearch } from './input-search.js'
 import { recordFailure } from './review-failure.js'
 import { activeModels } from './models.js'
-import { checkInspection, inspectWorkspace, extraNames } from './workspace-tools.js'
+import { extraNames } from './workspace-tools.js'
 import {
   capabilities,
   localCommand,
@@ -19,7 +20,7 @@ import {
 } from './assistant.js'
 import { fileContext, revision } from './file-input.js'
 import { inputNote } from './input-facts.js'
-import { workerRuns, fileIdentity, bindFile } from './jobs.js'
+import { workerRuns, fileIdentity } from './jobs.js'
 import { runAgents, textLimit } from './agents.js'
 import {
   dream,
@@ -548,24 +549,7 @@ export class Live {
                   ...(connections.length ? { connections } : {})
                 },
                 binding: signature([models, projects, grants, options.sandbox, options.workspaceTools]),
-                checkInspection: (name, args) =>
-                  checkInspection(
-                    this.app,
-                    this.home,
-                    extras.length ? [...projects, '@extra'] : projects,
-                    name,
-                    args
-                  ),
-                inspect: (name, args, approved) =>
-                  inspectWorkspace(
-                    this.app,
-                    this.home,
-                    extras.length ? [...projects, '@extra'] : projects,
-                    name,
-                    args,
-                    approved
-                  ),
-                bindFile: (id, target) => bindFile(this.app, id, target),
+                ...agentActions(this, 'proposer', boundEvent, projects, extras),
                 validate: (call) => {
                   // A full replacement must not overwrite edits made while the model was running.
                   if (
@@ -579,35 +563,6 @@ export class Live {
                   const config = this.app.options()
                   if (decide(config, 'proposer', call, meta.worker) === 'off')
                     throw Error(proposalError(call, config))
-                },
-                // Batch preflight shares staging's argument validation, so a
-                // malformed output is rejected before any consequential call.
-                // Staging and delivery revalidate independently.
-                validateOutput: (connectionId, call) => {
-                  const c = this.find(connectionId)
-                  if (!c) throw Error('Output disabled')
-                  this.checkOutput(c, call, boundEvent, true)
-                },
-                // Batch validation and staging share one policy decision.
-                effectivePolicy: (proposal) =>
-                  proposal.connection
-                    ? this.outputPolicy(proposal.connection, proposal.call)
-                    : this.app.planCall(boundEvent, 'proposer', proposal.call).policy,
-                approvalBlocked: () => this.app.approvalBlocked(boundEvent),
-                submit: async (proposals, replacement) => {
-                  let staged
-                  try {
-                    staged = this.stageProposals(boundEvent, proposals, 'proposer', replacement)
-                    // Auto-approved actions execute now, as in a chat turn.
-                    this.app.flushWrites()
-                  } catch (error) {
-                    if (!error.approvalPending) throw error
-                    // One owner decision per input: the action is not queued.
-                    return 'held'
-                  }
-                  // Allow-mode outputs are delivered only after the batch transaction commits.
-                  for (const entry of staged) if (entry?.policy === 'allow') await this.deliverAllowed(entry)
-                  return staged
                 }
               },
               api: this.api,

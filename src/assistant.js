@@ -1,3 +1,4 @@
+import { agentActions } from './agent-actions.js'
 import { available, pluginTools } from './plugins.js'
 import { chatHistory } from './chat-history.js'
 import { bindFile } from './jobs.js'
@@ -7,7 +8,7 @@ import { inputSearch } from './input-search.js'
 import { activeModels } from './models.js'
 import { runAgents } from './agents.js'
 import { chatSystem } from './prompts.js'
-import { checkInspection, extraNames, inspectWorkspace } from './workspace-tools.js'
+import { extraNames } from './workspace-tools.js'
 import { digest, decide, proposalError } from './policy.js'
 import { keyContext } from './workspace.js'
 import { outputs } from './connectors.js'
@@ -253,49 +254,9 @@ export async function assistantTurn(live, event) {
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         now: new Date().toISOString()
       },
-      checkInspection: (name, args) =>
-        checkInspection(app, live.home, extras.length ? [...projects, '@extra'] : projects, name, args),
-      inspect: (name, args, approved) =>
-        inspectWorkspace(
-          app,
-          live.home,
-          extras.length ? [...projects, '@extra'] : projects,
-          name,
-          args,
-          approved
-        ),
-      bindFile: (id, target) => bindFile(app, id, target),
+      ...agentActions(live, 'pa', event, projects, extras),
       validate: (call) => {
         if (decide(options, 'pa', call) === 'off') throw Error(proposalError(call, options))
-      },
-      // Batch preflight shares staging's argument validation, so a malformed
-      // output is rejected before any consequential call. Staging and delivery
-      // revalidate independently.
-      validateOutput: (connectionId, call) => {
-        const c = app.files.connections().find((x) => x.id === connectionId)
-        if (!c) throw Error('Output disabled')
-        live.checkOutput(c, call, event, false)
-      },
-      // Batch validation and staging share one policy decision.
-      effectivePolicy: (proposal) =>
-        proposal.connection
-          ? live.outputPolicy(proposal.connection, proposal.call)
-          : app.planCall(event, 'pa', proposal.call).policy,
-      approvalBlocked: () => app.approvalBlocked(event),
-      // Single and batched calls share this execution path.
-      submit: async (proposals, replacement) => {
-        let staged
-        try {
-          staged = live.stageProposals(event, proposals, 'pa', replacement)
-          app.flushWrites()
-        } catch (error) {
-          if (!error.approvalPending) throw error
-          // One owner decision per input: the action is not queued.
-          return 'held'
-        }
-        // Allow-mode outputs are delivered only after the staging transaction commits.
-        for (const entry of staged) if (entry?.policy === 'allow') await live.deliverAllowed(entry)
-        return staged
       }
     }
   })

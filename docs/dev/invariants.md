@@ -480,3 +480,8 @@ The model-facing name is `notify_draw`. A sample call follows.
   only those nodes in React and Android text spans. Never forward source as widget
   data, execute handlers or load remote resources. Switching tabs needs no host call.
   The local journal retains the proposal and verification result until event expiry.
+
+[Agent actions](../../src/agent-actions.js) bind inspections and proposals to
+the host-selected actor, event and project scope. PA and Proposer supply their
+own eligibility and write checks. Single and batched inspections share the
+approval journal path. A batch rechecks the inspection after earlier work.

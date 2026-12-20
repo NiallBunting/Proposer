@@ -472,6 +472,26 @@ export async function runAgents({
     return name + ': ' + (error instanceof ToolFeedback ? error.message : fallback)
   }
 
+  function requestInspection(name, args, step) {
+    const plan = JSON.stringify({
+      event: id,
+      inspection: true,
+      call: { tool: name, ...args },
+      sequence: readCount,
+      sandbox: actions.options.sandbox,
+      binding: actions.binding,
+      destination:
+        (actions.options.sandbox ? 'Sandbox' : 'Host access') + ' · ' + args.project + ' → ' + chat.name
+    })
+    const token = digest(plan)
+    bus.transaction(() => {
+      log(step)
+      bus.run("INSERT INTO operations VALUES(?,?,'inspection',?,'pending',0)", token, id, plan)
+      bus.run("UPDATE events SET state='done' WHERE id=?", id)
+      log({ state: 'pending', token })
+    })
+  }
+
   async function inspectOnce(name, args, approved = false) {
     let result
     try {
@@ -857,23 +877,7 @@ export async function runAgents({
           outcome: 'Requested ' + name,
           policy: entry.policy
         }
-        const plan = JSON.stringify({
-          event: id,
-          inspection: true,
-          call: { tool: name, ...args },
-          sequence: readCount,
-          sandbox: actions.options.sandbox,
-          binding: actions.binding,
-          destination:
-            (actions.options.sandbox ? 'Sandbox' : 'Host access') + ' · ' + args.project + ' → ' + chat.name
-        })
-        const token = digest(plan)
-        bus.transaction(() => {
-          log(step)
-          bus.run("INSERT INTO operations VALUES(?,?,'inspection',?,'pending',0)", token, id, plan)
-          bus.run("UPDATE events SET state='done' WHERE id=?", id)
-          log({ state: 'pending', token })
-        })
+        requestInspection(name, args, step)
         return 'paused'
       }
     return acted
@@ -1195,23 +1199,7 @@ export async function runAgents({
       readCount++
       const step = { ...decision, workspaceRead: true, outcome: 'Requested ' + name, policy }
       if (policy === 'ask') {
-        const plan = JSON.stringify({
-          event: id,
-          inspection: true,
-          call: { tool: name, ...args },
-          sequence: readCount,
-          sandbox: actions.options.sandbox,
-          binding: actions.binding,
-          destination:
-            (actions.options.sandbox ? 'Sandbox' : 'Host access') + ' · ' + args.project + ' → ' + chat.name
-        })
-        const token = digest(plan)
-        bus.transaction(() => {
-          log(step)
-          bus.run("INSERT INTO operations VALUES(?,?,'inspection',?,'pending',0)", token, id, plan)
-          bus.run("UPDATE events SET state='done' WHERE id=?", id)
-          log({ state: 'pending', token })
-        })
+        requestInspection(name, args, step)
         return takenActions.length
       }
       log(step)
