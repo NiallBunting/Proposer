@@ -222,7 +222,7 @@ export function reviewEvidence(app, before, models) {
   const allowed = (id) =>
     inputAllowed(
       bus.one(
-        `SELECT e.topic,e.metadata FROM events e JOIN quarantine q ON q.event=e.id WHERE e.id=? AND e.topic IN ('email.received','file.changed','calendar.changed')`,
+        `SELECT e.topic,e.metadata FROM events e JOIN quarantine q ON q.event=e.id WHERE e.id=? AND e.topic IN ('email.received','file.changed','plugin.input','calendar.changed')`,
         id
       ),
       connections,
@@ -255,7 +255,7 @@ export function reviewEvidence(app, before, models) {
   const reviews = bus
     .all(
       `SELECT e.id,e.parent,e.created,i.history FROM events e JOIN interviews i ON i.event=e.id
-    WHERE e.id<? AND i.binding=? AND e.topic IN ('email.received','file.changed','calendar.changed','proposer.command')
+    WHERE e.id<? AND i.binding=? AND e.topic IN ('email.received','file.changed','plugin.input','calendar.changed','proposer.command')
     AND e.state NOT IN ('agent','disclosure','failed','queued') AND coalesce(json_extract(e.metadata,'$.worker'),'')=''
     ORDER BY e.id DESC LIMIT 12`,
       before,

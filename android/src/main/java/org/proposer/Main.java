@@ -34,14 +34,16 @@ public class Main extends Activity {
     private String rendered;
     private boolean chatRunning;
     private long queueTarget;
-    private TextView sendButton, steerButton, queueButton;
+    private boolean steerable;
+    private TextView sendButton;
     private void chatControls(JSONObject data) {
         queueTarget=data.optLong("queueTarget",0);
-        if(sendButton==null)return;
-        boolean waiting=queueTarget>0;
-        sendButton.setVisibility(waiting?View.GONE:View.VISIBLE);
-        queueButton.setVisibility(waiting?View.VISIBLE:View.GONE);
-        steerButton.setVisibility(data.optBoolean("steerable")?View.VISIBLE:View.GONE);
+        steerable=queueTarget>0 && data.optBoolean("steerable");
+        if(sendButton==null || draft==null)return;
+        sendButton.setContentDescription(steerable?"Send after yield. Hold for send options":
+            queueTarget>0?"Send after yield":"Send");
+        draft.setHint(steerable?"After yield · hold ↑ for options":
+            queueTarget>0?"Message after yield":"Message PA");
     }
     private final java.util.Map<String,Boolean> folds=new java.util.HashMap<>();
     private void followChat(JSONObject data){
@@ -344,7 +346,7 @@ public class Main extends Activity {
     private JSONObject request(String op,String... fields) {
         try {
             JSONObject data=new JSONObject().put("op",op);
-            if(op.equals("read") || op.equals("new") || op.equals("send") || op.equals("queue") || op.equals("steer") || op.equals("cancelQueued"))data.put("progress",true);
+            if(op.equals("read") || op.equals("new") || op.equals("send") || op.equals("queue") || op.equals("steer") || op.equals("moveQueued") || op.equals("cancelQueued"))data.put("progress",true);
             for(int i=0;i<fields.length;i+=2) data.put(fields[i],fields[i+1]);
             return data;
         } catch(JSONException impossible){throw new IllegalStateException(impossible);}
@@ -510,7 +512,7 @@ public class Main extends Activity {
                     }
                     if(sending && list.getChildCount()>=2) list.removeViews(list.getChildCount()-2,2);
                     if(current==null && !prefs.getString("mac","").equals(target))host="";
-                    status.setText(op.equals("cancelQueued")?"Cancellation unconfirmed. Refresh the chat.":sending || waiting?"Delivery uncertain. Refresh before retrying.":"Unavailable. Check the Mac and retry.");
+                    status.setText(op.equals("moveQueued")?"Move unconfirmed. Refresh the chat.":op.equals("cancelQueued")?"Cancellation unconfirmed. Refresh the chat.":sending || waiting?"Delivery uncertain. Refresh before retrying.":"Unavailable. Check the Mac and retry.");
                     if(current==null && !host.isEmpty()){
                         list.removeAllViews();
                         label(list,"Keep Proposer open on your Mac and check your connection.",16,false);
@@ -546,12 +548,36 @@ public class Main extends Activity {
     }
 
     private void submitChat(String thread,String op){
+        if(chatRunning && queueTarget==0){
+            Toast.makeText(this,"Wait for the current reply",Toast.LENGTH_SHORT).show();
+            return;
+        }
         String text=draft.getText().toString().trim();
         if(text.isEmpty() || text.length()>8000){draft.setError("Enter 1–8000 characters");return;}
         JSONObject query=request(op,"thread",thread,"text",text);
         try {if(!op.equals("send"))query.put("id",queueTarget);}
         catch(JSONException impossible){throw new IllegalStateException(impossible);}
         load("Chat",query);
+    }
+
+    private boolean chooseDelivery(View anchor,String thread){
+        if(busy || queueTarget==0)return true;
+        // Refresh can advance the conversation while the menu is open.
+        long target=queueTarget;
+        PopupMenu menu=new PopupMenu(this,anchor);
+        MenuItem steer=menu.getMenu().add("Steer").setEnabled(steerable);
+        menu.getMenu().add("After yield");
+        menu.setOnMenuItemClickListener(item->{
+            if(anchor!=sendButton || busy)return true;
+            if(target!=queueTarget || (item==steer && !steerable)){
+                Toast.makeText(this,"The turn changed. Your draft is still here.",Toast.LENGTH_SHORT).show();
+                return true;
+            }
+            submitChat(thread,item==steer?"steer":"queue");
+            return true;
+        });
+        menu.show();
+        return true;
     }
 
     private void waitingMessages(JSONObject data,String field,String heading)throws JSONException{
@@ -566,15 +592,27 @@ public class Main extends Activity {
             String text=(i+1)+". "+item.getString("text");
             TextView preview=label(line,text,15,false);
             preview.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
+            boolean steering=item.has("steerId");
+            JSONObject move=request("moveQueued","thread",data.getString("thread"))
+                .put("id",item.getLong("id")).put("target",data.getLong("queueTarget"));
             JSONObject cancel=request("cancelQueued","thread",data.getString("thread")).put("id",item.getLong("id"));
-            if(item.has("steerId"))cancel.put("steerId",item.getString("steerId"));
+            if(steering){
+                move.put("steerId",item.getString("steerId"));
+                cancel.put("steerId",item.getString("steerId"));
+            }
+            TextView arrow=action(line,steering?"↓":"↑","Move message "+(i+1)+" to "+
+                (steering?"After yield":"Steering"),()->load("Chat",move));
+            if(!steering && !data.optBoolean("steerable")){
+                arrow.setEnabled(false);
+                arrow.setAlpha(0.35f);
+            }
             action(line,"×","Cancel "+heading+" message "+(i+1),()->load("Chat",cancel));
         }
     }
 
     private void display(JSONObject data)throws JSONException{
         draft=null;
-        sendButton=steerButton=queueButton=null;
+        sendButton=null;
         String heading=data.optString("title",tab);
         if(data.has("project"))heading=projectName(data.getString("project"));
         page(heading);
@@ -587,19 +625,14 @@ public class Main extends Activity {
             draft.setMaxLines(4);
             draft.setTextSize(16);
             draft.setBackground(null);
-            draft.setHint("Message PA");
             draft.setHintTextColor(DIM);
             draft.setTextColor(INK);
             draft.setText(drafts.get(id));
             draft.setSelection(draft.length());
             compose.addView(draft,new LinearLayout.LayoutParams(0,-2,1));
-            sendButton=action(compose,"↑","Send",()->{
-                if(chatRunning)Toast.makeText(this,"Wait for the current reply",Toast.LENGTH_SHORT).show();
-                else submitChat(id,"send");
-            });
-            LinearLayout actions=row();
-            steerButton=button(actions,"Steer",()->submitChat(id,"steer"));
-            queueButton=button(actions,"After yield",()->submitChat(id,"queue"));
+            sendButton=action(compose,"↑","Send",()->
+                submitChat(id,queueTarget>0?"queue":"send"));
+            sendButton.setOnLongClickListener(view->chooseDelivery(view,id));
             chatControls(data);
             bottom();
         }

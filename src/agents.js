@@ -1,3 +1,4 @@
+import { ToolFeedback, unavailableTool, invalidReason, planningFeedback } from './tool-feedback.js'
 import { rememberDetail } from './chat-work.js'
 import { internal } from './tool-names.js'
 import { randomUUID } from 'node:crypto'
@@ -43,7 +44,8 @@ const generic = new Set([
 const vagueTitle =
   /^review (?:the )?(?:file|document|message|note|input)(?: (?:update|change|request|confirmation|cancellation))?[.!]?$/i
 // Model-facing summaries of executed external outputs, mirroring the journal state.
-const delivery = (state) =>
+const delivery = ({ result: state, resultInput }) =>
+  resultInput ? 'Result saved as input #' + resultInput :
   state === 'executed'
     ? 'Delivered'
     : state === 'blocked'
@@ -456,12 +458,20 @@ export async function runAgents({
   // Pre-run rejections belong to priorProposals; the notice covers deltas during the run.
   let seenRejected = rejectedTools()
   let ownerNotice
+  function inspectionFeedback(name, error) {
+    const fallback =
+      name === 'bash'
+        ? 'Command result unavailable. Do not repeat the command automatically.'
+        : 'Path unavailable in the current scope. Check the project and path or use existing evidence.'
+    return name + ': ' + (error instanceof ToolFeedback ? error.message : fallback)
+  }
+
   async function inspectOnce(name, args, approved = false) {
     let result
     try {
       result = await actions.inspect(name, args, approved)
-    } catch {
-      result = { error: 'Unavailable path, invalid arguments or tool limit.' }
+    } catch (error) {
+      result = { error: inspectionFeedback(name, error) }
     }
     if (!eligible()) return
     workspaceResults.push({ name, args, result })
@@ -504,7 +514,7 @@ export async function runAgents({
     const { name, args } = toolCall
     const reason = args.reason
     const decision = { actor, agent: chat.name, reason, toolCall }
-    if (name === 'memory_note') {
+    if (name === 'capture_observation') {
       if (actions.options['memory.note'] === 'off') throw Error('Memory notes are disabled.')
       const call = checkedNote(args)
       return {
@@ -620,14 +630,29 @@ export async function runAgents({
     return { ...task, ...(titles.includes(title) && !meta.ownerCommand ? {} : { draft: true }) }
   }
   function checkedNote(args) {
-    if (!only(args, 'reason', 'body')) throw Error('memory_note takes only body and a reason.')
+    if (!only(args, 'reason', 'body')) throw Error('capture_observation takes only body and a reason.')
     if (typeof args.body !== 'string' || !args.body.trim() || args.body.length > 4000)
-      throw Error('memory_note: body must be a nonempty string of up to 4000 characters.')
+      throw Error('capture_observation: body must be a nonempty string of up to 4000 characters.')
     return memoryNote(worker ? { source: meta.worker, name: meta.name || meta.job?.id } : meta, args.body)
   }
+  // Only planning is retryable. Submission can already have committed effects.
+  function preflight(name, proposal) {
+    try {
+      const policy = actions.effectivePolicy(proposal)
+      if (policy === 'off')
+        return {
+          policy,
+          guidance: name + ': unavailable under current policy. Choose another action or finish.'
+        }
+      return { policy }
+    } catch (error) {
+      return { guidance: planningFeedback(name, error) }
+    }
+  }
+
   // Classify a batched response under current host policy. Returns host-authored
   // guidance when the whole response must be rejected, otherwise an ordered plan.
-  function batchPlan(calls, offered, pending) {
+  function batchPlan(calls, offered, pending, state) {
     const reject = (guidance) => ({ guidance })
     if (calls.some(({ name }) => terminalOnly.has(name)))
       return reject(
@@ -648,14 +673,13 @@ export async function runAgents({
     for (const item of calls) {
       const { name, args } = item
       const reason = name === 'ask' ? 'Ask the reader for a specific answer.' : args?.reason
-      if (!offered.some((t) => t.function.name === name))
-        return reject('Use offered functions with valid arguments and a short reason.')
+      if (!offered.some((t) => t.function.name === name)) return reject(unavailableTool(name, state))
       // Reader calls carry their own detailed checks, including the reason, so
       // their specific guidance reaches the model instead of this pre-check.
-      if (!Object.hasOwn(readerTools, name) && !bounded(reason, 500))
-        return reject('Use offered functions with valid arguments and a short reason.')
+      if (!Object.hasOwn(readerTools, name) && !bounded(reason, 500)) return reject(invalidReason)
       if (name === 'search_inputs') {
-        if (!searchRequestValid(args)) return reject('Invalid input search request.')
+        if (!searchRequestValid(args))
+          return reject('Supply a search query up to 180 characters and a reason.')
         searchCalls++
         plans.push({ kind: 'search', call: item })
         continue
@@ -687,8 +711,8 @@ export async function runAgents({
             name,
             args
           )
-        } catch {
-          return reject('Unavailable workspace inspection.')
+        } catch (error) {
+          return reject(inspectionFeedback(name, error))
         }
         inspectionCalls++
         plans.push({ kind: 'inspect', call: item, policy })
@@ -702,21 +726,11 @@ export async function runAgents({
         return reject(proposalGuidance(name, error?.message))
       }
       if (!proposal) return reject(name + ': unavailable or invalid for this review.')
-      const effect = name === 'memory_note' ? args.body : [proposal.connection, proposal.call]
+      const effect = name === 'capture_observation' ? args.body : [proposal.connection, proposal.call]
       if (effects.some((previous) => isDeepStrictEqual(previous, effect)) || repeated(effect))
         return reject(REPEATED_ACTION)
-      // The effective host policy decides approval, not the tool name. Planning
-      // can fail on workspace state; report it recoverably without echoing
-      // private exception details, so no call in the batch is dispatched.
-      let policy
-      try {
-        policy = actions.effectivePolicy(proposal)
-      } catch {
-        return reject(
-          name + ': this action cannot be prepared for this review; choose a different action or finish.'
-        )
-      }
-      if (policy === 'off') return reject('Invalid proposal.')
+      const { policy, guidance } = preflight(name, proposal)
+      if (guidance) return reject(guidance)
       effects.push(effect)
       proposalCalls++
       plans.push({ kind: 'proposal', call: item, proposal, effect, policy })
@@ -728,9 +742,11 @@ export async function runAgents({
         'The response needs more reader rounds than remain. Split the reader questions across turns.'
       )
     if (readCount + inspectionCalls > inspectionLimit)
-      return reject('The response needs more workspace inspections than remain.')
+      return reject(
+        'The response needs more workspace inspections than remain. Use fewer calls or finish with existing evidence.'
+      )
     if (searchCalls + search.results.length > searchLimit)
-      return reject('The retained input search limit is reached.')
+      return reject('The retained input search limit is reached. Use existing results or finish.')
     const limit = worker || chatTurn ? 1 : actions.options.proposalLimit
     if (proposalCalls > limit) return reject('The number of proposals is outside the allowed proposal limit.')
     if (blocking > 1)
@@ -806,7 +822,7 @@ export async function runAgents({
             outcome: !connection
               ? 'Recorded'
               : submitted[i]?.policy === 'allow'
-                ? delivery(submitted[i].result)
+                ? delivery(submitted[i])
                 : 'Requested owner approval'
           })
         })
@@ -871,7 +887,10 @@ export async function runAgents({
   const inspect = Object.keys(inspections)
   while (eligible()) {
     if (toolTurns >= turnBudget) {
-      log({ actor, outcome: 'Stopped: turn budget of ' + turnBudget + ' reached.' })
+      const outcome = 'Stopped: turn budget of ' + turnBudget + ' reached.'
+      const last = readerValidationError || workspaceResults.at(-1)?.result?.error
+      const error = 'Turn limit reached. ' + (last || 'No final response was received.')
+      log({ actor, outcome, ...(chatTurn && { gate: 'answer', tainted: true, reply: error, error }) })
       return takenActions.length
     }
     search.check()
@@ -1028,6 +1047,8 @@ export async function runAgents({
         continue
       }
       // Never echo model-authored content; guidance is host-authored.
+      const feedback = error instanceof ToolFeedback ? error : error.cause
+      if (feedback instanceof ToolFeedback && correct(feedback.message)) continue
       if (error.reviewCalls && correct('Use offered functions with valid arguments.')) continue
       throw error
     }
@@ -1065,7 +1086,7 @@ export async function runAgents({
         continue
       }
       // Validate the entire response against current policy before any dispatch.
-      const plan = batchPlan(toolCall, tools, approvalPending)
+      const plan = batchPlan(toolCall, tools, approvalPending, state)
       if (plan.guidance) {
         if (correct(plan.guidance)) continue
         throw Error('Invalid proposal')
@@ -1090,11 +1111,9 @@ export async function runAgents({
     // Single calls and batches report the same recoverable problems: host-authored
     // guidance and another model turn. Reader calls validate their own arguments,
     // including the reason, inside readerPrep.
-    if (
-      !tools.some((t) => t.function.name === name) ||
-      (!Object.hasOwn(readerTools, name) && !bounded(reason, 500))
-    ) {
-      if (!correct('Use offered functions with valid arguments and a short reason.'))
+    const offered = tools.some((t) => t.function.name === name)
+    if (!offered || (!Object.hasOwn(readerTools, name) && !bounded(reason, 500))) {
+      if (!correct(offered ? invalidReason : unavailableTool(name, state)))
         throw Error('Invalid proposer call')
       continue
     }
@@ -1106,7 +1125,8 @@ export async function runAgents({
         continue
       }
       if (search.results.length >= searchLimit) {
-        if (!correct('The retained input search limit is reached.')) throw Error('Invalid proposal')
+        if (!correct('The retained input search limit is reached. Use existing results or finish.'))
+          throw Error('Invalid proposal')
         continue
       }
       search.search(args)
@@ -1152,9 +1172,8 @@ export async function runAgents({
           name,
           args
         )
-      } catch {
-        // The same recoverable guidance a batched inspection receives.
-        if (!correct('Unavailable workspace inspection.')) throw Error('Invalid proposal')
+      } catch (error) {
+        if (!correct(inspectionFeedback(name, error))) throw Error('Invalid proposal')
         continue
       }
       if (policy === 'ask' && actions.approvalBlocked()) {
@@ -1205,7 +1224,7 @@ export async function runAgents({
     }
     if (proposal) {
       const { call, connection, step } = proposal
-      const effect = name === 'memory_note' ? args.body : [connection, call]
+      const effect = name === 'capture_observation' ? args.body : [connection, call]
       if (repeated(effect)) {
         if (!correct(REPEATED_ACTION)) throw Error('Invalid proposal')
         continue
@@ -1214,7 +1233,17 @@ export async function runAgents({
       // obeys the connection mode: Allow delivers once staging commits, Ask waits.
       let held
       let outcome = 'Recorded'
-      if (replacement && actions.effectivePolicy(proposal) !== 'ask') {
+      const { policy, guidance } = preflight(name, proposal)
+      // A rejected Dreamer maintenance plan must fail the job, as in app.submit.
+      if (policy === 'off' && source === 'dream.run') {
+        log({ actor, outcome: 'Check Dreamer permissions and the complete document character limit.' })
+        throw Error('Invalid proposal')
+      }
+      if (guidance) {
+        correct(guidance)
+        continue
+      }
+      if (replacement && policy !== 'ask') {
         correct('Only an action requiring approval can replace a pending proposal.')
         continue
       }
@@ -1227,7 +1256,7 @@ export async function runAgents({
       }
       if (staged === 'held') held = true
       else if (connection)
-        outcome = staged?.[0]?.policy === 'allow' ? delivery(staged[0].result) : 'Requested owner approval'
+        outcome = staged?.[0]?.policy === 'allow' ? delivery(staged[0]) : 'Requested owner approval'
       if (held)
         ownerNotice =
           'An approval is already pending for this input. This action was not queued. Wait for the owner decision or finish; do not queue further approval-requiring actions.'

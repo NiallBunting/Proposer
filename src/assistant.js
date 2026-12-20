@@ -1,3 +1,4 @@
+import { available, pluginTools } from './plugins.js'
 import { chatHistory } from './chat-history.js'
 import { bindFile } from './jobs.js'
 import { turnContext } from './settings.js'
@@ -7,7 +8,7 @@ import { activeModels } from './models.js'
 import { runAgents } from './agents.js'
 import { chatSystem } from './prompts.js'
 import { extraNames, inspectWorkspace } from './workspace-tools.js'
-import { digest, decide } from './policy.js'
+import { digest, decide, proposalError } from './policy.js'
 import { keyContext } from './workspace.js'
 import { outputs, validateOutput } from './connectors.js'
 
@@ -15,7 +16,9 @@ export const localCommand =
   /^(?:(?:tasks|projects|tools|approvals)\??$|(?:task|done|note|remember|watch(?=\s+(?:input\s*#?|#)\d+\s)|schedule(?=\s+\d\d:\d\d\s)|read|fact:|preference:|correction:)\s)/i
 const schemas = {
   'email.send': 'to,title,body',
-  'calendar.create': 'title,start,end (UTC ISO including milliseconds)',
+  ...Object.fromEntries(
+    Object.entries(pluginTools).map(([name, t]) => [name, t.hint || Object.keys(t.fields).join(',')])
+  ),
   'files.create': 'name,body',
   'folders.create': 'name'
 }
@@ -27,7 +30,7 @@ export function capabilities(app) {
     if (!c.enabled) continue
     for (const tool of outputs[c.type] || []) {
       if (c.type === 'mail' && !c.smtp) continue
-      if (c[tool] === 'off') continue
+      if (!available(c, tool) || c[tool] === 'off') continue
       // The mode decides approval: Ask waits for the owner, Allow runs immediately.
       list.push({ tool, fields: schemas[tool], connection: c.id, name: c.name, mode: c[tool] || 'ask' })
     }
@@ -259,7 +262,7 @@ export async function assistantTurn(live, event) {
         ),
       bindFile: (id, target) => bindFile(app, id, target),
       validate: (call) => {
-        if (decide(options, 'pa', call) === 'off') throw Error('Invalid proposal')
+        if (decide(options, 'pa', call) === 'off') throw Error(proposalError(call, options))
       },
       // Batch preflight shares staging's argument validation, so a malformed
       // output is rejected before any consequential call. Staging and delivery
@@ -287,8 +290,7 @@ export async function assistantTurn(live, event) {
           return 'held'
         }
         // Allow-mode outputs are delivered only after the staging transaction commits.
-        for (const entry of staged)
-          if (entry?.policy === 'allow') entry.result = await live.review(entry.token, true)
+        for (const entry of staged) if (entry?.policy === 'allow') await live.deliverAllowed(entry)
         return staged
       }
     }

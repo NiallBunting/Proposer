@@ -185,7 +185,7 @@ export async function runEvaluation(options = {}) {
         proposer: (state) =>
           state.takenActions?.length
             ? { name: 'no_action_needed', args: { reason: 'Nothing actionable.' } }
-            : { name: 'memory_note', args: { body: event.noteBody, reason: 'Remember this.' } }
+            : { name: 'capture_observation', args: { body: event.noteBody, reason: 'Remember this.' } }
       })
       const eventId = desk.app.receive({ id: event.id, from: event.from, body: event.body })
       desk.app.drain()

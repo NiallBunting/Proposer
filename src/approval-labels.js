@@ -1,4 +1,6 @@
+import { pluginTools } from './plugins.js'
 const actions = {
+  ...Object.fromEntries(Object.entries(pluginTools).map(([key, t]) => [key, t.label])),
   'workspace.rm': 'Move file to trash',
   'workspace.edit': 'Edit file',
   'workspace.write': 'Write file',
@@ -33,6 +35,7 @@ function originInfo(source, threads, file) {
       (file || 'a watched file'),
     'email.received': 'Incoming email',
     'calendar.changed': 'Calendar change',
+    'plugin.input': 'Tool input',
     'chat.received': 'PA chat',
     'task.due': 'Scheduled task',
     'dream.run': 'Dreamer run',
@@ -82,7 +85,13 @@ export function describeApproval(op, { events, name, threads }) {
   const action = actions[call.tool] || call.tool
   const subject = workspace
     ? destination
-    : call.to || call.name || (call.title && '“' + call.title + '”') || call.command || call.path
+    : call.query ||
+      call.url ||
+      call.to ||
+      call.name ||
+      (call.title && '“' + call.title + '”') ||
+      call.command ||
+      call.path
   const request = [action, subject].filter(Boolean).join(' ')
   const target = workspace ? '' : ' · ' + destination
   return {

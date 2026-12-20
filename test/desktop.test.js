@@ -1,4 +1,4 @@
-import { toolGroup } from '../src/tool-catalog.js'
+import { toolGroup, toolLabel } from '../src/tool-catalog.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
@@ -621,8 +621,10 @@ test('folder trash checks descendants, preserves the tree and separates reused p
 test('chat uses the Settings group for model calls and local tool names', () => {
   for (const name of ['ls', 'grep', 'read', 'find', 'bash', 'write', 'edit', 'workspace.write'])
     assert.equal(toolGroup(name), 'workspace')
-  for (const name of ['search_inputs', 'ask', 'create_task', 'memory_note', 'projects.add_task'])
+  for (const name of ['search_inputs', 'ask', 'create_task', 'capture_observation', 'projects.add_task'])
     assert.equal(toolGroup(name), 'proposer')
+  assert.equal(toolLabel('capture_observation'), 'memory.note (capture_observation)')
+  assert.equal(toolLabel('memory_note'), 'memory.note (memory_note)')
   assert.equal(toolGroup('email_send'), 'mail')
   assert.equal(toolGroup('calendar.create'), 'calendar')
   assert.equal(toolGroup('files_create'), 'watcher')

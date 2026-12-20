@@ -108,7 +108,7 @@ MEMORY.md, then a guide showing each eligible destination’s PROJECT.md before
 TASKS.md and SUMMARY.md. The guide labels the source destination or, for unrestricted
 inputs, the configured default (initially @memory). Describe each project's purpose
 in PROJECT.md. The proposer uses that purpose to match work and sends unmatched
-tasks to the default. Personal facts use the separately approved memory_note tool.
+tasks to the default. Personal facts use the separately approved `capture_observation` tool.
 These routing instructions guide the model. The host still checks destination scope. The
 introduction uses the journal arrival time in UTC, the hint and a hidden email address
 unless the owner grants [sender disclosure](../references/approvals.md#sender-disclosure).
@@ -199,8 +199,11 @@ after the first is approved. See [proposal limits](../references/approvals.md#pr
 After the third round reader tools disappear. Workspace inspection has its own budget. The proposer can finish earlier.
 `no_action_needed` records a reason and finishes the review; with earlier actions
 the event ends done, otherwise it settles without an operation.
-`create_task` and `memory_note` submit proposals to policy when enabled and in scope.
-The host chooses the memory path. A malformed call receives the same correction
+`create_task` and `capture_observation` submit proposals to policy when enabled and in scope.
+Both PA and Proposer use `capture_observation` for a new source-attributed note.
+It retains the `memory.note` policy and stored operation format. Older traces
+can show `memory_note`. The host chooses the path. Specific destinations require
+`write` or `edit`. A malformed call receives the same correction
 guidance as any other invalid argument.
 
 The host reserves each of three rounds in SQLite before dispatch.
@@ -316,10 +319,19 @@ Chat, Proposer and Dreamer keep a per-run message prefix in memory. Checked read
 answers and workspace inspections become tool messages. Each update lists newly
 added searches and actions under `added`. The latest `current` replaces earlier
 budgets and pending approval counts. Corrections apply to one attempt only.
-For workspace write, edit and removal proposals, the host records the failed
-argument rule in the input trace and sends it to the model on the next turn
-if budget remains. Guidance omits rejected values. A corrected proposal
-still goes through normal policy and approval checks.
+
+The host records corrections in the input trace and sends them on the next turn
+if budget remains. [Tool feedback](../../src/tool-feedback.js) uses host-authored
+guidance for malformed calls, unavailable tools, exhausted limits and planning
+errors. Never forward provider or filesystem exception text. A connector accepts
+up to 16,000 characters per serialized argument object, including JSON escaping.
+This can constrain a write before the separate 65,536-character content check.
+
+Single calls and batches check the plan before submission. A retry must pass
+policy again. Keep the exact proposed destination, since adding an extension
+can replace another file. Submission and delivery errors stay outside this
+correction loop because the action may already have taken effect.
+
 Resuming after a pause reconstructs the prompt from approved state. Changes to
 the system prompt, documents or previous results also rebuild the prefix.
 The host still computes the offered tools and validates each call every turn.

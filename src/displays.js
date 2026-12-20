@@ -5,9 +5,15 @@ export function displayOrigin(bus, event) {
     event = bus.one('SELECT * FROM events WHERE id=?', event.parent)
   if (
     event?.parent == null &&
-    ['task.due', 'dream.run', 'chat.received', 'email.received', 'file.changed', 'calendar.changed'].includes(
-      event?.topic
-    )
+    [
+      'task.due',
+      'dream.run',
+      'chat.received',
+      'email.received',
+      'file.changed',
+      'plugin.input',
+      'calendar.changed'
+    ].includes(event?.topic)
   )
     return event
 }

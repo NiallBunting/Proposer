@@ -115,7 +115,11 @@ export class App {
       connection: c.id,
       name: c.name,
       description: c.description,
-      change: record.change,
+      change: ['mail', 'calendar', 'watcher'].includes(c.type)
+        ? record.change
+        : record.change === 'result'
+          ? 'result'
+          : 'changed',
       historical,
       revision: digest(JSON.stringify(c))
     }
@@ -154,7 +158,8 @@ export class App {
         ? digest(JSON.stringify([c.id, c.host, c.port, c.user, c.mailbox, record.key]))
         : randomUUID())
     const event = b.publish(
-      { mail: 'email.received', calendar: 'calendar.changed', watcher: 'file.changed' }[source],
+      { mail: 'email.received', calendar: 'calendar.changed', watcher: 'file.changed' }[source] ??
+        'plugin.input',
       source + '/' + origin,
       meta
     )
@@ -306,30 +311,33 @@ export class App {
     this.bus.run(`DELETE FROM threads WHERE ${draftChat}`)
   }
 
-  chat(text, thread = 'main', model = null, round = 0, previous = null, afterYield = false) {
+  chat(...args) {
+    return this.bus.transaction(() => this.publishChat(...args))
+  }
+
+  // The caller owns the transaction so a queue move can withdraw and publish together.
+  publishChat(text, thread = 'main', model = null, round = 0, previous = null, afterYield = false) {
     if (!this.options().chat || typeof text !== 'string' || (!round && !text.trim()) || text.length > 8000)
       throw Error('Chat disabled or message invalid')
     const row = this.bus.one('SELECT * FROM threads WHERE id=? AND archived=0', thread)
     if (!row) throw Error('Unknown or archived chat')
-    return this.bus.transaction(() => {
-      const origin = previous ? (round ? 'continue/' : 'retry/') + previous : randomUUID()
-      const e = this.bus.publish('chat.received', origin, {
-        text,
-        thread,
-        project: row.project,
-        model,
-        round,
-        previous
-      })
-      if (!afterYield && !round && !previous) dreamTrigger(this, e, { text })
-      if (afterYield) {
-        this.bus.run("UPDATE events SET state='after_yield' WHERE id=?", e.id)
-        this.bus.log(e.id, { actor: 'owner', outcome: 'After yield' })
-      } else if (model) this.bus.run("UPDATE events SET state='done' WHERE id=?", e.id)
-      if (row.title === 'New chat' && text)
-        this.bus.run('UPDATE threads SET title=? WHERE id=?', text.trim().split('\n')[0].slice(0, 50), thread)
-      return e.id
+    const origin = previous ? (round ? 'continue/' : 'retry/') + previous : randomUUID()
+    const e = this.bus.publish('chat.received', origin, {
+      text,
+      thread,
+      project: row.project,
+      model,
+      round,
+      previous
     })
+    if (!afterYield && !round && !previous) dreamTrigger(this, e, { text })
+    if (afterYield) {
+      this.bus.run("UPDATE events SET state='after_yield' WHERE id=?", e.id)
+      this.bus.log(e.id, { actor: 'owner', outcome: 'After yield' })
+    } else if (model) this.bus.run("UPDATE events SET state='done' WHERE id=?", e.id)
+    if (row.title === 'New chat' && text)
+      this.bus.run('UPDATE threads SET title=? WHERE id=?', text.trim().split('\n')[0].slice(0, 50), thread)
+    return e.id
   }
 
   process(event) {
@@ -338,6 +346,7 @@ export class App {
     const meta = JSON.parse(event.metadata)
     const scope = {
       'calendar.changed': 'projects.create_task',
+      'plugin.input': 'projects.create_task',
       'file.changed': 'projects.create_task',
       'email.received': 'projects.create_task',
       'chat.received': 'projects.add_task'

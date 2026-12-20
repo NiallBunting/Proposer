@@ -1,8 +1,17 @@
+import { plugins, pluginSettings } from './plugins.js'
 import { memoryCaps, mode, project, tools } from './policy.js'
 import { inspections, readerTools } from './prompts.js'
 import { defaultPersona } from './workspace.js'
 
-const pollDefaults = { mail: 60, watcher: 10, calendar: 60 }
+const pollDefaults = {
+  mail: 60,
+  watcher: 10,
+  ...Object.fromEntries(
+    Object.entries(plugins)
+      .filter(([, p]) => p.trigger)
+      .map(([type, p]) => [type, p.trigger.interval])
+  )
+}
 export const defaultModelTimeoutMinutes = 20
 export function settings(config, projects, connections = []) {
   // Preserve a disabled Text tool when upgrading to Ask.
@@ -17,7 +26,7 @@ export function settings(config, projects, connections = []) {
     modelTimeoutMinutes: defaultModelTimeoutMinutes,
     proposalLimit: 2,
     toolBudget: 32,
-    calendarHorizonDays: 90,
+    ...Object.fromEntries(Object.entries(pluginSettings).map(([key, s]) => [key, s.initial])),
     eventDays: 0,
     conversationDays: 0,
     email: true,
@@ -63,7 +72,8 @@ export function settings(config, projects, connections = []) {
       (['eventDays', 'conversationDays'].includes(name) &&
         (!Number.isInteger(value) || value < 0 || value > 3650)) ||
       (name === 'modelTimeoutMinutes' && (!Number.isInteger(value) || value < 1 || value > 1440)) ||
-      (name === 'calendarHorizonDays' && (!Number.isInteger(value) || value < 0 || value > 3650)) ||
+      (Object.hasOwn(pluginSettings, name) &&
+        (!Number.isInteger(value) || value < pluginSettings[name].min || value > pluginSettings[name].max)) ||
       (['dreamMemoryLimit', 'dreamUserLimit'].includes(name) &&
         (!Number.isInteger(value) || value < 1 || value > 65536))
     )

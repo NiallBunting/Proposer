@@ -1541,6 +1541,11 @@ button.chosen {
   overflow: auto;
   margin-top: 6px;
 }
+.stepCall pre.approvalDiff {
+  margin: 8px 0;
+  max-height: none;
+  tab-size: 4;
+}
 .stepCall .approvalFields {
   margin: 8px 0 0;
   padding: 0;

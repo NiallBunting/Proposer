@@ -147,6 +147,11 @@ Ask outputs. Reader disclosures and inspections keep their own consent flow.
 Sharing does not approve a task, save a memory or make the quote trustworthy. A source
 memory note has its own approval in **Inbox → Approvals**. Check its full contents before saving.
 
+Both the PA and Proposer can use `capture_observation` to suggest a lasting fact.
+Proposer chooses a dated filename based on the source. To keep a note at a
+specific path, ask for a file creation (`write`) or an update (`edit`). Saving
+an observation alone does not set up a schedule.
+
 ## Read the processing history
 
 In **Inputs**, a moon marks Dreamer runs, a clock marks scheduled tasks and a document marks file changes.
@@ -171,8 +176,17 @@ validation errors. A proposer can give a short reason for its decision. Raw reje
 replies and private model reasoning stay out of the timeline. A valid answer can still
 be incorrect. Earlier events can only show details that were originally recorded.
 
+When a tool call fails validation, the model can correct it within the remaining
+turns. If the PA reaches its turn limit on a rejected call, the chat reply includes
+the last correction. Check the proposed path before approving a corrected write.
+For a Markdown note, include the extension in the request, for example
+`@memory/filetool/obsidian/<hash>.md`.
+
 In desktop **Processing history**, the first card for an action shows its recorded
-arguments, including the proposed body and path for a memory note. Expand **Tool
+arguments, including the proposed body and path for a memory note. In history
+and chat activity, **Requested edit** compares the matched excerpt with its
+replacement. Red lines (−) are removed and green lines (+) are added. Expand
+**Exact arguments** to check the original strings. Expand **Tool
 arguments** on later steps to check the same request. **Change applied** shows
 the saved diff when a file version is available. For a separate proposal in the
 same turn, select **View proposal** to follow its own history.

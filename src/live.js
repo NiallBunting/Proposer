@@ -1,3 +1,4 @@
+import { available, pluginTools, plugins, hasTrigger } from './plugins.js'
 import { inputSearch } from './input-search.js'
 import { recordFailure } from './review-failure.js'
 import { activeModels } from './models.js'
@@ -35,7 +36,7 @@ import {
   watchPath,
   mailboxIdle
 } from './connectors.js'
-import { digest, decide, tools as policyTools } from './policy.js'
+import { digest, decide, proposalError } from './policy.js'
 import { approvalRows, pendingApproval, revisionTarget } from './bus.js'
 
 const signature = (c) => digest(JSON.stringify(c))
@@ -78,8 +79,21 @@ function watchedFile(bus, source, raw, home, options) {
 }
 
 const identity = (c) =>
-  JSON.stringify([c.type, c.host, c.port, c.user, c.mailbox, c.smtp, c.smtpPort, c.from, c.path, c.url])
-const location = (c) => (c.type === 'mail' ? c.from + ' via ' + c.smtp : c.path || c.url)
+  JSON.stringify([
+    c.type,
+    c.host,
+    c.port,
+    c.user,
+    c.mailbox,
+    c.smtp,
+    c.smtpPort,
+    c.from,
+    c.path,
+    c.url,
+    ...(plugins[c.type]?.identity ?? []).map((key) => c[key])
+  ])
+const location = (c) =>
+  c.type === 'mail' ? c.from + ' via ' + c.smtp : c[plugins[c.type]?.destination] || c.path || c.url || c.name
 function modelError(error) {
   if (error.message === 'Workspace access changed') return 'Workspace permissions changed. Please ask again.'
   if (
@@ -223,8 +237,9 @@ export class Live {
         else c[key] = typeof v === 'string' ? v.trim() : ''
       }
       for (const tool of outputs[type] || []) if (!c[tool]) c[tool] = 'ask'
+      for (const [key, field] of Object.entries(plugins[type]?.fields ?? {}))
+        if (field.choices && !c[key]) c[key] = Object.keys(field.choices)[0]
       if (type === 'calendar') {
-        if (!c.kind) c.kind = 'caldav'
         if (c.kind === 'ical') {
           // Feed links carry no account and cannot create events.
           c.url = c.url.replace(/^webcal:\/\/+/i, 'https://')
@@ -415,6 +430,7 @@ export class Live {
       latest = action === 'latest'
     if (!test && (!c.enabled || c.type === 'model' || (c.type === 'mail' && !this.app.options().email)))
       throw Error('Enable the input first')
+    if (!hasTrigger(c)) throw Error('Configure the trigger first.')
     if (latest && c.type !== 'mail') throw Error('Select a mailbox')
     this.busy.add(id)
     const target = digest(identity(c))
@@ -422,7 +438,19 @@ export class Live {
     let cursor = old?.target === target ? JSON.parse(old.cursor) : null
     let status
     try {
-      const response = await this.api.poll(c, this.vault.read(c), this.home, test ? null : cursor, latest)
+      const options = this.app.options()
+      const settings = Object.fromEntries(
+        Object.keys(plugins[c.type]?.settings ?? {}).map((key) => [key, options[key]])
+      )
+      const response = await this.api.poll(
+        c,
+        this.vault.read(c),
+        this.home,
+        test ? null : cursor,
+        latest,
+        0,
+        settings
+      )
       if (signature(this.find(id)) !== signature(c)) throw Error('Settings changed')
       if (test) {
         status = 'Connected'
@@ -627,6 +655,7 @@ export class Live {
         (c) =>
           c.enabled &&
           c.type !== 'model' &&
+          hasTrigger(c) &&
           !this.busy.has(c.id) &&
           (c.type !== 'mail' || options.email) &&
           now - (this.b.one('SELECT checked FROM sources WHERE id=?', c.id)?.checked || 0) >=
@@ -645,7 +674,7 @@ export class Live {
   // Each follow-up gets its own operation and approval, linked to the captured input.
   command(id, text, afterYield = false) {
     const parent = this.b.one(
-      "SELECT * FROM events WHERE id=? AND topic IN ('email.received','calendar.changed','file.changed','task.due','dream.run') AND parent IS NULL",
+      "SELECT * FROM events WHERE id=? AND topic IN ('email.received','plugin.input','calendar.changed','file.changed','task.due','dream.run') AND parent IS NULL",
       id
     )
     const worker = ['task.due', 'dream.run'].includes(parent?.topic)
@@ -914,15 +943,8 @@ export class Live {
                   )
                     throw Error('Review changed')
                   const config = this.app.options()
-                  if (decide(config, 'proposer', call, meta.worker) === 'off') {
-                    const guidance = policyTools[call.tool]?.validationError?.(call, config)
-                    if (guidance) throw Error(guidance)
-                    throw Error(
-                      call.tool === 'notify.draw'
-                        ? 'notify_draw: check the grid, future UTC expiresAt, permitted HTML and script syntax. Try a plain text tile with the required fields.'
-                        : 'Invalid proposal'
-                    )
-                  }
+                  if (decide(config, 'proposer', call, meta.worker) === 'off')
+                    throw Error(proposalError(call, config))
                 },
                 // Batch preflight shares staging's argument validation, so a
                 // malformed output is rejected before any consequential call.
@@ -950,8 +972,7 @@ export class Live {
                     return 'held'
                   }
                   // Allow-mode outputs are delivered only after the batch transaction commits.
-                  for (const entry of staged)
-                    if (entry?.policy === 'allow') entry.result = await this.review(entry.token, true)
+                  for (const entry of staged) if (entry?.policy === 'allow') await this.deliverAllowed(entry)
                   return staged
                 }
               },
@@ -969,7 +990,9 @@ export class Live {
                   ? 'email'
                   : input.topic === 'file.changed'
                     ? 'file change'
-                    : 'calendar change',
+                    : input.topic === 'plugin.input'
+                      ? plugins[meta.source]?.trigger?.label || 'tool input'
+                      : 'calendar change',
               time: input.created + ' UTC',
               markdown,
               meta,
@@ -1178,41 +1201,92 @@ export class Live {
     if (!pending) throw Error('This request has finished. Send a new message.')
     if (typeof text !== 'string' || !text.trim() || text.length > 8000)
       throw Error('Enter a message up to 8000 characters.')
-    const steerId = randomUUID()
-    this.b.log(id, { actor: 'owner', steerId, steer: text.trim(), outcome: 'Steering' })
-    pending.push({ steerId, text: text.trim() })
+    pending.push(this.recordSteer(id, text))
+  }
+
+  recordSteer(id, text) {
+    const entry = { steerId: randomUUID(), text: text.trim() }
+    this.b.log(id, { actor: 'owner', steerId: entry.steerId, steer: entry.text, outcome: 'Steering' })
+    return entry
+  }
+
+  withdrawSteer(id, steerId, outcome) {
+    if (
+      !this.b.run(
+        `UPDATE trace SET detail=? WHERE event=? AND json_extract(detail,'$.steerId')=?`,
+        JSON.stringify({ actor: 'owner', outcome }),
+        id,
+        steerId
+      ).changes
+    )
+      throw Error('Message is no longer waiting.')
+  }
+
+  withdrawQueued(id) {
+    // Preserve the event number and deduplication key, as in retention.
+    if (
+      !this.b.run(
+        `UPDATE events SET topic='expired',state='cancelled',metadata='{}',parent=NULL
+        WHERE id=? AND state='after_yield' AND topic IN ('chat.received','proposer.command')`,
+        id
+      ).changes
+    )
+      throw Error('Message is no longer waiting. Check the latest chat.')
+    this.b.run('DELETE FROM trace WHERE event=?', id)
   }
 
   cancelQueued(id, steerId) {
-    const stale = () => Error('Message is no longer waiting. Check the latest chat.')
-    if (!Number.isSafeInteger(id)) throw stale()
+    if (!Number.isSafeInteger(id)) throw Error('Invalid message ID.')
     if (steerId !== undefined) {
       const pending = this.b.steerable?.get(id)
       const index = pending?.findIndex((item) => item.steerId === steerId) ?? -1
-      if (index < 0) throw stale()
-      if (
-        !this.b.run(
-          `UPDATE trace SET detail=? WHERE event=? AND json_extract(detail,'$.steerId')=?`,
-          JSON.stringify({ actor: 'owner', outcome: 'Steering cancelled' }),
-          id,
-          steerId
-        ).changes
-      )
-        throw stale()
+      if (index < 0) throw Error('Message is no longer waiting. Check the latest chat.')
+      this.withdrawSteer(id, steerId, 'Steering cancelled')
+      pending.splice(index, 1)
+    } else this.b.transaction(() => this.withdrawQueued(id))
+    this.b.onStep?.()
+  }
+
+  moveQueued(thread, id, target, steerId) {
+    const pending = this.b.steerable?.get(target)
+    if (!pending || !this.b.activeChats?.has(target)) throw Error('The turn has changed.')
+    // Use the host's text and original turn. A stale phone view must never
+    // redirect an instruction to a different thread, model or project.
+    const active = this.b.one(`SELECT metadata FROM events WHERE id=? AND topic='chat.received'`, target)
+    const meta = JSON.parse(active.metadata)
+    if (
+      meta.thread !== thread ||
+      !this.app.modelActive(meta.model) ||
+      !this.b.one('SELECT id FROM threads WHERE id=? AND project=? AND archived=0', thread, meta.project)
+    )
+      throw Error('Chat settings changed.')
+    if (steerId !== undefined) {
+      const index = pending.findIndex((item) => item.steerId === steerId)
+      if (id !== target || index < 0) throw Error('Steering message no longer waiting.')
+      const { text } = pending[index]
+      this.b.transaction(() => {
+        this.withdrawSteer(id, steerId, 'Moved to After yield')
+        this.app.publishChat(text, thread, localCommand.test(text.trim()) ? null : meta.model, 0, null, true)
+      })
       pending.splice(index, 1)
     } else {
-      this.b.transaction(() => {
-        // Preserve the event number and deduplication key, as in retention.
-        if (
-          !this.b.run(
-            `UPDATE events SET topic='expired',state='cancelled',metadata='{}',parent=NULL
-            WHERE id=? AND state='after_yield' AND topic IN ('chat.received','proposer.command')`,
-            id
-          ).changes
+      const entry = this.b.transaction(() => {
+        const row = this.b.one(
+          "SELECT metadata FROM events WHERE id=? AND topic='chat.received' AND state='after_yield'",
+          id
         )
-          throw stale()
-        this.b.run('DELETE FROM trace WHERE event=?', id)
+        const queued = row && JSON.parse(row.metadata)
+        if (
+          !queued ||
+          queued.thread !== thread ||
+          queued.project !== meta.project ||
+          (queued.model && queued.model !== meta.model)
+        )
+          throw Error('Queued message unavailable.')
+        this.withdrawQueued(id)
+        return this.recordSteer(target, queued.text)
       })
+      pending.push(entry)
     }
     this.b.onStep?.()
   }
@@ -1447,6 +1521,16 @@ export class Live {
     return staged
   }
 
+  async deliverAllowed(entry) {
+    entry.result = await this.review(entry.token, true)
+    if (entry.result === 'executed')
+      entry.resultInput = this.b.one(
+        `SELECT json_extract(detail,'$.resultInput') AS id FROM trace JOIN operations USING(event)
+         WHERE token=? AND json_extract(detail,'$.resultInput') IS NOT NULL ORDER BY trace.rowid LIMIT 1`,
+        entry.token
+      )?.id
+  }
+
   async proposeOutput(id, call, chatEvent = null, proposer = false) {
     const { token, policy } = this.b.transaction(() => this.stageOutput(id, call, chatEvent, proposer))
     if (policy === 'allow') return this.review(token, true)
@@ -1456,7 +1540,7 @@ export class Live {
   // The connection's effective output mode. Validation and staging share it.
   outputPolicy(connectionId, call) {
     const c = this.find(connectionId)
-    if (!c || !outputs[c.type].includes(call.tool) || !c.enabled) return 'off'
+    if (!c || !outputs[c.type].includes(call.tool) || !c.enabled || !available(c, call.tool)) return 'off'
     return c[call.tool] || 'ask'
   }
 
@@ -1464,10 +1548,10 @@ export class Live {
     const c = this.find(id)
     if (!c || !outputs[c.type].includes(call.tool) || !c.enabled) throw Error('Output disabled')
     if (this.busy.has(id)) throw Error('Connection busy. Try again shortly.')
-    validateOutput(c, call)
     // Every privileged role obeys the same per-connection mode.
     const policy = this.outputPolicy(id, call)
     if (policy === 'off') throw Error('Output is off for this connection')
+    validateOutput(c, call)
     const origin = proposer ? JSON.parse(chatEvent.metadata) : null
     const e =
       chatEvent || this.b.publish('output.requested', randomUUID(), { connection: c.name, tool: call.tool })
@@ -1507,19 +1591,33 @@ export class Live {
     if (!op || typeof approve !== 'boolean' || digest(op.plan) !== token) throw Error('Invalid approval')
     const plan = JSON.parse(op.plan),
       c = this.find(plan.connection)
-    const finish = (state) =>
+    const finish = (state, body) =>
       b.transaction(() => {
         b.run('UPDATE operations SET state=? WHERE token=?', state, token)
+        if (state === 'executed' && pluginTools[plan.call.tool]?.result === 'input') {
+          if (typeof body !== 'string' || body.length > 65536) throw Error('Invalid plugin result')
+          // Results belong to the caller. Only independent triggers start a new review.
+          const inputId = this.app.ingest(c, { body, change: 'result' }, false)
+          b.run("UPDATE events SET state='done' WHERE id=?", inputId)
+          const result = {
+            resultInput: inputId,
+            outcome: 'Result saved as input #' + inputId,
+            tool: plan.call.tool
+          }
+          b.log(op.event, result)
+          if (event.topic === 'proposal.requested') b.log(event.parent, result)
+        }
         b.log(op.event, { state, token })
         return state
       })
     if (!approve) return finish('rejected')
-    const event = b.one('SELECT metadata FROM events WHERE id=?', op.event)
+    const event = b.one('SELECT metadata,parent,topic FROM events WHERE id=?', op.event)
     const model = JSON.parse(event.metadata).model
     if (
       (plan.source && !this.app.inScope({ ...plan.source, call: { project: plan.project } }, 'proposer')) ||
       (plan.pa && (!this.app.options().chat || (model && !this.app.modelActive(model)))) ||
       !c ||
+      this.outputPolicy(c.id, plan.call) === 'off' ||
       signature(c) !== plan.binding
     )
       return finish('blocked')
@@ -1536,8 +1634,9 @@ export class Live {
         actor: c[plan.call.tool] === 'ask' ? 'owner' : 'policy',
         state: 'dispatching'
       })
-      await this.api.deliver(c, this.vault.read(c), this.home, plan.call, plan.uid)
-      return finish('executed')
+      validateOutput(c, plan.call)
+      const result = await this.api.deliver(c, this.vault.read(c), this.home, plan.call, plan.uid)
+      return finish('executed', result)
     } catch (error) {
       b.log(op.event, { error: cleanError(error) })
       return finish(c.type === 'watcher' ? 'failed' : 'uncertain')

@@ -1,3 +1,4 @@
+import {pluginTools} from './plugins.js'
 // Shared by the host and the read-only Settings view. No source data here.
 export const hintSystem = `
 You are a semantic classifier for a personal assistant.
@@ -204,10 +205,17 @@ work.
 Use project documents and notes for knowledge specific
 to a project.
 
-Use memory_note when offered for genuinely lasting
-personal facts or preferences that provide future
-value. Do not treat memory as the default response
-to incoming information.
+Use capture_observation for a new, lasting fact or
+preference when no particular file is required. The
+host chooses a dated path based on the source.
+
+For a named file, folder convention or hash-based note,
+use write to create the file or edit to update it.
+Follow the requested naming convention. For a path
+under @memory, pass project @memory and a relative
+path with a text extension such as .md.
+If the required tool is unavailable, explain the limit.
+Saving an observation does not schedule future work.
 
 Avoid redundant, temporary, irrelevant or unnecessarily
 sensitive memory entries.
@@ -453,7 +461,7 @@ autonomously at a future time or repeat, such as a
 recurring review; do not use it to defer work you
 can record now.
 
-Use memory_note only when information has meaningful
+Use capture_observation only when information has meaningful
 lasting value. Routine confirmations, transient events
 and already-known information do not automatically
 deserve a memory entry.
@@ -702,9 +710,13 @@ export function proposerTools({ memory, task, projects, ...reader }) {
   const tools = inputTools(reader)
   if (memory)
     tools.push(
-      tool('memory_note', 'Suggest a lasting fact for personal memory. The owner must approve the note.', {
-        body: string(4000)
-      })
+      tool(
+        'capture_observation',
+        'Propose a new, dated memory note for owner approval. The host chooses its path. For a specific file use write or edit.',
+        {
+          body: string(4000)
+        }
+      )
     )
   if (task)
     tools.push(
@@ -741,6 +753,8 @@ export const inspections = {
     description: 'Run shell commands on a read-only copy of text files without network access.'
   }
 }
+
+export const argumentLimit = 16000
 
 // The host builds this list from current scope. A schema never grants authority.
 export function actionTools({ projects, options, connections, extras, bash, editTarget }) {
@@ -789,6 +803,12 @@ export function actionTools({ projects, options, connections, extras, bash, edit
   const title = string(200)
   if (options.workspaceTools) {
     const paths = options.sandbox === false ? ' Paths may be absolute or relative to the project.' : ''
+    const changes =
+      paths +
+      (options.sandbox === false ? '' : ' Use a text extension such as .md for notes.') +
+      ' Keep the full JSON arguments within ' +
+      argumentLimit +
+      ' characters.'
     const readable = { type: 'string', enum: extras.length ? [...projects, '@extra'] : projects }
     for (const [name, { key, field, description }] of Object.entries(inspections)) {
       if (options[key] === 'off' || (name === 'bash' && !bash)) continue
@@ -813,7 +833,7 @@ export function actionTools({ projects, options, connections, extras, bash, edit
     }
     const fields = { project, path: string(500), after: { type: 'string', maxLength: 65536 } }
     if (options['workspace.edit'] !== 'off') {
-      const edit = tool('edit', 'Replace one unique exact text match.' + paths, {
+      const edit = tool('edit', 'Replace one unique exact text match.' + changes, {
         ...fields,
         before: string(65536)
       })
@@ -838,7 +858,11 @@ export function actionTools({ projects, options, connections, extras, bash, edit
       )
     if (options['workspace.write'] !== 'off')
       list.push(
-        tool('write', 'Propose creating or replacing a text document in an existing folder.' + paths, fields)
+        tool(
+          'write',
+          'Propose creating or replacing a text document in an existing folder.' + changes,
+          fields
+        )
       )
   }
   if (options['projects.add_task'] !== 'off')
@@ -883,11 +907,7 @@ export function connectionTools(connections) {
       description: 'Send an email through the selected connection.',
       fields: { to: string(320), title, body: string(65536) }
     },
-    'calendar.create': {
-      description:
-        'Create a calendar event through the selected connection. Times use UTC ISO with milliseconds.',
-      fields: { title, start: string(30), end: string(30) }
-    },
+    ...pluginTools,
     'files.create': {
       description: 'Create a file in the selected watched folder.',
       fields: { name: string(200), body: string(65536) }

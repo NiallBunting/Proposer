@@ -1,5 +1,18 @@
 # Architecture review and first implementation
 
+## Bundled tool plugins
+
+The [plugin contract](docs/dev/plugins.md) adapts Pine’s named tools in
+`mcp/web.ts`, provider choices in `src/engines.ts`, connection-time address checks
+in `src/net.ts` and baseline polling in `src/sources/http.ts`. Each search provider
+has its own permission because a fallback would send the query to a different
+recipient. Static registration keeps executable code outside the workspace.
+A signed-in browser and JavaScript rendering would add network and session
+authority beyond a text fetch. Only public IPv4 HTTPS pages are supported here.
+Pine can return external text to a tainted session. Proposer stores it in
+quarantine and gives the caller an input number. This keeps the reader boundary
+and avoids recursively starting reviews for an agent’s own searches.
+
 ## Workspace changes
 
 The [workspace permissions](docs/references/approvals.md#workspace-tools) separate
@@ -298,7 +311,10 @@ Desktop and Android group automatic continuations by their previous event in
 [src/chat-work.js](src/chat-work.js). Workspace clients requesting progress can
 read the accepted turn immediately, freeing the serial phone pipe for read-only
 refreshes during model calls. Queue commands require a recent PA event in the
-selected active thread. Source workers remain outside the phone chat interface.
+selected active thread. Moving a waiting message between queues uses its stored text and checks the
+active turn, thread, project and model. Withdrawal and insertion share one journal
+transaction. The in-memory steering list changes only after commit.
+Source workers remain outside the phone chat interface.
 Older clients still wait for the reply. The journal
 provides the durable reasons, calls and outcomes. Separate provider detail lives
 in a bounded, short-lived cache on the workspace bus so it cannot enter model

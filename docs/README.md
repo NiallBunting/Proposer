@@ -6,6 +6,7 @@ The [coverage review](SPEC-REVIEW.md) shows which parts of the brief work today.
 ## Using Proposer
 
 - [Android pairing and daemon](references/android.md) covers setup, the mobile workspace and chats.
+- [Browser](references/browser.md) covers page watches, search providers and domain restrictions.
 - [Connect a tool](../README.md#connect-a-tool) covers email, watched paths and calendars.
 - [Regular and Jev models](../README.md#models) explains PA chat and Proposer review under [specification §9.4](../General.md#94-communication-protocol).
 - [Review a proposed action](references/approvals.md) explains how to inspect a source, decide and handle an uncertain result.
@@ -17,6 +18,7 @@ The [coverage review](SPEC-REVIEW.md) shows which parts of the brief work today.
 ## Developing Proposer
 
 - [Working rules and commands](../AGENTS.md) maps features to code and checks.
+- [Bundled tool plugins](dev/plugins.md) covers registration, polling, outputs and restricted results.
 - [Follow an input](dev/input-flow.md) traces a fixture from receipt to a versioned task.
 - [Security invariants](dev/invariants.md) describes what each boundary must enforce and where to check it.
 - [Memory evaluation](dev/memory-eval.md) describes the reproducible ingestion/retrieval/reasoning baseline and the optional real-model run.

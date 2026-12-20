@@ -19,6 +19,10 @@ itself works like a project page. New installations open the **Sample workspace*
 
 ## Connect a tool
 
+For public web searches, page reads and page-change triggers, see
+[Browser settings](docs/references/browser.md). Browser and Calendar use the
+[bundled tool plugin interface](docs/dev/plugins.md).
+
 1. Under **Settings → Active tools**, expand Email, File / Folder Watcher or Calendar. Add a
    connection and give it a distinct display name and description, which the proposer sees. Pin a
    connection to a project to override routing. Set **Polling interval** on the tool's main page

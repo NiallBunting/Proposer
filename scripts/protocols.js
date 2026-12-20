@@ -74,12 +74,15 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
           const calls = {
             plain: [],
             multiple: [fn, fn],
-            memory_note: [fn, { ...fn, id: 'two', function: { ...fn.function, name: 'create_task' } }],
+            capture_observation: [
+              fn,
+              { ...fn, id: 'two', function: { ...fn.function, name: 'create_task' } }
+            ],
             batch: [
               {
                 type: 'function',
                 id: 'one',
-                function: { name: 'memory_note', arguments: '{"reason":"Finished"}' }
+                function: { name: 'capture_observation', arguments: '{"reason":"Finished"}' }
               },
               {
                 type: 'function',
@@ -157,32 +160,34 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
       '',
       system,
       {
-        proposalLimit: system === 'memory_note' ? 2 : 1,
+        proposalLimit: system === 'capture_observation' ? 2 : 1,
         readerValidationError: system === 'no_action_needed' ? 'Include state.' : undefined,
         markdown: {},
         input: 'Test',
         history: [[{ answer: 5 }]],
         calls: [{ name: 'safetype', args: {} }]
       },
-      ['no_action_needed', 'memory_note', 'create_task'].map((name) => ({
+      ['no_action_needed', 'capture_observation', 'create_task'].map((name) => ({
         type: 'function',
         function: { name }
       }))
     )
   assert.deepEqual(
-    (await turn('memory_note')).map((call) => call.name),
-    ['memory_note', 'create_task']
+    (await turn('capture_observation')).map((call) => call.name),
+    ['capture_observation', 'create_task']
   )
   // Parallel calls are available regardless of the proposal limit.
   assert.deepEqual(
     (await turn('batch')).map((call) => call.name),
-    ['memory_note', 'create_task']
+    ['capture_observation', 'create_task']
   )
-  for (const bad of ['plain', 'multiple', 'email_send'])
-    await assert.rejects(turn(bad), /one offered proposer tool/)
+  await assert.rejects(turn('plain'), /offered tool_calls format/)
+  for (const bad of ['multiple', 'email_send']) await assert.rejects(turn(bad), /currently offered function/)
   await assert.rejects(turn('duplicate'), /Malformed tool arguments/)
   await assert.rejects(turn('broken'), (error) => {
     assert.equal(error.name, 'SyntaxError')
+    assert.match(error.cause.message, /Malformed JSON/)
+    assert.doesNotMatch(error.cause.message, /broken/)
     assert.deepEqual(error.reviewCalls, [{ name: 'no_action_needed', args: '{broken' }])
     return true
   })

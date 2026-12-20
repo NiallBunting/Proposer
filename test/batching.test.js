@@ -85,7 +85,7 @@ const task = (title, reason = 'Needed.') => ({
   name: 'create_task',
   args: { project: '@memory', title, reason }
 })
-const note = (body) => ({ name: 'memory_note', args: { body, reason: 'Keep it.' } })
+const note = (body) => ({ name: 'capture_observation', args: { body, reason: 'Keep it.' } })
 const finish = () => ({ name: 'no_action_needed', args: { reason: 'Nothing actionable.' } })
 const guidanceOf = (state) => state.readerValidationError
 
@@ -344,7 +344,7 @@ test('terminal calls are never combined with other calls', async (t) => {
 test('identical, unknown and reason-less calls are rejected before dispatch', async (t) => {
   for (const [batch, guidance] of [
     [[safe('How many?'), safe('How many?')], /identical call/],
-    [[{ name: 'bogus', args: { reason: 'x' } }, safe()], /offered functions/],
+    [[{ name: 'bogus', args: { reason: 'x' } }, safe()], /currently offered function/],
     [
       [
         {
@@ -1010,7 +1010,10 @@ test('a single call to an unoffered tool receives guidance and another turn', as
   const id = s.receive('ev1', 'Order 42 needs follow-up.')
   await s.live.evaluate()
   assert.equal(turns.length, 2)
-  assert.equal(guidanceOf(turns[1]), 'Use offered functions with valid arguments and a short reason.')
+  assert.equal(
+    guidanceOf(turns[1]),
+    'That tool is unavailable. Choose a currently offered function or finish.'
+  )
   assert.equal(s.stateOf(id), 'no_action_needed')
   assert.equal(s.live.b.one('SELECT count(*) AS n FROM review_failures WHERE event=?', id).n, 0)
 })

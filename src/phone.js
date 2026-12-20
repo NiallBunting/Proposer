@@ -125,7 +125,7 @@ export async function phoneRequest(live, request, expanded = true, reviewer = fa
   if (op === 'threads')
     return { threads: bus.all('SELECT id,title FROM threads WHERE archived=0 ORDER BY rowid DESC') }
   const progress = expanded && request.progress === true
-  const queueAction = progress && ['steer', 'queue', 'cancelQueued'].includes(op)
+  const queueAction = progress && ['steer', 'queue', 'moveQueued', 'cancelQueued'].includes(op)
   if (op === 'new') thread = app.thread({ title: 'New chat' })
   else if (!queueAction && !['read', 'send'].includes(op)) throw Error('Unknown phone command')
   if (typeof thread !== 'string' || !bus.one('SELECT id FROM threads WHERE archived=0 AND id=?', thread))
@@ -146,6 +146,7 @@ export async function phoneRequest(live, request, expanded = true, reviewer = fa
       throw Error('Chat unavailable')
     if (op === 'cancelQueued') live.cancelQueued(id, steerId)
     else if (!app.options().chat) throw Error('Chat disabled')
+    else if (op === 'moveQueued') live.moveQueued(thread, id, request.target, steerId)
     else if (op === 'steer') live.steer(id, text)
     else {
       if (

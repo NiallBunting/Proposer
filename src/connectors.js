@@ -1,3 +1,7 @@
+import { plugins, pluginTools, available } from './plugins.js'
+import { browserAdapter } from './browser.js'
+import { argumentLimit } from './prompts.js'
+import { ToolFeedback, unavailableTool } from './tool-feedback.js'
 import { Agent, fetch as modelFetch } from 'undici'
 import { defaultModelTimeoutMinutes } from './settings.js'
 import { ImapFlow } from 'imapflow'
@@ -15,7 +19,7 @@ export { outputs }
 export const fields = {
   mail: ['host', 'port', 'user', 'mailbox', 'smtp', 'smtpPort', 'from'],
   watcher: ['path'],
-  calendar: ['kind', 'url', 'user'],
+  ...Object.fromEntries(Object.entries(plugins).map(([type, p]) => [type, Object.keys(p.fields)])),
   model: ['url', 'model', 'workspace', 'provider']
 }
 const isFeed = (c) => c.type === 'calendar' && c.kind === 'ical'
@@ -55,12 +59,8 @@ export function validateConnection(c, projects) {
     if (c.trustFileNames !== undefined && typeof c.trustFileNames !== 'boolean')
       throw Error('Trust file names must be on or off')
   } else {
-    if (c.type === 'calendar') {
-      const kind = c.kind || 'caldav'
-      if (!['caldav', 'ical'].includes(kind)) throw Error('Unknown calendar type')
-      if (kind === 'ical' && c.user) throw Error('iCal feed links do not use a username or password')
-      endpoint(c.url, { collection: kind !== 'ical' })
-    } else endpoint(c.url)
+    if (adapters[c.type]) adapters[c.type].validate(c)
+    else endpoint(c.url)
     if (c.type === 'model') {
       if (!c.model) throw Error('Enter a model ID')
       if (!['regular', 'jev', 'reader', 'reader-jev'].includes(c.provider ?? 'regular'))
@@ -158,6 +158,13 @@ function taggedThinking() {
 
 // Assemble a single choice before applying the same tool validator as JSON.
 // Only provider reasoning can leave this function while a call is incomplete.
+const oversized =
+  'Keep each complete JSON argument string within ' +
+  argumentLimit +
+  ' characters, including escaping. Prefer a smaller exact edit where possible.'
+const tooMany = 'Too many tool calls in one response. Send fewer calls within the turn budget.'
+const truncated = 'The response was cut short. Send fewer calls or shorter arguments.'
+
 async function streamedTurn(response, turnBudget, progress) {
   const calls = []
   const tagged = taggedThinking()
@@ -204,7 +211,8 @@ async function streamedTurn(response, turnBudget, progress) {
     if (delta.tool_calls != null && !Array.isArray(delta.tool_calls)) invalid()
     for (const part of delta.tool_calls ?? []) {
       const index = part?.index
-      if (!Number.isInteger(index) || index < 0 || index >= turnBudget || index > calls.length) invalid()
+      if (!Number.isInteger(index) || index < 0 || index > calls.length) invalid()
+      if (index >= turnBudget) throw new ToolFeedback(tooMany)
       const call = (calls[index] ??= { function: { name: '', arguments: '' } })
       if (part.type != null) {
         if (part.type !== 'function') invalid()
@@ -215,7 +223,9 @@ async function streamedTurn(response, turnBudget, progress) {
         if (fragment == null) continue
         if (typeof fragment !== 'string') invalid()
         call.function[key] += fragment
-        if (call.function[key].length > 16000) invalid()
+        if (key === 'arguments' && call.function[key].length > argumentLimit)
+          throw new ToolFeedback(oversized)
+        if (key === 'name' && call.function.name.length > 16000) invalid()
       }
     }
     finish = choice.finish_reason
@@ -227,6 +237,7 @@ async function streamedTurn(response, turnBudget, progress) {
     for (const line of lines) read(line.trim())
   }
   read((buffer + decoder.decode()).trim())
+  if (finish === 'length') throw new ToolFeedback(truncated)
   if (!['tool_calls', 'stop'].includes(finish)) invalid()
   return { choices: [{ finish_reason: finish, message: { tool_calls: calls, reasoning } }], usage }
 }
@@ -396,7 +407,12 @@ export async function proposerTurn(c, key, system, state, tools, stats, conversa
   }
   for (let i = start('history'); i < history.length; i++) {
     const batch = history[i]
-    if (calls[i]) appendTool('round_' + (i + 1), calls[i], batch.map(({ answer }) => answer))
+    if (calls[i])
+      appendTool(
+        'round_' + (i + 1),
+        calls[i],
+        batch.map(({ answer }) => answer)
+      )
     else {
       // Interviews started before tool calling still have checked answers.
       messages.push({ role: 'user', content: JSON.stringify({ previousAnswers: batch }) })
@@ -454,44 +470,46 @@ export async function proposerTurn(c, key, system, state, tools, stats, conversa
   const message = choice?.message
   if (stats) Object.assign(stats, { ms: Date.now() - started, usage: response?.usage })
   const list = message?.tool_calls
+  if (choice?.finish_reason === 'length') throw new ToolFeedback(truncated)
   if (
     response?.choices?.length !== 1 ||
     !['tool_calls', 'stop', undefined].includes(choice?.finish_reason) ||
     message?.refusal != null ||
     message?.function_call != null ||
     !Array.isArray(list) ||
-    !list.length ||
-    list.length > turnBudget ||
-    list.some(
-      ({ type, function: fn } = {}) =>
-        type !== 'function' ||
-        !tools.some((t) => t.function.name === fn?.name) ||
-        typeof fn.arguments !== 'string' ||
-        fn.arguments.length > 16000
-    )
+    !list.length
   )
-    throw Object.assign(
-      Error(list?.length > turnBudget ? 'Invalid proposal' : 'Expected one offered proposer tool'),
-      {
-        reviewCalls: (Array.isArray(list) ? list.map((c) => c?.function) : [message?.function_call])
-          .filter(Boolean)
-          .map((f) => ({ name: f.name, args: f.arguments }))
-      }
-    )
-  const parsed = list.map(({ function: fn }) => {
-    try {
-      const args = JSON.parse(fn.arguments)
-      // Reject duplicate keys, including escaped equivalents, before dispatch.
-      // Count member separators outside strings before and after parsing. This
-      // tolerates alternate number encodings while detecting overwritten keys.
-      const members = (wire) => wire.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1
-      if (members(fn.arguments) !== members(JSON.stringify(args))) throw Error('Ambiguous arguments')
-      return { name: fn.name, args }
-    } catch {
-      throw Object.assign(new SyntaxError('Malformed tool arguments'), {
+    throw new ToolFeedback('Return one complete response using the offered tool_calls format.')
+  if (list.length > turnBudget) throw new ToolFeedback(tooMany)
+  const parsed = list.map((item) => {
+    const fn = item?.function
+    if (item?.type !== 'function' || !tools.some((t) => t.function.name === fn?.name))
+      throw new ToolFeedback(unavailableTool(fn?.name, state))
+    if (typeof fn.arguments === 'string' && fn.arguments.length > argumentLimit)
+      throw new ToolFeedback(oversized)
+    // Preserve the private diagnostic separately from the correction text.
+    const malformed = (guidance) =>
+      Object.assign(new SyntaxError('Malformed tool arguments', { cause: new ToolFeedback(guidance) }), {
         reviewCalls: [{ name: fn.name, args: fn.arguments }]
       })
+    let args
+    try {
+      if (typeof fn.arguments === 'string') args = JSON.parse(fn.arguments)
+    } catch {
+      throw malformed(
+        'Malformed JSON. Send a complete JSON object with double-quoted keys and no trailing commas.'
+      )
     }
+    if (!args || typeof args !== 'object' || Array.isArray(args))
+      throw new ToolFeedback('Encode each function’s arguments as a JSON object string.')
+    // Count member separators outside strings to detect overwritten keys.
+    const members = (wire) => wire.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1
+    try {
+      if (members(fn.arguments) === members(JSON.stringify(args))) return { name: fn.name, args }
+    } catch {
+      throw new ToolFeedback('Reduce the nesting depth of the JSON arguments.')
+    }
+    throw malformed('Duplicate JSON keys. Supply each argument exactly once.')
   })
   if (stats && (streaming || state.worker === 'chat.received'))
     stats.reasoning = thinkingText(message) || taggedThinking()(message.content)
@@ -833,10 +851,10 @@ export async function calendar(c, password, cursor) {
   return { ...delta(entries, cursor), upcoming: upcomingRecords(entries) }
 }
 
-export async function poll(c, secret, root, cursor, latest = false, backfill = 0) {
+export async function poll(c, secret, root, cursor, latest = false, backfill = 0, settings = {}) {
   if (c.type === 'mail') return mailbox(c, secret, cursor, latest, ImapFlow, backfill)
   if (c.type === 'watcher') return watch(c, root, cursor)
-  if (c.type === 'calendar') return calendar(c, secret, cursor)
+  if (adapters[c.type]) return adapters[c.type].poll(c, secret, cursor, settings)
   if (['jev', 'reader-jev'].includes(c.provider))
     reviewChoice(
       await jevChoice(c, secret, {
@@ -852,11 +870,17 @@ export function validateOutput(c, call) {
   const schemas = {
     'files.create': 'body,name,tool',
     'folders.create': 'name,tool',
-    'calendar.create': 'end,start,title,tool',
+    ...Object.fromEntries(
+      Object.entries(pluginTools).map(([name, t]) => [name, [...Object.keys(t.fields), 'tool'].sort().join()])
+    ),
     'email.send': 'body,title,to,tool'
   }
   if (!outputs[c.type].includes(call.tool)) throw Error('Unknown output for this connection')
-  if (Object.keys(call).sort().join() !== schemas[call.tool])
+  if (!available(c, call.tool)) throw Error('Configure the required search key first.')
+  if (
+    Object.keys(call).length !== schemas[call.tool].split(',').length ||
+    !schemas[call.tool].split(',').every((k) => Object.hasOwn(call, k))
+  )
     throw Error(
       'Invalid output parameters; ' +
         call.tool +
@@ -867,27 +891,35 @@ export function validateOutput(c, call) {
           .join(', ') +
         '.'
     )
+  if (adapters[c.type]) {
+    for (const [key, spec] of Object.entries(pluginTools[call.tool].fields)) {
+      const value = call[key]
+      if (
+        typeof value !== 'string' ||
+        !value.trim() ||
+        value.length > spec.maxLength ||
+        /[\x00-\x1f]/.test(value)
+      )
+        throw Error('Supply a single-line ' + key + ' of 1 to ' + spec.maxLength + ' characters.')
+    }
+    return adapters[c.type].validateCall(c, call)
+  }
   const oneLine = (v) => typeof v === 'string' && /^[^\x00-\x1f]{1,200}$/.test(v)
   const text = (v) => typeof v === 'string' && v.length <= 65536
   if (c.type === 'watcher') {
-    if (
-      !oneLine(call.name) ||
-      /[\/:\\]/.test(call.name) ||
-      call.name.startsWith('.') ||
-      (call.tool === 'files.create' && (!/\.(txt|md|csv)$/i.test(call.name) || !text(call.body)))
-    )
-      throw Error('Choose a new plain name. Files must end in .txt, .md or .csv')
-  } else if (c.type === 'calendar') {
-    if (
-      !oneLine(call.title) ||
-      ![call.start, call.end].every(
-        (v) => typeof v === 'string' && Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v
-      ) ||
-      call.start >= call.end
-    )
-      throw Error('Choose a title and an end after the start')
-  } else if (!c.smtp || !email(call.to) || !oneLine(call.title) || !text(call.body))
-    throw Error('Configure SMTP and enter one address, subject and body')
+    if (!oneLine(call.name) || /[\/:\\]/.test(call.name) || call.name.startsWith('.'))
+      throw Error(
+        'Choose a new plain name. Use 1 to 200 characters without a leading dot, slashes, colon or control characters.'
+      )
+    if (call.tool === 'files.create' && !/\.(txt|md|csv)$/i.test(call.name))
+      throw Error('Use a file name ending in .txt, .md or .csv.')
+  } else {
+    if (!oneLine(call.title)) throw Error('Supply a single-line title of 1 to 200 characters.')
+    if (!c.smtp) throw Error('Sending is unavailable until the owner configures SMTP.')
+    if (!email(call.to)) throw Error('Supply one address in to without a display name.')
+  }
+  if (['files.create', 'email.send'].includes(call.tool) && !text(call.body))
+    throw Error('Supply body as a string of at most 65536 characters.')
 }
 function fold(line) {
   let result = '',
@@ -912,39 +944,8 @@ export async function deliver(c, secret, root, call, uid) {
     if (dirname(target) !== path) throw Error('Outside watched folder')
     if (call.tool === 'folders.create') mkdirSync(target, { mode: 0o700 })
     else writeFileSync(target, call.body, { flag: 'wx', mode: 0o600, flush: true })
-  } else if (c.type === 'calendar') {
-    if (isFeed(c)) throw Error('iCal feed connections are read-only')
-    const stamp = (v) =>
-      new Date(v)
-        .toISOString()
-        .replace(/[-:]/g, '')
-        .replace('.000Z', 'Z')
-        .replace(/\.\d+Z$/, 'Z')
-    const body = [
-      'BEGIN:VCALENDAR',
-      'VERSION:2.0',
-      'PRODID:-//Proposer//Desktop//EN',
-      'BEGIN:VEVENT',
-      'UID:' + uid + '@proposer.local',
-      'DTSTAMP:' + stamp(Date.now()),
-      'DTSTART:' + stamp(call.start),
-      'DTEND:' + stamp(call.end),
-      'SUMMARY:' + call.title.replace(/[\\,;]/g, '\\$&'),
-      'END:VEVENT',
-      'END:VCALENDAR',
-      ''
-    ]
-      .map(fold)
-      .join('\r\n')
-    await http(endpoint(c.url) + uid + '.ics', {
-      method: 'PUT',
-      headers: {
-        ...davAuth(c, secret),
-        'Content-Type': 'text/calendar; charset=utf-8',
-        'If-None-Match': '*'
-      },
-      body
-    })
+  } else if (adapters[c.type]) {
+    return adapters[c.type].call(c, secret, call, uid)
   } else {
     const transport = createTransport({
       host: c.smtp,
@@ -966,3 +967,65 @@ export async function deliver(c, secret, root, call, uid) {
     })
   }
 }
+
+// Only reviewed host code can implement a bundled declaration.
+const adapters = {
+  browser: browserAdapter(),
+  calendar: {
+    poll: calendar,
+    validate(c) {
+      const kind = c.kind || 'caldav'
+      if (!['caldav', 'ical'].includes(kind)) throw Error('Unknown calendar type')
+      if (kind === 'ical' && c.user) throw Error('iCal feed links do not use a username or password')
+      endpoint(c.url, { collection: kind !== 'ical' })
+    },
+    validateCall(c, call) {
+      if (isFeed(c)) throw Error('iCal feed connections are read-only')
+      if (
+        ![call.start, call.end].every(
+          (v) => typeof v === 'string' && Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v
+        )
+      )
+        throw Error(
+          'Supply start and end as UTC timestamps with milliseconds, for example 2026-01-01T09:30:00.000Z.'
+        )
+      if (call.start >= call.end) throw Error('Choose an end after the start.')
+    },
+    async call(c, secret, call, uid) {
+      if (isFeed(c)) throw Error('iCal feed connections are read-only')
+      const stamp = (v) =>
+        new Date(v)
+          .toISOString()
+          .replace(/[-:]/g, '')
+          .replace('.000Z', 'Z')
+          .replace(/\.\d+Z$/, 'Z')
+      const body = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//Proposer//Desktop//EN',
+        'BEGIN:VEVENT',
+        'UID:' + uid + '@proposer.local',
+        'DTSTAMP:' + stamp(Date.now()),
+        'DTSTART:' + stamp(call.start),
+        'DTEND:' + stamp(call.end),
+        'SUMMARY:' + call.title.replace(/[\\,;]/g, '\\$&'),
+        'END:VEVENT',
+        'END:VCALENDAR',
+        ''
+      ]
+        .map(fold)
+        .join('\r\n')
+      await http(endpoint(c.url) + uid + '.ics', {
+        method: 'PUT',
+        headers: {
+          ...davAuth(c, secret),
+          'Content-Type': 'text/calendar; charset=utf-8',
+          'If-None-Match': '*'
+        },
+        body
+      })
+    }
+  }
+}
+for (const type of Object.keys(plugins))
+  if (!Object.hasOwn(adapters, type)) throw Error('Missing plugin adapter: ' + type)

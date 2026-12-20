@@ -1,3 +1,4 @@
+import { plugins } from './plugins.js'
 export const internal = {
   rm: 'workspace.rm',
   write: 'workspace.write',
@@ -14,6 +15,6 @@ export const internal = {
 export const outputs = {
   mail: ['email.send'],
   watcher: ['files.create', 'folders.create'],
-  calendar: ['calendar.create'],
+  ...Object.fromEntries(Object.entries(plugins).map(([type, p]) => [type, Object.keys(p.tools)])),
   model: []
 }

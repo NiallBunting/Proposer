@@ -103,12 +103,20 @@ and timing. Phones with [approval access](#approve-from-android) can also expand
 tool inputs and temporary [Thinking details](../../README.md#pa-conversations).
 During a streamed reply the current thought opens and updates on refresh, then
 folds as the next step begins. Tap a tool row to read a long reason in full.
-While the PA works, type another message and tap **Steer** to correct the current
-turn or **After yield** to send a separate follow-up. Steer appears when there is
-room for another model call. With workspace access, both lists show messages waiting
-on the Mac, including those added on desktop. Tap **×** beside one to cancel it
-before the Mac picks it up. Cancelling leaves your current draft intact.
-After an interrupted send or cancellation, refresh the thread to check what happened.
+While the PA works, tapping the send arrow adds a message to **After yield**.
+Press and hold the send arrow to choose **Steer** or **After yield** for one message.
+When the PA is idle, tapping sends normally.
+
+With workspace access, both queues show messages waiting on the Mac, including
+those added on desktop. Use the controls beside a waiting message.
+
+- **↑** moves it into **Steering** for the current turn. The arrow dims when the
+  current turn can no longer take corrections.
+- **↓** moves it to the end of **After yield** as a separate follow-up.
+- **×** cancels it before the Mac picks it up.
+
+Moving or cancelling a message keeps your draft. If the connection drops, refresh
+the thread to check where the message ended up before trying again.
 
 A saved connection opens directly on Overview, even when the Mac is unavailable.
 Use **↻** to retry or **⋮ → Change Mac** to pair again.

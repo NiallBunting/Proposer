@@ -1,3 +1,4 @@
+import { plugins } from '../src/plugins.js'
 import { CallFields, FileChanges } from './approval.jsx'
 import { describeApproval, describeDisclosure } from '../src/approval-labels.js'
 import { isReviewFailure } from './timeline.js'
@@ -62,6 +63,7 @@ const nav = {
   Settings: Settings2
 }
 const topics = {
+  'plugin.input': { label: 'Tool input', icon: FileText },
   'calendar.changed': { label: 'Calendar change', icon: CalendarDays },
   'file.changed': { label: 'File change', icon: FileText },
   'output.requested': { label: 'Tool output', icon: Wrench },
@@ -191,7 +193,13 @@ function Root() {
       page === 'Chat' ? selectedChat({ threads: data.threads, storage: data.storage, project }) : null
     const next =
       name === 'Chat' ? selectedChat({ threads: data.threads, storage: data.storage, project: id }) : null
-    if (here && here.id !== next?.id && here.title === 'New chat' && !here.archived && !hasDraft(data.storage, here.id))
+    if (
+      here &&
+      here.id !== next?.id &&
+      here.title === 'New chat' &&
+      !here.archived &&
+      !hasDraft(data.storage, here.id)
+    )
       run('thread', { drop: here.id })
     open(null)
     setInitialFile(file)
@@ -301,7 +309,12 @@ function Root() {
                         : null
                     starting(true)
                     await run('thread', { title: 'New chat' }, (id) => {
-                      if (previous?.id !== id && previous?.title === 'New chat' && !previous?.archived && !hasDraft(data.storage, previous.id))
+                      if (
+                        previous?.id !== id &&
+                        previous?.title === 'New chat' &&
+                        !previous?.archived &&
+                        !hasDraft(data.storage, previous.id)
+                      )
                         run('thread', { drop: previous.id })
                       sessionStorage.setItem(data.storage, id)
                       open(null)
@@ -896,7 +909,13 @@ function Inputs() {
         return (
           <button className="row input" key={e.id} onClick={() => open({ type: 'trace', id: e.id })}>
             <Glyph icon={topics[e.topic]?.icon || Activity} tone={hint ? 'blue' : 'purple'} />
-            <strong>{topics[e.topic]?.label || e.topic}</strong>
+            <strong>
+              {e.topic === 'plugin.input'
+                ? e.metadata.change === 'result'
+                  ? 'Tool result'
+                  : plugins[e.metadata.source]?.trigger?.label || 'Tool input'
+                : topics[e.topic]?.label || e.topic}
+            </strong>
             <span className="grow muted">
               {e.metadata.name ||
                 e.metadata.connection ||
@@ -1015,9 +1034,14 @@ function ApprovalLinks({ info, input, origin }) {
   const { go, open } = useApp()
   const { source, thread } = info
   const view = (chat) => (chat ? go('Chat', origin) : open({ type: 'trace', id: input }))
-  const hasChat = ['email.received', 'calendar.changed', 'file.changed', 'dream.run', 'task.due'].includes(
-    source?.topic
-  )
+  const hasChat = [
+    'email.received',
+    'plugin.input',
+    'calendar.changed',
+    'file.changed',
+    'dream.run',
+    'task.due'
+  ].includes(source?.topic)
   return (
     <div className="approvalLinks">
       <button className="secondary" onClick={() => view(false)}>
@@ -1260,7 +1284,9 @@ function Trace({ id }) {
           )}
           {(worker ||
             (trace.signals &&
-              ['email.received', 'file.changed', 'calendar.changed'].includes(trace.event.topic))) && (
+              ['email.received', 'file.changed', 'plugin.input', 'calendar.changed'].includes(
+                trace.event.topic
+              ))) && (
             <button className="secondary jumpApproval" onClick={() => app.go('Chat', id)}>
               <MessagesSquare />
               View {worker || 'Proposer'} chat
@@ -1345,7 +1371,7 @@ function Trace({ id }) {
             </pre>
             <pre>{JSON.stringify(JSON.parse(trace.event.metadata), null, 2)}</pre>
           </details>
-          {trace.event.topic === 'calendar.changed' &&
+          {['plugin.input', 'calendar.changed'].includes(trace.event.topic) &&
             (raw ? (
               <>
                 <h4>Untrusted original · owner only</h4>

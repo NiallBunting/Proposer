@@ -5,7 +5,8 @@ const external = Object.values(outputs).flat()
 const keys = {
   ...internal,
   create_task: 'projects.create_task',
-  memory_note: 'memory.note',
+  capture_observation: 'memory.note',
+  memory_note: 'memory.note', // Historical calls only.
   ...Object.fromEntries(external.map((key) => [key.replace('.', '_'), key]))
 }
 

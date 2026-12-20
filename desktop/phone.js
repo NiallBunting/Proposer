@@ -57,6 +57,7 @@ function startPhone(binary, root, phones, live, refresh, safeStorage, stopped, r
           'send',
           'steer',
           'queue',
+          'moveQueued',
           'cancelQueued',
           'new',
           'readMessage',

@@ -52,7 +52,7 @@ export function recordFailure(bus, id, error, call) {
 export function canRetry(bus, id) {
   return !!bus.one(
     `SELECT 1 FROM events e JOIN quarantine q ON q.event=coalesce(e.parent,e.id)
-    WHERE e.id=? AND e.state='failed' AND e.topic IN ('email.received','file.changed','calendar.changed','proposer.command')
+    WHERE e.id=? AND e.state='failed' AND e.topic IN ('email.received','file.changed','plugin.input','calendar.changed','proposer.command')
     AND NOT EXISTS (SELECT 1 FROM operations WHERE event=e.id)
     AND NOT EXISTS (SELECT 1 FROM interviews WHERE event=e.id AND pending!='[]')
     AND NOT EXISTS (SELECT 1 FROM events WHERE parent=e.id AND topic!='proposer.command')

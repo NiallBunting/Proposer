@@ -79,42 +79,53 @@ function validInstructions(job) {
   )
 }
 export function validTask(job) {
-  const { repeat = 'weekly', date, endDate, timeZone } = job
+  return !scheduleError(job)
+}
+
+export function scheduleError(job) {
+  const { repeat = 'weekly', date, endDate, timeZone, days } = job
+  if (!validInstructions(job))
+    return 'Provide a nonempty title up to 4000 characters, an offered target and an optional boolean newChat.'
   if (repeat === 'file') {
-    return (
-      Number.isSafeInteger(job.inputId) &&
-      job.inputId > 0 &&
-      ['time', 'days', 'date', 'endDate', 'timeZone'].every((k) => !Object.hasOwn(job, k)) &&
-      ['watchRevision', 'fileHash'].every(
-        (k) => typeof job[k] === 'string' && /^[a-f0-9]{64}$/.test(job[k])
-      ) &&
-      validInstructions(job)
+    if (['time', 'days', 'date', 'endDate', 'timeZone'].some((k) => Object.hasOwn(job, k)))
+      return 'For file triggers omit time, days, date, endDate and timeZone.'
+    if (
+      !Number.isSafeInteger(job.inputId) ||
+      job.inputId < 1 ||
+      !['watchRevision', 'fileHash'].every((k) => typeof job[k] === 'string' && /^[a-f0-9]{64}$/.test(job[k]))
     )
+      return 'Use the inputId of a captured file from an enabled watcher.'
+    return
   }
-  if (['inputId', 'watchRevision', 'fileHash'].some((k) => Object.hasOwn(job, k))) return false
+  if (['inputId', 'watchRevision', 'fileHash'].some((k) => Object.hasOwn(job, k)))
+    return 'Omit file trigger fields for a timed schedule.'
+  if (!['once', 'daily', 'weekly', 'monthly', 'yearly'].includes(repeat))
+    return 'Choose repeat from once, daily, weekly, monthly, yearly or file.'
   if (timeZone !== undefined) {
-    if (typeof timeZone !== 'string' || timeZone.length > 100) return false
     try {
+      if (typeof timeZone !== 'string' || timeZone.length > 100) throw Error()
       clock(timeZone)
     } catch {
-      return false
+      return 'Use a valid timeZone such as Europe/London or omit it.'
     }
   }
-  return (
-    ['once', 'daily', 'weekly', 'monthly', 'yearly'].includes(repeat) &&
-    validInstructions(job) &&
-    (date === undefined ? ['daily', 'weekly'].includes(repeat) : validDate(date)) &&
-    (endDate === undefined || (repeat !== 'once' && validDate(endDate) && (!date || endDate >= date))) &&
-    typeof job.time === 'string' &&
-    /^([01]\d|2[0-3]):[0-5]\d$/.test(job.time) &&
-    (job.days === undefined
-      ? repeat !== 'weekly'
-      : Array.isArray(job.days) &&
-        job.days.length > 0 &&
-        job.days.length <= 7 &&
-        job.days.every((day) => Number.isInteger(day) && day >= 0 && day <= 6))
+  if (date === undefined ? !['daily', 'weekly'].includes(repeat) : !validDate(date))
+    return 'Supply a real date in YYYY-MM-DD format. Only daily and weekly schedules may omit it.'
+  if (endDate !== undefined && (repeat === 'once' || !validDate(endDate) || (date && endDate < date)))
+    return 'Omit endDate for once. Otherwise use YYYY-MM-DD on or after the start date.'
+  if (typeof job.time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(job.time))
+    return 'Supply time in 24-hour HH:MM format, for example 09:30.'
+  if (
+    days === undefined
+      ? repeat === 'weekly'
+      : !Array.isArray(days) ||
+        !days.length ||
+        days.length > 7 ||
+        !days.every((day) => Number.isInteger(day) && day >= 0 && day <= 6)
   )
+    return 'Supply days as an array of 1 to 7 integers from 0 (Sunday) to 6 (Saturday). Weekly requires days.'
 }
+
 export function taskJobs(files) {
   const rows = JSON.parse(files.read('jobs.json', '@config') || '[]')
   if (

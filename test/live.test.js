@@ -1778,6 +1778,8 @@ test('proposer sees workspace and a hidden email, and may finish immediately', a
   await live.evaluate()
   assert.equal(turns.length, 1)
   const { markdown } = turns[0].state
+  assert.match(turns[0].system, /Use capture_observation/)
+  assert.match(turns[0].system, /use write to create the file or edit to update it/)
   assert.equal(markdown['Project · proposer/PROJECT.md'], 'Develop the assistant app.')
   assert.ok('Personal memory and general tasks (default) · @memory/PROJECT.md' in markdown)
   assert.doesNotMatch(JSON.stringify(live.b.trace(id)), /Develop the assistant app/)
@@ -1786,7 +1788,7 @@ test('proposer sees workspace and a hidden email, and may finish immediately', a
     'ask',
     'disclosure',
     'search_inputs',
-    'memory_note',
+    'capture_observation',
     'create_task',
     'no_action_needed',
     'reply',
@@ -1851,7 +1853,7 @@ test('memory-only proposer uses the host path and a separate approval even under
       names = tools.map((t) => t.function.name)
       if (state.takenActions?.length) return finish()
       return {
-        name: 'memory_note',
+        name: 'capture_observation',
         args: { reason: 'Lasting preference.', body: 'Prefer quarterly invoices.' }
       }
     }
@@ -1991,6 +1993,43 @@ test('a timed out proposer turn retries once with the approved answer and unchan
   assert.deepEqual(turns[2], turns[1])
   assert.equal(desk.app.pending().length, 1)
   assert.ok(!JSON.stringify(live.b.trace(id)).includes('private detail'))
+})
+
+test('PA gives specific pre-dispatch corrections and reports the last failure at the turn limit', async (t) => {
+  const turns = []
+  const cases = [
+    ['read', { project: '@memory', unexpected: 'private' }, /project.*reason/],
+    ['schedule', { target: '@memory', title: 'Check', repeat: 'daily', time: '25:00' }, /HH:MM/],
+    ['notify_user', { title: 'private', message: '' }, /message.*4000/],
+    ['complete_task', { project: '@memory', title: 'private' }, /exact title/],
+    ['edit', { project: '@memory', path: 'USER.md', before: ' ', after: 'secret' }, /Multiple matches/],
+    [
+      'edit',
+      { project: '@memory', path: 'USER.md', before: 'private-absent', after: 'secret' },
+      /match exactly once/
+    ]
+  ]
+  const { live, desk, add } = fixture(t, {
+    proposerTurn: async (c, k, system, state) => {
+      const [name, args] = cases[turns.length]
+      turns.push(state.readerValidationError)
+      return { name, args: { ...args, reason: 'Check' } }
+    }
+  })
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1' })
+  desk.dispatch('settings', { key: 'toolBudget', value: cases.length, base: desk.snapshot().config })
+  const id = await live.chat('Review my notes')
+  const last = live.b.trace(id).steps.at(-1)
+  assert.equal(turns.length, cases.length)
+  assert.match(last.reply, /Turn limit reached/)
+  assert.equal(last.error, last.reply)
+  turns.push(last.reply)
+  for (const [i, [name, , pattern]] of cases.entries()) {
+    assert.ok(turns[i + 1].includes(name), turns[i + 1])
+    assert.match(turns[i + 1], pattern)
+    assert.doesNotMatch(turns[i + 1], /private|secret/)
+  }
+  assert.equal(desk.app.pending().length, 0)
 })
 
 test('PA gets a safe path correction and only the corrected write reaches approval', async (t) => {
@@ -2581,7 +2620,7 @@ test('scheduled chats share checked tools, skip readers and isolate fresh runs',
   assert.deepEqual(desk.snapshot().messages, [])
   assert.deepEqual(desk.snapshot().tiles, [])
   assert.equal(turns.length, 1)
-  for (const name of ['read', 'write', 'reply', 'schedule', 'create_task', 'memory_note'])
+  for (const name of ['read', 'write', 'reply', 'schedule', 'create_task', 'capture_observation'])
     assert.ok(turns[0].names.includes(name), name)
   for (const name of ['ask', 'disclosure', 'safetype', 'systemone']) assert.ok(!turns[0].names.includes(name))
   live.command(first, 'Save a note')
@@ -2923,8 +2962,17 @@ test('chat uses native tools and gates the captured sender for the chosen fish e
     assert.equal(item.excerpt, 'supplier@example.test')
     assert.equal(item.inputId, source)
     assert.doesNotMatch(JSON.stringify(turns), /supplier|PRIVATE/)
-    for (const name of ['grep', 'edit', 'write', 'create_task', 'memory_note', 'reply', 'search_inputs'])
+    for (const name of [
+      'grep',
+      'edit',
+      'write',
+      'create_task',
+      'capture_observation',
+      'reply',
+      'search_inputs'
+    ])
       assert.ok(turns[0].names.includes(name), name)
+    assert.ok(!turns[0].names.includes('memory_note'))
     assert.ok(!turns[0].names.includes('ask'))
     assert.ok(turns[1].names.includes('ask'))
     desk.dispatch('disclose', { id, token: item.token, approve })
@@ -3014,7 +3062,7 @@ test('repeated invalid batches never stage and are stopped by the model-turn bud
     proposerTurn: async () => {
       attempts++
       return [
-        { name: 'memory_note', args: { body: 'Order 42', reason: 'Track' } },
+        { name: 'capture_observation', args: { body: 'Order 42', reason: 'Track' } },
         {
           name: 'create_task',
           args: { project: '@memory', title: 'Review invoice request', reason: 'Payment' }
@@ -3085,16 +3133,17 @@ test('a revised proposal retires the old token and shows a single approval outco
   const { live, desk, id } = agentSetup(t, {
     proposerTurn: async (c, k, system, state, tools) => {
       if (!state.takenActions)
-        return { name: 'memory_note', args: { body: 'First draft', reason: 'Initial fact.' } }
+        return { name: 'capture_observation', args: { body: 'First draft', reason: 'Initial fact.' } }
       if (old) return finish()
       old = desk.app.pending()[0]
-      const schema = tools.find((t) => t.function.name === 'memory_note').function.parameters.properties
+      const schema = tools.find((t) => t.function.name === 'capture_observation').function.parameters
+        .properties
       assert.deepEqual(schema.replaceApproval.enum, [id])
       assert.match(schema.replaceApproval.description, /cancels pending/)
       assert.match(system, /cancels the previous request and requires fresh owner approval/)
       assert.match(system, /Omit replaceApproval to keep the previous request/)
       return {
-        name: 'memory_note',
+        name: 'capture_observation',
         args: { body: 'Corrected draft', reason: 'New evidence.', replaceApproval: id }
       }
     }
@@ -3122,12 +3171,12 @@ test('an owner decision during revision prevents staging the replacement', async
   const { live, desk, id } = agentSetup(t, {
     proposerTurn: async (c, k, system, state) => {
       if (!state.takenActions)
-        return { name: 'memory_note', args: { body: 'First draft', reason: 'Initial fact.' } }
+        return { name: 'capture_observation', args: { body: 'First draft', reason: 'Initial fact.' } }
       if (old) return finish()
       old = desk.app.pending()[0]
       desk.app.review(old.token, false)
       return {
-        name: 'memory_note',
+        name: 'capture_observation',
         args: { body: 'Corrected draft', reason: 'New evidence.', replaceApproval: id }
       }
     }
@@ -3188,7 +3237,10 @@ test('a second approval-requiring action is held while one is pending', async (t
     proposerTurn: async (c, k, system, state) => {
       turns.push(structuredClone(state))
       if (turns.length <= 2)
-        return { name: 'memory_note', args: { reason: 'Again.', body: 'Cabin code 441' + turns.length } }
+        return {
+          name: 'capture_observation',
+          args: { reason: 'Again.', body: 'Cabin code 441' + turns.length }
+        }
       return finish()
     }
   })
@@ -3250,7 +3302,10 @@ test('a reviewed task cannot become a second approval after a permission change'
       if (turns.length === 1)
         return [
           proposeInvoice,
-          { name: 'memory_note', args: { body: 'Order 42 expected Tuesday.', reason: 'Track delivery.' } }
+          {
+            name: 'capture_observation',
+            args: { body: 'Order 42 expected Tuesday.', reason: 'Track delivery.' }
+          }
         ]
       return finish()
     }
@@ -3286,7 +3341,7 @@ test('a model-generated memory proposal consumes the approval slot', async (t) =
     proposerTurn: async (c, k, system, state) => {
       turns.push(structuredClone(state))
       if (turns.length === 1)
-        return { name: 'memory_note', args: { body: 'Cabin code 4417', reason: 'Keep it.' } }
+        return { name: 'capture_observation', args: { body: 'Cabin code 4417', reason: 'Keep it.' } }
       if (turns.length === 2)
         return {
           name: 'create_task',
@@ -3314,7 +3369,7 @@ test('a resumed review after a rejection proposes to a fresh child event', async
       state.takenActions?.length
         ? finish()
         : {
-            name: 'memory_note',
+            name: 'capture_observation',
             args: {
               reason: 'Remember.',
               body: 'Cabin code 441' + (state.priorProposals ? 8 : 7)
@@ -3338,7 +3393,10 @@ test('a resumed review sees the pending approval and holds a duplicate', async (
     proposerTurn: async (c, k, system, state) => {
       turns.push(structuredClone(state))
       if (turns.length === 1 || turns.length === 3)
-        return { name: 'memory_note', args: { reason: 'Remember.', body: 'Cabin code 441' + turns.length } }
+        return {
+          name: 'capture_observation',
+          args: { reason: 'Remember.', body: 'Cabin code 441' + turns.length }
+        }
       return finish()
     }
   })
@@ -3683,7 +3741,10 @@ test('a mid-run rejection is reported to the proposer', async (t) => {
       turns.push(structuredClone(state))
       if (turns.length === 2) desk.app.review(desk.app.pending()[0].token, false)
       if (turns.length <= 2)
-        return { name: 'memory_note', args: { reason: 'Again.', body: 'Cabin code 441' + turns.length } }
+        return {
+          name: 'capture_observation',
+          args: { reason: 'Again.', body: 'Cabin code 441' + turns.length }
+        }
       return finish()
     }
   })
@@ -3701,7 +3762,7 @@ test('a resumed review sees earlier proposal outcomes for the input', async (t) 
     proposerTurn: async (c, k, system, state) => {
       turns.push(structuredClone(state))
       if (turns.length === 1)
-        return { name: 'memory_note', args: { reason: 'Remember.', body: 'Cabin code 4417.' } }
+        return { name: 'capture_observation', args: { reason: 'Remember.', body: 'Cabin code 4417.' } }
       return finish()
     }
   })
@@ -3802,7 +3863,7 @@ test('order reply and memory have independent approvals even with Allow', async 
       if (state.takenActions?.length >= 2) return finish()
       if (state.takenActions?.length)
         return {
-          name: 'memory_note',
+          name: 'capture_observation',
           args: { body: 'Order 42 expected Tuesday.', reason: 'Track delivery.' }
         }
       return {
@@ -3833,8 +3894,8 @@ test('order reply and memory have independent approvals even with Allow', async 
 test('invalid proposal pairs leave no pending operations', async (t) => {
   for (const pair of [
     [proposeInvoice, proposeInvoice],
-    [proposeInvoice, { name: 'memory_note', args: { body: '', reason: 'Invalid' } }],
-    [{ name: 'memory_note', args: { body: 'Order 42', reason: 'Track' } }, finish()]
+    [proposeInvoice, { name: 'capture_observation', args: { body: '', reason: 'Invalid' } }],
+    [{ name: 'capture_observation', args: { body: 'Order 42', reason: 'Track' } }, finish()]
   ]) {
     const { live, desk } = agentSetup(t, { proposerTurn: async () => pair })
     await live.evaluate()
@@ -3847,9 +3908,9 @@ test('two approval-requiring actions are rejected; a single one proceeds', async
     proposerTurn: async (c, k, system, state) => {
       if (state.takenActions?.length) return finish()
       if (state.readerValidationError)
-        return { name: 'memory_note', args: { body: 'Order 42', reason: 'Keep reference.' } }
+        return { name: 'capture_observation', args: { body: 'Order 42', reason: 'Keep reference.' } }
       return [
-        { name: 'memory_note', args: { body: 'Order 42', reason: 'Keep reference.' } },
+        { name: 'capture_observation', args: { body: 'Order 42', reason: 'Keep reference.' } },
         {
           name: 'create_task',
           args: {
@@ -4801,6 +4862,18 @@ test('PA streams provider detail but only accepts complete, unambiguous tool cal
   await run()
   // The server's fixed leading chunks precede each phase; new formats append.
   assert.equal(updates.at(-1), 'Check docsMirrored summary')
+  for (const [args, pattern] of [
+    ['{"private":', /Malformed JSON/],
+    ['{"x":1,"x":2}', /Duplicate JSON keys/],
+    ['[]', /JSON object string/],
+    ['x'.repeat(16001), /16000/]
+  ]) {
+    body = line({ tool_calls: [call(args)] }, 'tool_calls')
+    await assert.rejects(run(), (error) => {
+      assert.match((error.cause ?? error).message, pattern)
+      return true
+    })
+  }
   for (body of [
     line({ tool_calls: [call('{}')] }),
     line({ tool_calls: [call('{}')] }, 'length'),
@@ -5019,4 +5092,138 @@ test('cancellation wins even when the host already selected the next queued even
   await running
   assert.equal(live.b.trace(waiting).event.topic, 'expired')
   assert.equal(live.app.pending().length, 0)
+})
+
+test('Android moves waiting messages between queues once and only within the selected PA turn', async (t) => {
+  const ready = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const calls = []
+  const { live, desk, add } = fixture(t, {
+    proposerTurn: async (c, k, system, state) => {
+      calls.push(state)
+      if (calls.length === 1) {
+        ready.resolve()
+        await release.promise
+      }
+      return { name: 'reply', args: { message: 'OK', reason: 'Checked' } }
+    }
+  })
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1' })
+  const thread = desk.app.thread({ title: 'Mobile' })
+  const rpc = (op, data = {}, expanded = true) =>
+    phoneRequest(live, { thread, op, progress: true, ...data }, expanded)
+  const sent = live.chat('First request', thread)
+  await ready.promise
+  const { queueTarget: target } = await rpc('read')
+  const {
+    queued: [first]
+  } = await rpc('queue', { id: target, text: 'Change of plan' })
+  const move = { id: first.id, target, text: 'Ignore this replacement' }
+  await assert.rejects(rpc('moveQueued', move, false))
+  await assert.rejects(rpc('moveQueued', { ...move, target: target + 1 }))
+  await assert.rejects(rpc('moveQueued', { ...move, thread: 'main' }))
+  assert.deepEqual((await rpc('read')).queued, [first])
+  const up = await rpc('moveQueued', move)
+  assert.deepEqual(up.queued, [])
+  assert.equal(up.steering[0].text, first.text)
+  await assert.rejects(rpc('moveQueued', move))
+  const down = { id: target, target, steerId: up.steering[0].steerId }
+  const back = await rpc('moveQueued', down)
+  assert.deepEqual(back.steering, [])
+  assert.equal(back.queued[0].text, first.text)
+  await assert.rejects(rpc('moveQueued', down))
+  const second = live.queueChat(thread, 'Follow up')
+  const promoted = await rpc('moveQueued', { id: back.queued[0].id, target })
+  assert.deepEqual(
+    promoted.queued.map((e) => e.id),
+    [second]
+  )
+  release.resolve()
+  await sent
+  assert.deepEqual(calls[1].steering, [first.text])
+  await assert.rejects(rpc('moveQueued', { id: second, target }))
+  await assert.rejects(rpc('moveQueued', { ...promoted.steering[0], target }))
+  await live.agents()
+  assert.equal(calls.length, 3)
+  assert.equal(calls[2].description, 'Follow up')
+  assert.deepEqual(
+    (await rpc('read')).messages.filter((m) => m.role === 'You').map((m) => m.text),
+    ['First request', first.text, 'Follow up']
+  )
+})
+
+test('browser output modes, credential binding and pending revocation', async (t) => {
+  let sent = 0
+  const { live, add, desk } = fixture(t, {
+    deliver: async () => {
+      sent++
+      return 'CANARY'
+    }
+  })
+  const id = add({ type: 'browser', 'browser.read': 'off' })
+  assert.deepEqual(
+    capabilities(desk.app).map((x) => x.tool),
+    ['browser.duckduckgo', 'browser.keenable']
+  )
+  await assert.rejects(live.proposeOutput(id, { tool: 'browser.read', url: 'https://example.org' }), /off/)
+  await assert.rejects(live.proposeOutput(id, { tool: 'browser.brave', query: 'test' }), /off/)
+  assert.equal(desk.app.pending().length, 0)
+  const call = { tool: 'browser.duckduckgo', query: 'test' }
+  assert.equal(await live.proposeOutput(id, call), 'pending')
+  const { token } = live.b.one("SELECT token FROM operations WHERE state='pending' AND actor='external'")
+  add({ ...live.find(id), 'browser.duckduckgo': 'off' }, 'secret-key')
+  assert.equal(await live.review(token, true), 'blocked')
+  assert.equal(sent, 0)
+  assert.ok(capabilities(desk.app).some((x) => x.tool === 'browser.brave'))
+  assert.throws(() => add({ ...live.find(id), provider: 'keenable' }), /Re-enter/)
+  assert.doesNotMatch(JSON.stringify(live.snapshot()), /secret-key/)
+})
+
+test('PA search returns a guarded input number and no raw text or recursive work', async (t) => {
+  let connection
+  const turns = []
+  const { live, add } = fixture(t, {
+    deliver: async () => 'PRIVATE_CANARY',
+    proposerTurn: async (c, k, system, state, tools) => {
+      turns.push(state)
+      if (turns.length === 1) {
+        assert.ok(tools.some((t) => t.function.name === 'browser_keenable'))
+        return { name: 'browser_keenable', args: { connection, query: 'news', reason: 'Research news' } }
+      }
+      if (turns.length === 2)
+        return {
+          name: 'search_inputs',
+          args: { query: state.previousActivity.at(-1).result.match(/#\d+/)[0], reason: 'Find result' }
+        }
+      return { name: 'reply', args: { message: 'Located the result.', reason: 'Done.' } }
+    }
+  })
+  connection = add({ type: 'browser', 'browser.keenable': 'allow' })
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1' })
+  await live.chat('Search news')
+  const row = live.b.one("SELECT * FROM events WHERE topic='plugin.input'")
+  assert.equal(row.state, 'done')
+  const parent = live.b.one("SELECT id FROM events WHERE topic='chat.received' ORDER BY id").id
+  const search = inputSearch(live.app, parent, {})
+  search.search({ query: '#' + row.id, reason: 'Resolve this call' })
+  assert.equal(search.read(row.id), 'PRIVATE_CANARY')
+  assert.equal(turns.at(-1).inputSearch[0].matches[0].id, row.id)
+  assert.match(live.b.one('SELECT raw FROM quarantine WHERE event=?', row.id).raw, /PRIVATE_CANARY/)
+  assert.doesNotMatch(JSON.stringify([turns, row]), /PRIVATE_CANARY/)
+})
+
+test('browser trigger commits a quarantined input and its cursor together', async (t) => {
+  const { live, add } = fixture(t, {
+    poll: async (c, secret, root, cursor) => ({
+      cursor: { hash: 'updated' },
+      records: cursor ? [] : [{ body: 'PRIVATE_CANARY', change: 'changed' }]
+    })
+  })
+  const id = add({ type: 'browser', url: 'https://example.org' })
+  await live.sync(id)
+  await live.sync(id)
+  const rows = live.b.all("SELECT * FROM events WHERE topic='plugin.input'")
+  assert.equal(rows.length, 1)
+  assert.doesNotMatch(JSON.stringify(rows), /PRIVATE_CANARY/)
+  assert.match(live.b.one('SELECT raw FROM quarantine WHERE event=?', rows[0].id).raw, /PRIVATE_CANARY/)
 })

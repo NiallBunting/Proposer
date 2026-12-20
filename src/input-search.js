@@ -55,8 +55,12 @@ export function searchRequestValid(args) {
 export function inputSearch(app, id, models, project) {
   const bus = app.bus
   const binding = digest(JSON.stringify(models))
-  const select = `SELECT e.id,e.topic,e.metadata,q.raw FROM quarantine q JOIN events e ON e.id=q.event
-    WHERE e.id<? AND e.topic IN ('email.received','file.changed','calendar.changed')`
+  // Keep the historical cutoff, except for the caller's own newly committed tool results.
+  const select = `WITH caller(id) AS (VALUES (?))
+    SELECT e.id,e.topic,e.metadata,q.raw FROM quarantine q JOIN events e ON e.id=q.event
+    WHERE (e.id<(SELECT id FROM caller) OR (e.topic='plugin.input' AND e.id IN
+      (SELECT json_extract(detail,'$.resultInput') FROM trace WHERE event=(SELECT id FROM caller))))
+    AND e.topic IN ('email.received','file.changed','plugin.input','calendar.changed')`
   const past = bus.trace(id).steps.filter((s) => s.inputSearch)
   if (past.some((s) => s.binding !== binding)) throw Error('Search destination changed')
   const results = past.map(({ inputSearch: r }) => ({

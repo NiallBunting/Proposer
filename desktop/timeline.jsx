@@ -12,7 +12,7 @@ import {
   Bot
 } from 'lucide-react'
 import { toolLabel } from '../src/tool-catalog.js'
-import { CallFields, FileChanges } from './approval.jsx'
+import { CallFields, FileChanges, isTextEdit } from './approval.jsx'
 import { Waiting } from './settings.jsx'
 import { reviewStatus, timeline, promptFor, isReviewFailure } from './timeline.js'
 
@@ -168,7 +168,7 @@ function ToolDetails({ row, app, inChat = false }) {
           View proposal #{operation.event} · {operation.state}
         </button>
       )}
-      {compact && content && !version ? (
+      {compact && content && !version && !(inChat && isTextEdit(call)) ? (
         <details>
           <summary>Tool arguments</summary>
           {content}
@@ -192,7 +192,16 @@ function Activity({ row, app }) {
         <ChevronRight />
       </summary>
       {call && <ToolDetails row={row} app={app} inChat />}
-      {data.bash ? <BashDetails bash={data.bash} /> : <pre>{JSON.stringify(data, null, 2)}</pre>}
+      {data.bash ? (
+        <BashDetails bash={data.bash} />
+      ) : isTextEdit(call) ? (
+        <details>
+          <summary>Raw activity</summary>
+          <pre>{JSON.stringify(data, null, 2)}</pre>
+        </details>
+      ) : (
+        <pre>{JSON.stringify(data, null, 2)}</pre>
+      )}
     </details>
   )
 }

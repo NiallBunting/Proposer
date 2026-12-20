@@ -1,3 +1,5 @@
+import { plugins, available, hasTrigger } from '../src/plugins.js'
+import { Plug } from 'lucide-react'
 import { toolIcons } from './tool-icons.js'
 import qrcode from 'qrcode-generator'
 import { activeModels } from '../src/models.js'
@@ -39,17 +41,28 @@ export const types = {
     schema:
       'Added, changed or removed up to four levels deep · Item identity is hashed. The reader receives the path, diff and full UTF-8 text up to 256 KiB. A native folder watch accelerates detection; polling remains the baseline. Detected changes wait a configurable quiet period before processing.'
   },
-  calendar: {
-    name: 'Calendar',
-    icon: toolIcons.calendar,
-    outputs: { 'calendar.create': 'Create event' },
-    schema: 'CalDAV or iCal feed additions, changes and removals. Calendar text stays in quarantine.'
-  },
+  ...Object.fromEntries(
+    Object.entries(plugins).map(([type, p]) => [
+      type,
+      {
+        ...p,
+        icon: toolIcons[type] || Plug,
+        outputs: Object.fromEntries(Object.entries(p.tools).map(([name, t]) => [name, t.label]))
+      }
+    ])
+  ),
   model: { name: 'Model', icon: Brain, outputs: {} }
 }
 const defaults = {
   mail: { host: '', port: 993, user: '', mailbox: 'INBOX', smtp: '', smtpPort: 465, from: '' },
-  calendar: { kind: 'caldav', url: '', user: '' },
+  ...Object.fromEntries(
+    Object.entries(plugins).map(([type, p]) => [
+      type,
+      Object.fromEntries(
+        Object.entries(p.fields).map(([key, field]) => [key, Object.keys(field.choices ?? {})[0] ?? ''])
+      )
+    ])
+  ),
   watcher: { path: '' },
   model: { provider: 'regular', url: 'http://127.0.0.1:11434/v1', model: '' }
 }
@@ -207,21 +220,31 @@ function Connection({ original, app, choose }) {
         <Tabs
           tab={tab}
           set={page}
-          pages={feed ? ['General', 'Triggers'] : ['General', 'Triggers', 'Tools']}
+          pages={[
+            'General',
+            ...(!plugins[type] || spec.trigger ? ['Triggers'] : []),
+            ...(!feed && Object.keys(spec.outputs).length ? ['Tools'] : [])
+          ]}
         />
       )}
       {tab === 'General' && (
         <section className="panel">
           {toggle(
             'enabled',
-            model ? 'Enable model' : 'Enable live input',
+            model
+              ? 'Enable model'
+              : spec.trigger?.field
+                ? 'Enable ' + spec.name.toLowerCase()
+                : 'Enable live input',
             model
               ? reader
                 ? 'Use this existing reader connection for raw input.'
                 : jev
                   ? 'Use Jev for choices, scores, probabilities and task review.'
                   : 'Use separate chats for the reader, proposer and PA.'
-              : 'Start with a baseline, then process new changes while this workspace is active.'
+              : spec.trigger?.field
+                ? spec.schema
+                : 'Start with a baseline, then process new changes while this workspace is active.'
           )}
           <div className="toolform stack">
             {field('name', 'Display name')}
@@ -276,38 +299,30 @@ function Connection({ original, app, choose }) {
                 </p>
               </>
             )}
-            {type === 'calendar' && (
-              <>
-                <label>
-                  Calendar type
-                  <select
-                    value={draft.kind ?? 'caldav'}
-                    onChange={(e) => {
-                      update('kind', e.target.value)
-                      // Feeds have no Tools tab; never leave the view stranded on it.
-                      if (e.target.value === 'ical' && tab === 'Tools') page('General')
-                    }}
-                  >
-                    <option value="caldav">CalDAV · read and create</option>
-                    <option value="ical">iCal feed · read-only</option>
-                  </select>
-                </label>
-                {feed ? (
-                  <>
-                    {field('url', 'Feed link', 'https://example.com/calendar.ics')}
-                    <p>
-                      Feed links are polled for changes and need no account. They cannot create events; update
-                      the link to follow a different calendar.
-                    </p>
-                  </>
+            {Object.entries(spec.fields ?? {}).map(([name, setting]) => (
+              <React.Fragment key={name}>
+                {setting.choices ? (
+                  <label>
+                    {setting.label}
+                    <select
+                      value={draft[name] ?? Object.keys(setting.choices)[0]}
+                      onChange={(e) => update(name, e.target.value)}
+                    >
+                      {Object.entries(setting.choices).map(([value, label]) => (
+                        <option key={value} value={value}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : feed && name === 'user' ? null : feed && name === 'url' ? (
+                  field('url', 'Feed link', 'https://example.com/calendar.ics')
                 ) : (
-                  <>
-                    {field('url', 'CalDAV calendar collection URL', 'https://example.com/calendars/me/work/')}
-                    {field('user', 'Username')}
-                  </>
+                  field(name, setting.label, setting.placeholder)
                 )}
-              </>
-            )}
+              </React.Fragment>
+            ))}
+            {feed && <p>Feed links are read-only and need no account.</p>}
             {model && (
               <>
                 {field(
@@ -320,7 +335,7 @@ function Connection({ original, app, choose }) {
             )}
             {type !== 'watcher' && !feed && (
               <label>
-                {model ? 'API key (optional)' : 'App password'}
+                {model ? 'API key (optional)' : spec.credential || 'App password'}
                 <input
                   type="password"
                   autoComplete="new-password"
@@ -337,22 +352,32 @@ function Connection({ original, app, choose }) {
             <p>
               Reader chats receive raw inputs, including watched text and diffs. Only use a provider you
               trust.
-              {!jev &&
-                !reader &&
-                ' PA chat and Proposer share the file permissions in Settings → Workspace.'}
+              {!jev && !reader && ' PA chat and Proposer share the file permissions in Settings → Workspace.'}
             </p>
           )}
         </section>
       )}
       {tab === 'Triggers' && (
         <section className="panel">
+          {spec.trigger && <h3>{spec.trigger.label}</h3>}
           <p>{spec.schema}</p>
+          {spec.trigger?.field && (
+            <div className="toolform stack">
+              {field(
+                spec.trigger.field,
+                spec.fields[spec.trigger.field].label,
+                spec.fields[spec.trigger.field].placeholder
+              )}
+            </div>
+          )}
           {toggle(
             'enabled',
-            'Live input',
-            type === 'mail'
-              ? 'Read-only IMAP. IDLE pushes arrivals between polls.'
-              : 'Check this connection for changes. The first check records the current state.'
+            spec.trigger?.field ? 'Enable ' + spec.name.toLowerCase() : 'Live input',
+            spec.trigger?.field
+              ? 'Enables tools and any configured page watch.'
+              : type === 'mail'
+                ? 'Read-only IMAP. IDLE pushes arrivals between polls.'
+                : 'Check this connection for changes. The first check records the current state.'
           )}
           {type === 'watcher' &&
             toggle(
@@ -423,12 +448,15 @@ function Connection({ original, app, choose }) {
           <div className="stack toolform">
             {Object.entries(spec.outputs).map(([tool, label]) => (
               <label key={tool}>
-                {label}
+                {label} {!available(draft, tool) && ' · requires saved API key'}
                 <small>
                   {outputAccess(
                     app.options,
                     tool,
-                    draft.enabled && draft[tool] !== 'off' && (type !== 'mail' || !!draft.smtp)
+                    available(draft, tool) &&
+                      draft.enabled &&
+                      draft[tool] !== 'off' &&
+                      (type !== 'mail' || !!draft.smtp)
                   )}
                 </small>
                 <select value={draft[tool] || 'ask'} onChange={(e) => update(tool, e.target.value)}>
@@ -448,10 +476,12 @@ function Connection({ original, app, choose }) {
         </p>
       )}
       <footer className="controls">
-        <button className="secondary" disabled={busy || changed} onClick={() => sync('test')}>
-          Test connection
-        </button>
-        {!model && (
+        {hasTrigger(draft) && (
+          <button className="secondary" disabled={busy || changed} onClick={() => sync('test')}>
+            {spec.trigger?.test || 'Test connection'}
+          </button>
+        )}
+        {!model && hasTrigger(draft) && (
           <button disabled={busy || changed || !draft.enabled} onClick={() => sync('sync')}>
             <RefreshCw />
             Check now
@@ -692,6 +722,12 @@ export default function Settings({ app }) {
           ))}
         {!connections.some((c) => c.type === type) && <p>No connections yet.</p>}
       </section>
+      {types[type].help && (
+        <section className="panel">
+          <p>{types[type].schema}</p>
+          <p>{types[type].help}</p>
+        </section>
+      )}
       {type === 'mail' && <Contacts app={app} />}
       {type !== 'model' && (
         <section className="panel">
@@ -701,30 +737,27 @@ export default function Settings({ app }) {
               {toggle('sender', 'Sender pseudonyms', 'Expose domain-scoped HMACs on future messages.')}
             </>
           )}
-          <NumberSetting
-            title="Polling interval"
-            desc="Applies to every enabled connection for this tool. Choose 5 to 86,400 seconds."
-            label="Poll every (seconds)"
-            unit="seconds"
-            min={5}
-            max={86400}
-            key={'poll-' + type + o[type + 'Interval']}
-            value={o[type + 'Interval']}
-            save={(seconds) => change(type + 'Interval', seconds)}
-          />
-          {type === 'calendar' && (
+          {(!plugins[type] || types[type].trigger) && (
             <NumberSetting
-              key={'horizon' + o.calendarHorizonDays}
-              title="Read ahead"
-              desc="Pull upcoming items whose start falls within this many days, so the proposer knows what is coming and can propose what to do about it. One check pulls at most 25 and later checks continue; 0 disables pulling upcoming items."
-              label="Read ahead (days)"
-              unit="days"
-              min={0}
-              max={3650}
-              value={o.calendarHorizonDays}
-              save={(days) => change('calendarHorizonDays', days)}
+              title="Polling interval"
+              desc="Applies to every enabled connection for this tool. Choose 5 to 86,400 seconds."
+              label="Poll every (seconds)"
+              unit="seconds"
+              min={5}
+              max={86400}
+              key={'poll-' + type + o[type + 'Interval']}
+              value={o[type + 'Interval']}
+              save={(seconds) => change(type + 'Interval', seconds)}
             />
           )}
+          {Object.entries(types[type].settings ?? {}).map(([key, setting]) => (
+            <NumberSetting
+              {...setting}
+              key={key + o[key]}
+              value={o[key]}
+              save={(value) => change(key, value)}
+            />
+          ))}
           {type === 'watcher' && (
             <NumberSetting
               title="Wait after a change"
@@ -750,7 +783,7 @@ export default function Settings({ app }) {
         {nav('model', 'Models', Brain)}
         {nav('Dreamer', 'Dreamer', Moon)}
         <small>Active tools</small>
-        {['mail', 'watcher', 'calendar'].map(group)}
+        {['mail', 'watcher', ...Object.keys(plugins)].map(group)}
         {nav('Proposer', 'Proposer', toolIcons.proposer)}
         {nav('Workspace', 'Workspace', toolIcons.workspace)}
         <small>System</small>
@@ -800,7 +833,11 @@ export default function Settings({ app }) {
                     ...Object.entries(inspections).map(([name, spec]) => [name, spec.key, spec.description]),
                     ['edit', 'workspace.edit', 'Replace an exact text match.'],
                     ['write', 'workspace.write', 'Create or replace a text file.'],
-                    ['rm', 'workspace.rm', 'Move one text file to trash. Protected files and folders stay in place.']
+                    [
+                      'rm',
+                      'workspace.rm',
+                      'Move one text file to trash. Protected files and folders stay in place.'
+                    ]
                   ].map(([name, key, description]) => (
                     <Row
                       key={name}
@@ -911,10 +948,7 @@ export default function Settings({ app }) {
                   desc="Dreamer reads all four memory files in full. Your own edits can exceed the limits. Each run starts a new chat for all its jobs."
                 />
                 <Row title="Conversation" desc="Inspect Dreamer runs, tool calls and follow-up commands.">
-                  <button
-                    disabled={!latestDream}
-                    onClick={() => go('Chat', latestDream.id)}
-                  >
+                  <button disabled={!latestDream} onClick={() => go('Chat', latestDream.id)}>
                     See last chat
                   </button>
                 </Row>
@@ -1171,8 +1205,8 @@ export default function Settings({ app }) {
                     <>
                       <p>
                         Access includes follow-ups. Readers cannot call outputs. Project restrictions and
-                        approval checks still apply. PA requests for these outputs and free-form task and memory additions
-                        require approval.
+                        approval checks still apply. PA requests for these outputs and free-form task and
+                        memory additions require approval.
                       </p>
                       {[
                         ['projects.add_task', 'Add a task'],

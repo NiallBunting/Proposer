@@ -24,6 +24,9 @@ function compactTurn(turn, length = 240) {
 
 function read(bus, row) {
   const steps = bus.trace(row.id).steps
+  const results = steps
+    .filter((s) => s.resultInput)
+    .map((s) => s.tool + ' result saved as input #' + s.resultInput)
   return {
     user: [
       JSON.parse(row.metadata).text,
@@ -31,7 +34,7 @@ function read(bus, row) {
     ].join('\n'),
     assistant: steps.find((s) => s.reply)?.reply,
     tool: steps.find((s) => s.selected)?.selected?.tool,
-    result: row.state
+    result: results.join(', ') || row.state
   }
 }
 

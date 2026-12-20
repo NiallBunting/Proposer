@@ -1,4 +1,4 @@
-import { validTask, scheduleFields, addJob } from './jobs.js'
+import { validTask, scheduleError, scheduleFields, addJob } from './jobs.js'
 import { validWidget } from './widgets.js'
 import { vocabulary } from './guard.js'
 import { createHash } from 'node:crypto'
@@ -59,7 +59,8 @@ const workspaceChange = (operation) => {
       if (remove) return ''
       if (!edit) return c.after
       const start = before.indexOf(c.before)
-      if (start < 0 || before.lastIndexOf(c.before) !== start) throw Error('Edit needs one exact match')
+      if (start < 0) throw Error('Edit text missing')
+      if (before.lastIndexOf(c.before) !== start) throw Error('Edit text ambiguous')
       const result = before.slice(0, start) + c.after + before.slice(start + c.before.length)
       if (Buffer.byteLength(result) > 500000) throw Error('Edit too large')
       return result
@@ -201,6 +202,34 @@ export function mode(config, name) {
 
 // The Dreamer's private files inside @memory. dreamer/dreams/ stays host-written.
 export const isDreamerFile = (file) => typeof file === 'string' && file.split('/')[0] === 'dreamer'
+
+// Explain a denied proposal without disclosing private state or rejected values.
+export function proposalError(call, config) {
+  const rule = tools[call.tool]
+  if (rule?.valid(call, config))
+    return 'Unavailable under current permissions or scope. Choose another offered action or finish.'
+  if (rule?.validationError) return rule.validationError(call, config)
+  if (call.tool === 'schedules.create')
+    return scheduleError(call) || 'Remove extra arguments and use only the offered schedule fields.'
+  if (call.tool === 'projects.complete_task')
+    return 'Supply only project, reason and the exact single-line open task title (1 to 200 characters).'
+  if (call.tool === 'projects.add_note')
+    return 'Supply only project, reason and a single-line title (1 to 1000 characters).'
+  if (isDisplay(call.tool)) {
+    if (!label(call.title, 120)) return 'Supply a nonempty single-line title up to 120 characters.'
+    if (
+      typeof call.message !== 'string' ||
+      !call.message.trim() ||
+      call.message.length > 4000 ||
+      call.message.includes('\0')
+    )
+      return 'Supply a nonempty message up to 4000 characters without NUL characters.'
+    return call.tool === 'notify.draw'
+      ? 'Check the grid, future UTC expiresAt, bars, permitted HTML and script syntax. Try a plain text tile.'
+      : 'Supply only title, message and reason.'
+  }
+  return 'Use only the required fields from the offered tool schema.'
+}
 
 export function decide(config, actor, call, worker) {
   if (

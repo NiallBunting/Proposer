@@ -1,3 +1,4 @@
+import { ToolFeedback } from './tool-feedback.js'
 import { spawn } from 'node:child_process'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -72,7 +73,8 @@ async function bash(entries, command) {
     for (const { file, read } of entries) {
       const content = read()
       bytes += Buffer.byteLength(content)
-      if (bytes > 5000000) fail()
+      if (bytes > 5000000)
+        throw new ToolFeedback('Bash staging exceeds 5000000 bytes. Use scoped read or search tools instead.')
       const target = join(dir, file)
       if (!target.startsWith(dir + sep)) fail()
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
@@ -177,8 +179,10 @@ export function extraNames(grants) {
 }
 
 export function validateInspection(options, projects, name, args) {
-  if (!options.workspaceTools || !Object.hasOwn(inspections, name) || !projects.includes(args?.project))
-    fail()
+  if (!options.workspaceTools || !Object.hasOwn(inspections, name))
+    throw new ToolFeedback('Workspace inspection is unavailable. Use existing evidence or finish.')
+  if (!projects.includes(args?.project))
+    throw new ToolFeedback('Choose a project offered for this inspection.')
   const { field, key } = inspections[name]
   const root =
     options.sandbox === false &&
@@ -186,19 +190,15 @@ export function validateInspection(options, projects, name, args) {
     ['find', 'grep'].includes(name) &&
     Object.hasOwn(args, 'path')
   const fields = [field, 'project', 'reason', ...(root ? ['path'] : [])]
-  if (
-    !['ask', 'allow'].includes(options[key]) ||
-    Object.keys(args).length !== fields.length ||
-    fields.some(
-      (k) =>
-        !Object.hasOwn(args, k) ||
-        typeof args[k] !== 'string' ||
-        !args[k] ||
-        args[k].length > 4000 ||
-        args[k].includes('\0')
-    )
-  )
-    fail()
+  if (!['ask', 'allow'].includes(options[key]))
+    throw new ToolFeedback('Inspection disabled. Use existing evidence or finish.')
+  if (Object.keys(args).length !== fields.length || fields.some((k) => !Object.hasOwn(args, k)))
+    throw new ToolFeedback('Supply exactly these fields: ' + fields.join(', ') + '.')
+  for (const k of fields)
+    if (typeof args[k] !== 'string' || !args[k] || args[k].length > 4000 || args[k].includes('\0'))
+      throw new ToolFeedback(
+        'Supply ' + k + ' as a nonempty string up to 4000 characters without NUL characters.'
+      )
   return options[key]
 }
 
@@ -236,7 +236,10 @@ export async function inspectWorkspace(app, home, projects, name, args, approved
           .map(({ file, size }) => ({ file, size, read: () => app.files.read(file, project) }))
   if (name === 'read') {
     const entry = entries.find((e) => e.file === path)
-    if (!entry) fail()
+    if (!entry)
+      throw new ToolFeedback(
+        'File unavailable in this scope. Use ls or find if available and copy an exact readable path.'
+      )
     return entry.read().slice(0, limit)
   }
   // A file path asked of ls shows that file's size instead of an empty listing.
@@ -245,7 +248,8 @@ export async function inspectWorkspace(app, home, projects, name, args, approved
     if (self) return self.size === undefined ? path : path + '  ' + self.size
   }
   if (name === 'bash') {
-    if (entries.length > 500) fail()
+    if (entries.length > 500)
+      throw new ToolFeedback('Bash staging exceeds 500 files. Use scoped read or search tools instead.')
     return bash(entries, command)
   }
   const result = []
