@@ -68,3 +68,8 @@ that the forbidden effect fails and the permitted path still works.
 The live suites share [temporary workspaces and model fixtures](../../test-support/live.js).
 Run `node --test test/sources.test.js` for polling and backfill, or select
 `test/interviews.test.js` and `test/approvals.test.js` for the corresponding workflows.
+
+Desktop settings use shared [controls](../../desktop/settings/controls.jsx).
+When changing [device settings](../../desktop/settings/devices.jsx), check that
+approval access and original input access retain separate confirmations and can
+be disabled independently.
