@@ -127,7 +127,7 @@ export class App {
 
   // The caller commits this input and its source cursor together. A stable origin
   // makes historical backfills idempotent; mail digests its record key regardless.
-  ingest(c, record, historical, waitingId, stableOrigin) {
+  ingest(c, record, historical, waitingId, stableOrigin, { backfill = false } = {}) {
     const b = this.bus
     const source = c.type
     const meta = this.inputMetadata(c, record, historical)
@@ -161,8 +161,11 @@ export class App {
       { mail: 'email.received', calendar: 'calendar.changed', watcher: 'file.changed' }[source] ??
         'plugin.input',
       source + '/' + origin,
-      meta
+      meta,
+      undefined,
+      { backfill }
     )
+    if (!event) return null
     if (event.topic !== 'expired') {
       const inserted = b.run(
         'INSERT OR IGNORE INTO quarantine(event,raw) VALUES(?,?)',

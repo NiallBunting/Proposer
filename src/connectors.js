@@ -859,6 +859,8 @@ export async function calendar(c, password, cursor) {
 export async function poll(c, secret, root, cursor, latest = false, backfill = 0, settings = {}) {
   if (c.type === 'mail') return mailbox(c, secret, cursor, latest, ImapFlow, backfill)
   if (c.type === 'watcher') return watch(c, root, cursor)
+  // Compare against an empty collection to include every current item on explicit import.
+  if (c.type === 'calendar' && backfill) cursor = {}
   if (adapters[c.type]) return adapters[c.type].poll(c, secret, cursor, settings)
   if (['jev', 'reader-jev'].includes(c.provider))
     reviewChoice(

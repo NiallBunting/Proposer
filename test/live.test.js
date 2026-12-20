@@ -3626,8 +3626,41 @@ test('mail backfill imports history silently and deduplicates', async (t) => {
   const raws = live.b.all('SELECT raw FROM quarantine').map((row) => JSON.parse(row.raw))
   assert.ok(raws.some((raw) => raw.body.includes('Historical body 1')))
   // A second run imports nothing twice.
-  await live.backfill(id, 3)
+  assert.equal(await live.backfill(id, 3), 'Backfilled 0 message(s)')
   assert.equal(live.b.all("SELECT id FROM events WHERE topic='email.received'").length, 3)
+})
+
+test('mail backfill preserves a queued live review', async (t) => {
+  const record = {
+    key: '7/1',
+    from: 'sender@example.test',
+    subject: 'demo',
+    body: 'hello',
+    change: 'received'
+  }
+  const { live, add, mail } = fixture(t, {
+    poll: async () => ({ records: [record], cursor: { validity: '7', last: 1 } })
+  })
+  const id = add(mail, 'pw')
+  const event = live.app.ingest(live.find(id), record, false)
+  assert.equal(await live.backfill(id), 'Backfilled 0 message(s)')
+  assert.equal(live.b.one('SELECT state FROM events WHERE id=?', event).state, 'queued')
+})
+
+test('iCal backfill imports existing items once through the real adapter', async (t) => {
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () =>
+      new Response(
+        'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:abc\r\nSUMMARY:Hello\r\nEND:VEVENT\r\nEND:VCALENDAR'
+      )
+  )
+  const { live, add } = fixture(t)
+  const id = add({ type: 'calendar', kind: 'ical', url: 'https://example.test/demo.ics' })
+  assert.equal(await live.backfill(id), 'Backfilled 1 event(s)')
+  assert.equal(await live.backfill(id), 'Backfilled 0 event(s)')
+  assert.equal(live.b.one("SELECT state FROM events WHERE topic='calendar.changed'").state, 'done')
 })
 
 test('calendar backfill imports all events silently', async (t) => {
@@ -3756,7 +3789,7 @@ test('watcher backfill imports every file once and keeps the baseline', async (t
   const raws = live.b.all('SELECT raw FROM quarantine').map((row) => JSON.parse(row.raw))
   assert.ok(raws.some((raw) => raw.content === 'alpha' && raw.change === 'added'))
   // A second run does not duplicate anything.
-  await live.backfill(id)
+  assert.equal(await live.backfill(id), 'Backfilled 0 file(s)')
   assert.equal(live.b.all("SELECT id FROM events WHERE topic='file.changed'").length, 2)
   const source = live.b.one('SELECT cursor, status FROM sources WHERE id=?', id)
   assert.equal(source.status, 'Backfilled')

@@ -113,11 +113,11 @@ export class Bus {
     }
   }
 
-  publish(topic, origin, metadata, parent) {
+  publish(topic, origin, metadata, parent, { backfill = false } = {}) {
     const hops = parent ? parent.hops + 1 : 0
     if (hops > 4) throw Error('event depth exceeded')
-    const state = parent ? 'done' : 'queued'
-    this.run(
+    const state = parent || backfill ? 'done' : 'queued'
+    const inserted = this.run(
       `INSERT INTO events(topic,origin,metadata,trust,parent,hops,state)
       VALUES(?,?,?,'unverified',?,?,?) ON CONFLICT(origin) DO NOTHING`,
       topic,
@@ -127,6 +127,7 @@ export class Bus {
       hops,
       state
     )
+    if (backfill && !inserted.changes) return null
     return this.one('SELECT * FROM events WHERE origin=?', origin)
   }
 

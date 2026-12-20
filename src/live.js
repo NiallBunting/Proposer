@@ -593,16 +593,18 @@ export class Live {
               { key: update.key, ...fileChange('added', null, current) },
               true,
               undefined,
-              'backfill/' + digest(JSON.stringify([c.id, update.key]))
+              'backfill/' + digest(JSON.stringify([c.id, update.key])),
+              { backfill: true }
             )
-            this.b.run("UPDATE events SET state='done' WHERE id=? AND state='queued'", eventId)
-            imported++
+            if (eventId) imported++
           }
         } else {
           for (const record of response.records) {
-            const eventId = this.app.ingest(c, record, true)
-            this.b.run("UPDATE events SET state='done' WHERE id=? AND state='queued'", eventId)
-            imported++
+            const origin =
+              c.type === 'calendar'
+                ? 'backfill/' + digest(JSON.stringify([c.id, record.key, record.body]))
+                : undefined
+            if (this.app.ingest(c, record, true, undefined, origin, { backfill: true })) imported++
           }
         }
         this.store(id, target, response.cursor, 'Backfilled')

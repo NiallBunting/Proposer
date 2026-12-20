@@ -372,3 +372,10 @@ reuse even with identical messages. In the event trace, `modelUsage` records
 the request number, cached input tokens and total input tokens when available.
 Zero is a reported miss. Missing counts mean unknown. Compare cached / total
 on follow-up requests, excluding providers that omit cache statistics.
+
+### Historical imports
+
+Backfill inserts already completed events and counts new rows only. A duplicate
+leaves any pending live review intact. Calendar imports compare against an empty
+collection and deduplicate by connection, item key and captured body. Normal
+first polls still establish a baseline and apply the upcoming event horizon.
