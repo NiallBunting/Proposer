@@ -485,3 +485,9 @@ The model-facing name is `notify_draw`. A sample call follows.
 the host-selected actor, event and project scope. PA and Proposer supply their
 own eligibility and write checks. Single and batched inspections share the
 approval journal path. A batch rechecks the inspection after earlier work.
+
+[OperationExecutor](../../src/execution.js) stages the complete batch in one
+transaction and rechecks external calls at dispatch. On restart it marks
+interrupted browser reads failed and other interrupted dispatches uncertain.
+Phone cards return after settlement so the model follow-up can run separately.
+Desktop decisions wait for that follow-up.

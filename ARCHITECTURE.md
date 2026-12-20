@@ -1,5 +1,17 @@
 # Architecture review and first implementation
 
+## Live connections and operations
+
+[Live](src/live.js) coordinates one workspace. Its [source monitor](src/source-monitor.js)
+and [operation executor](src/execution.js) share the journal, credentials and busy
+connections. Keeping them in process lets a delivered file write advance the
+watcher baseline in the same transaction that records the outcome. This coupling
+requires both services to use the same connection identity and busy set.
+
+[Agent actions](src/agent-actions.js) bind a turn to its actor and event.
+The [approval rules](docs/dev/invariants.md) apply to single and batched calls.
+Role-specific context and eligibility stay with each caller.
+
 ## Bundled tool plugins
 
 The [plugin contract](docs/dev/plugins.md) adapts Pine’s named tools in
