@@ -46,3 +46,8 @@ caller. A running review can resolve its own new results in addition to earlier
 inputs. Connection revision and project checks still apply. Calendar retains
 its existing event topic, feed restrictions, backfill and upcoming-event logic
 for compatibility. Mail, file watching and models retain dedicated adapters.
+
+The [connector entry point](../../src/connectors.js) keeps connection and call
+validation together. The [calendar adapter](../../src/connectors/calendar.js),
+[mail transport](../../src/connectors/mail.js) and [watched paths](../../src/connectors/files.js)
+implement provider operations. Callers should use the entry point for dispatch.
