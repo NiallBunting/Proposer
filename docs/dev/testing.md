@@ -64,3 +64,7 @@ For desktop flows, run `npm run smoke` with a graphical session. See the
 Prefer observable outcomes over assertions about implementation details. Supply
 fixed dates and explicit state instead of sleeping. For a security change, demonstrate
 that the forbidden effect fails and the permitted path still works.
+
+The live suites share [temporary workspaces and model fixtures](../../test-support/live.js).
+Run `node --test test/sources.test.js` for polling and backfill, or select
+`test/interviews.test.js` and `test/approvals.test.js` for the corresponding workflows.
