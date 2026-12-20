@@ -95,19 +95,34 @@ export function phoneSummary(app, row, detail = false) {
   if (!detail) return summary
   const result = { ...summary, title: info.title, destination: info.destination, stale: plan.stale }
   if (plan.stale) return result
-  if (plan.before === undefined)
+  // Show only the proposed excerpt. Do not read or match against the private file.
+  const excerpt = plan.call.tool === 'files.edit'
+  const { before, after } = excerpt ? plan.call : plan
+  if (excerpt) {
+    result.excerpt = true
+    result.explanation = 'Replace the matched text in the original watched file.'
+    result.content = JSON.stringify(plan.call, null, 2)
+  }
+  if (before === undefined)
     return {
       ...result,
       content: JSON.stringify(plan.call, null, 2),
       explanation: plan.inspection ? 'The model will receive the result of this tool call.' : 'Exact request'
     }
-  const patch = structuredPatch('', '', plan.before, plan.after, '', '', { context: 3, timeout: 100 })
-  if (!patch) return { ...result, before: plan.before, after: plan.after }
+  const patch = structuredPatch('', '', before, after, '', '', { context: 3, timeout: 100 })
+  if (!patch) return { ...result, before, after }
   return {
     ...result,
     diff:
       patch.hunks
-        .map((h) => '@@ -' + h.oldStart + ' +' + h.newStart + ' @@\n' + h.lines.join('\n'))
+        .map((h) => {
+          const lines = h.lines.join('\n')
+          if (!excerpt) return '@@ -' + h.oldStart + ' +' + h.newStart + ' @@\n' + lines
+          return lines.replace(
+            /^\\ No newline at end of file\n?/gm,
+            before.endsWith('\n') === after.endsWith('\n') ? '' : 'No trailing newline in excerpt\n'
+          )
+        })
         .join('\n') || 'No text changes.'
   }
 }

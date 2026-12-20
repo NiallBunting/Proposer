@@ -14,7 +14,7 @@ export const internal = {
 
 export const outputs = {
   mail: ['email.send'],
-  watcher: ['files.create', 'folders.create'],
+  watcher: ['files.edit', 'files.create', 'folders.create'],
   ...Object.fromEntries(Object.entries(plugins).map(([type, p]) => [type, Object.keys(p.tools)])),
   model: []
 }

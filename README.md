@@ -42,7 +42,7 @@ For public web searches, page reads and page-change triggers, see
    calendar.create): Ask waits in Inbox → Approvals, Allow runs the validated call straight away and Off
    removes the tool from the agent. Every privileged agent — Proposer, PA, scheduled runs and
    the Dreamer — obeys the same per-connection mode, so an Allow output can execute without a
-   separate decision. One-time triggers such as backfilling history live under the
+   separate decision. The current-input watcher patch (`files.edit`) has only Ask and Off. One-time triggers such as backfilling history live under the
    connection's Triggers tab. Connection outputs exist
    only as agent tool calls. **Settings → System → Prompts** shows the model-backed prompts
    and tool schemas. The fixed WebAssembly reader has no prompt.
@@ -98,6 +98,8 @@ On desktop, hover over **Chat** or tab to it to reveal **+** and **⋯** on the 
 Select **+** to start a conversation. A chat left without a message leaves no
 trace: it disappears when you move on, and drafts from a closed session are
 removed on the next start.
+The sidebar shows the six chats with the most recent messages. Choose **Show more chats**
+to find older conversations. **Show fewer chats** keeps the current chat visible.
 Use **Archive chat** in the conversation header to remove it from the sidebar.
 Choose **⋯ → Archived chats** beside **Chat** to browse the archive. Open a chat
 to read it or select **Restore chat** in its header to continue the conversation.
@@ -265,9 +267,22 @@ The watcher captures regular UTF-8 files up to 256 KiB, skips symlinks and hidde
 subdirectories, and keeps metadata only for hidden, hard-linked, binary or oversized
 files. Past events without snapshots cannot supply historical text or a diff.
 
+For an update to the original, review **Edit original watched file** under the
+watcher's **Tools** tab. It defaults to **Ask** and works with Sandbox on. Check the
+[proposed patch](docs/references/approvals.md#view-proposer-chat) before approving.
+For a recurring formatting preference, keep one note under
+`@memory/filetool/<folder>/<hash>.md` using the file identifier shown to Proposer.
+When Memory is in scope and workspace Read is Allow, the review includes the first
+4,000 characters of the matching note. A preference never approves an edit.
+
 The first poll saves a private baseline. Each active watcher keeps the latest snapshot
 per file in plaintext in the local journal, separate from event history. Removing or
 retargeting the connection clears its baseline. Event expiry clears finished event copies.
+
+When an agent edits or creates a watched text file through Proposer’s file tools,
+the saved version becomes the baseline for every watcher covering it. The write
+doesn’t create an input or trigger a file schedule. Your next edit is compared
+with the agent’s version. Direct shell commands are outside this tracking.
 
 During the quiet period, each changed file appears in **Inputs** as **Waiting ·
 N seconds left**, counting down. Open the event to follow its processing history:
@@ -361,9 +376,9 @@ Each job yields before the next runs. Proposals awaiting approval stay separate.
 | Order | Job | Automatic trigger | Behaviour |
 | --- | --- | --- | --- |
 | 1 | Assimilation | Nightly and on eligible incoming declarations | Propose owner `Fact:` and `Preference:` messages with source IDs |
-| 2 | Consolidation | Nightly | Merge duplicate declarations and retain source IDs |
+| 2 | Consolidation | Nightly | With a model, prune stale details and merge related knowledge while preserving owner corrections, rarely used file preferences and open commitments. Offline, merge exact duplicate declarations and retain source IDs. |
 | 3 | Reflection | Every two local days | Check `Correction: old => new` against an exact recorded declaration |
-| 4 | Anticipation | Nightly | Report the first open task in each of up to ten projects without saving predictions |
+| 4 | Anticipation | Nightly | Review open tasks across Memory and projects. A model can investigate and prepare one result for review. Offline runs report tasks only. |
 | 5 | Prioritisation | After a committed change to MEMORY.md or USER.md in Proposer | Flag length limits and older declarations for review |
 
 **Dreamer settings** beside Run now opens **Settings → Dreamer**. Dreamer reads
@@ -395,8 +410,11 @@ including declaration and correction scans of up to 500 owner messages when revi
 
 ## Reviewing actions
 
-Inputs shows every event with its tainted answers, proposer decisions and policy gates. Each
-approval binds one exact plan: file, base hash and proposed contents. Execution rechecks policy,
+Inputs shows every event with its tainted answers, proposer decisions and policy gates.
+Open **Processing history** to see who needs to respond. For PA chats, the LLM provider
+status appears only while a request is in flight.
+
+Each approval binds one exact plan: file, base hash and proposed contents. Execution rechecks policy,
 permissions and file state; a changed base or connection invalidates older approvals. Approved
 workspace writes keep before/after versions with the event and actor.
 

@@ -3,7 +3,7 @@ import { structuredPatch } from 'diff'
 
 export function isTextEdit(call) {
   return (
-    ['edit', 'workspace.edit'].includes(call?.tool) &&
+    ['edit', 'workspace.edit', 'files.edit'].includes(call?.tool) &&
     typeof call.before === 'string' &&
     typeof call.after === 'string'
   )

@@ -5,7 +5,19 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { phoneRequest, phoneUpdates } from '../src/phone.js'
 
-function startPhone(binary, root, phones, live, refresh, safeStorage, stopped, readyId, expanded, reviewers) {
+function startPhone(
+  binary,
+  root,
+  phones,
+  live,
+  refresh,
+  safeStorage,
+  stopped,
+  readyId,
+  expanded,
+  reviewers,
+  originals
+) {
   let active = true
   const file = join(root, 'phone-key.bin')
   if (!existsSync(file))
@@ -50,7 +62,9 @@ function startPhone(binary, root, phones, live, refresh, safeStorage, stopped, r
       const [peer, payload] = line.split(' ')
       if (!phones.includes(peer)) throw Error()
       const input = JSON.parse(Buffer.from(payload, 'hex').toString())
-      response = JSON.stringify(await phoneRequest(live, input, expanded, reviewers.includes(peer)))
+      response = JSON.stringify(
+        await phoneRequest(live, input, expanded, reviewers.includes(peer), originals.includes(peer))
+      )
       if (Buffer.byteLength(response) > 4194304) throw Error()
       if (
         [
@@ -106,10 +120,12 @@ export class Devices {
         },
         ready,
         this.expanded,
-        this.reviewers
+        this.reviewers,
+        this.originals
       )
     this.expanded = true
     this.reviewers = []
+    this.originals = []
     this.ids = []
     if (session !== undefined) {
       if (!/^[a-f0-9]{64}$/.test(session)) throw Error('Supply the phone ID shown in Proposer for Android')
@@ -127,6 +143,8 @@ export class Devices {
         this.expanded = !record.ids.length || record.expanded === true
         if (this.expanded && Array.isArray(record.reviewers))
           this.reviewers = record.ids.filter((id) => record.reviewers.includes(id))
+        if (this.expanded && Array.isArray(record.originals))
+          this.originals = record.ids.filter((id) => record.originals.includes(id))
       } catch {
         this.error = 'Cannot unlock paired devices. Check your Mac keychain and reopen Proposer.'
         this.locked = true
@@ -140,6 +158,7 @@ export class Devices {
       ids: this.ids,
       expanded: this.expanded,
       reviewers: this.reviewers,
+      originals: this.originals,
       mac: this.mac,
       error: this.error,
       session: !!this.session,
@@ -215,35 +234,43 @@ export class Devices {
     }
     let ids
     let reviewers = this.reviewers
+    let originals = this.originals
     if (action === 'approve' && id && id === this.pair?.candidate) {
       ids = [...new Set([...this.ids, id])]
     } else if (action === 'remove' && this.ids.includes(id)) {
       this.cancel()
       ids = this.ids.filter((item) => item !== id)
     } else if (
-      ['enableReview', 'disableReview'].includes(action) &&
+      ['enableReview', 'disableReview', 'enableOriginals', 'disableOriginals'].includes(action) &&
       this.expanded &&
       this.ids.includes(id) &&
       !this.pair
     ) {
       ids = this.ids
-      reviewers = reviewers.filter((peer) => peer !== id)
-      if (action === 'enableReview') reviewers.push(id)
+      if (action.endsWith('Originals')) {
+        originals = originals.filter((peer) => peer !== id)
+        if (action === 'enableOriginals') originals.push(id)
+      } else {
+        reviewers = reviewers.filter((peer) => peer !== id)
+        if (action === 'enableReview') reviewers.push(id)
+      }
     } else if (action === 'expand' && !this.expanded && !this.pair) {
       ids = this.ids
     } else throw Error('Device request expired')
     const expanded = this.expanded || !ids.length || action === 'expand'
     reviewers = reviewers.filter((peer) => ids.includes(peer))
+    originals = originals.filter((peer) => ids.includes(peer))
     const tmp = this.file + '.' + randomBytes(12).toString('hex')
     writeFileSync(
       tmp,
-      this.codec.encryptString(JSON.stringify({ scope: this.scope, ids, expanded, reviewers })),
+      this.codec.encryptString(JSON.stringify({ scope: this.scope, ids, expanded, reviewers, originals })),
       {
         flag: 'wx',
         mode: 0o600
       }
     )
     renameSync(tmp, this.file)
+    this.originals = originals
     this.reviewers = reviewers
     this.expanded = expanded
     this.ids = ids

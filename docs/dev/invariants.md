@@ -16,6 +16,12 @@ SQLite journal with operational data. The local owner account and renderer are t
 
 ## Phone decisions
 
+[Original input access](../references/android.md#view-original-inputs) requires its
+own grant for the authenticated peer and workspace. Neither approval access nor
+a client-supplied flag grants this read. Keep captures out of history responses
+even for trusted devices. Reject expired or unsupported events and omit rejected
+reader output, credentials and internal capture keys.
+
 Only a paired workspace phone with [approval access](../references/android.md#approve-from-android)
 can preview private requests and submit decisions. Resolve the authenticated peer
 from the Iroh connection outside the request body. Bind each decision to one current

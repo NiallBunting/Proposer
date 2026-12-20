@@ -1,4 +1,6 @@
-import { plugins } from '../src/plugins.js'
+import { DisclosurePreview } from './disclosure.jsx'
+import { mailParts } from '../src/mail-parts.js'
+import { plugins, searchTools } from '../src/plugins.js'
 import { CallFields, FileChanges } from './approval.jsx'
 import { describeApproval, describeDisclosure } from '../src/approval-labels.js'
 import { isReviewFailure } from './timeline.js'
@@ -101,19 +103,6 @@ const emailDate = (s) =>
   })
 // Quarantined mail stores the subject as the body's first line. Records newer than that change carry
 // it as a field; CLI fixtures and single-line bodies have no reliable subject, so never guess one.
-function mailParts(raw) {
-  let body = raw.body || ''
-  let subject = raw.subject
-  if (subject === undefined) {
-    const cut = body.indexOf('\n')
-    if (raw.key === undefined || cut < 0) return { ...raw, subject: '', text: body }
-    subject = body.slice(0, cut)
-    body = body.slice(cut + 1)
-  } else if (body.startsWith(subject + '\n')) {
-    body = body.slice(subject.length + 1)
-  }
-  return { ...raw, subject, text: body }
-}
 const tasks = (p) =>
   p.docs['TASKS.md'].split('\n').flatMap((line, n) => {
     const match = /^- \[([ xX])\] (.*)/.exec(line)
@@ -895,7 +884,10 @@ function Inputs() {
       {visible.map((e) => {
         const hint = e.steps.findLast((s) => s.question?.type === 'hint')?.answer
         const wait = e.state === 'waiting' && status.find((s) => s.id === e.metadata.connection)
+        const search = e.steps.some((s) => searchTools.includes(s.selected?.tool))
         const action =
+          (search && e.steps.some((s) => s.resultInput) && 'Search result saved') ||
+          (search && ['failed', 'uncertain'].includes(e.action) && 'Search failed') ||
           ((e.state === 'failed' || e.action === 'failed' || e.commands.some((c) => c.state === 'failed')) &&
             'Error') ||
           (e.commands.some((c) => c.state === 'disclosure') && 'Review disclosure') ||
@@ -1107,7 +1099,7 @@ function DisclosureReview({ item }) {
       ) : (
         <>
           <h4>{answer.field === 'full' ? 'Entire reader input' : 'Exact text to share'}</h4>
-          <pre className="sharingPreview">{answer.excerpt}</pre>
+          <DisclosurePreview item={answer} className="sharingPreview" />
           <p>
             <b>Share with</b> {answer.destination}
           </p>
@@ -1147,9 +1139,11 @@ function Review({ op: selected }) {
         {
           executed: 'Completed',
           queued: 'Approved for this call',
+          pending: 'Search failed. Review the alternate provider in Approvals.',
           uncertain: 'Delivery uncertain. Check the destination before trying again.',
-          failed:
-            op.call.tool === 'notify.draw'
+          failed: searchTools.includes(op.call.tool)
+            ? 'Search failed. Open Input history for details.'
+            : op.call.tool === 'notify.draw'
               ? 'Widget verification failed. Nothing was published.'
               : 'Output failed. Check Inputs.',
           rejected: 'Rejected',
@@ -1233,6 +1227,99 @@ function Review({ op: selected }) {
     </Modal>
   )
 }
+function SearchPreview({ op }) {
+  const { run, notify } = useApp()
+  const [active, setActive] = useState(false)
+  const [image, setImage] = useState('')
+  const [saved, setSaved] = useState()
+  const token = op.token
+  const control = (action, done) => run('searchWindow', { token, action }, done)
+  // Close even if the history is dismissed while the start request is in flight.
+  useEffect(
+    () => () => {
+      window.owner.request('searchWindow', { token, action: 'close' }).catch(() => {})
+    },
+    [token]
+  )
+  useEffect(() => {
+    if (!active) return
+    let stopped = false,
+      timer
+    const refresh = () =>
+      control('preview', (frame) => {
+        if (stopped) return
+        if (frame === false) return setActive(false)
+        setImage(frame)
+        timer = setTimeout(refresh, 1500)
+      })
+    refresh()
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+      control('close')
+    }
+  }, [active, token])
+  return (
+    <section className="searchPreview">
+      <strong>DuckDuckGo · Temporary browser</strong>
+      <p>{op.call.query}</p>
+      {saved ? (
+        <p>Page text saved as Input #{saved}. Ask the PA to read that input.</p>
+      ) : active ? (
+        <>
+          {image ? (
+            <button className="searchFrame" onClick={() => control('show')}>
+              <img src={image} alt="Open the live DuckDuckGo window" />
+            </button>
+          ) : (
+            <p>Loading preview…</p>
+          )}
+          <p>
+            Only DuckDuckGo pages open here. Saving sends the page text to quarantine. Closing discards the
+            session.
+          </p>
+          <div>
+            <button className="primary" onClick={() => control('show')}>
+              Take control
+            </button>
+            <button
+              disabled={!image}
+              onClick={() =>
+                control('save', (id) => {
+                  setActive(false)
+                  if (id) {
+                    setSaved(id)
+                    notify('Saved as Input #' + id)
+                  }
+                })
+              }
+            >
+              Save page as input
+            </button>
+            <button onClick={() => setActive(false)}>Close browser</button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p>
+            Send this query again in a separate Chromium window. You can interact with the search and save
+            page text.
+          </p>
+          <button
+            className="secondary"
+            onClick={() => {
+              setImage('')
+              control('start', setActive)
+            }}
+          >
+            Open in temporary browser
+          </button>
+        </>
+      )}
+    </section>
+  )
+}
+
 function Trace({ id }) {
   const app = useApp()
   const { run, pending, events } = app
@@ -1251,7 +1338,7 @@ function Trace({ id }) {
     [raw, reveal] = useState()
   useEffect(() => {
     run('trace', { id }, set)
-  }, [id, updated, event?.state])
+  }, [id, updated, event?.state, event?.work?.waitingForProvider])
   useEffect(() => {
     // Show the original input at the top. It is fetched per view for the owner and never enters events or logs.
     if (trace?.signals && ['email.received', 'file.changed'].includes(trace.event.topic) && raw === undefined)
@@ -1382,6 +1469,13 @@ function Trace({ id }) {
               <button className="secondary" onClick={() => run('raw', { id }, reveal)}>
                 Inspect original input
               </button>
+            ))}
+          {trace.operations
+            .filter(
+              (op) => op.call.tool === 'browser.duckduckgo' && ['uncertain', 'failed'].includes(op.state)
+            )
+            .map((op) => (
+              <SearchPreview key={op.token} op={op} />
             ))}
           <Timeline
             app={app}

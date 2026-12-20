@@ -66,6 +66,7 @@ export function workFor(bus, id, steps, privateDetails = true) {
     items,
     steerable: !!bus.steerable?.has(id),
     pendingSteers: bus.steerable?.get(id)?.length || 0,
+    waitingForProvider: !!bus.pendingChatRequests?.has(id),
     active: !!bus.activeChats?.has(id),
     ms: ms > 0 ? ms : 0
   }

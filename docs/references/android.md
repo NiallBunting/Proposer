@@ -45,6 +45,23 @@ paired to that workspace. [Enable approvals](#approve-from-android) separately f
 disconnects it entirely. Previously viewed data and completed actions cannot be recalled.
 The [desktop review guide](approvals.md) explains disclosure and permission scope.
 
+## View original inputs
+
+Update both apps. In **Settings → Devices** on the Mac, check the phone ID and
+select **Enable originals** for that phone. Confirm only for a device you trust
+with all retained and future inputs in this workspace. This permission starts
+off, works independently of approvals and is unavailable for terminal pairings.
+
+On Android, refresh and tap **More → Inputs**. Open an input and tap **View
+original input**. You can read captured email headers and messages, watched
+file paths, diffs and text when available, calendar changes and tool inputs.
+Treat the text as untrusted. **Close** returns to the same place in the history.
+Opening the original neither shares it with an agent nor approves a request.
+
+Choose **Disable originals** on the Mac to prevent further reads. This cannot
+recall information already displayed. The phone requests the saved capture
+only when you open it. Expired or oversized originals may be unavailable.
+
 ## Temporary terminal pairing
 
 1. Install the debug APK from `android/build/outputs/apk/debug/Proposer-debug.apk`
@@ -74,11 +91,13 @@ a lost device. Stop the daemon before changing workspace.
 recent inputs. Tap a heading for the full list or an item for its details.
 
 - In **More → Inputs**, filter the latest 100 events by source. Tap a row to see
-  the decision and processing history. Expand a step for available details such
-  as unverified reader answers, tool names and permission checks. Follow links
-  to parent and child events. **Back** returns to the previous view.
+  the decision and processing history. Follow each round of questions, unverified
+  answers and format checks. Missing or rejected replies are flagged. Expand
+  **More details** for tools and permission checks. Follow links to related
+  events or review pending requests on phones with approval access. **Back**
+  returns to the previous view.
 - In **Inbox**, [review a request](#approve-from-android) or open its history.
-  Original raw input inspection stays on the Mac. Open a notification and tap
+  Open a notification and tap
   **Mark as read** to keep it in Inbox, or **Dismiss notification** and confirm
   to remove it from Inbox on your Mac and paired phones. You can dismiss read
   and unread notifications. The run stays in Inputs until the event expires.
@@ -101,6 +120,8 @@ With workspace access, **Working…** opens as the Mac processes your message.
 Tap the collapsed work summary above a reply to revisit short reasons, tool calls
 and timing. Phones with [approval access](#approve-from-android) can also expand
 tool inputs and temporary [Thinking details](../../README.md#pa-conversations).
+Tap **Review** under a chat turn to inspect the same proposal as in Inbox.
+You can approve or reject it there and stay in the conversation.
 During a streamed reply the current thought opens and updates on refresh, then
 folds as the next step begins. Tap a tool row to read a long reason in full.
 While the PA works, tapping the send arrow adds a message to **After yield**.
@@ -150,7 +171,7 @@ thread and send PA messages.
 Normal tool permissions apply, including **Allow** actions that may run immediately.
 Phones with approval access can view specific held answers, entire reader snapshots
 when requested, tool arguments and proposed file changes, and can authorise external actions.
-There is no general configuration or raw input API. Responses over 4 MiB are rejected.
+Reading [original inputs](#view-original-inputs) requires separate permission. Configuration stays on the Mac. Responses over 4 MiB are rejected.
 
 Iroh uses encrypted connections with public endpoint IDs, n0 discovery and relays.
 Network services can observe connection metadata. The Mac key is encrypted by Electron

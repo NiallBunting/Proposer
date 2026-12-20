@@ -7,10 +7,15 @@ import { Desktop } from '../src/desktop.js'
 import { Live } from '../src/live.js'
 import { home, locations } from '../src/storage.js'
 
+import { searchWindow } from '../src/search-window.js'
 import { Devices } from './phone.js'
 
 const daemon = process.argv.includes('--daemon')
-let devices
+let devices, search
+function closeSearch() {
+  search?.view.close()
+  search = null
+}
 const binary = app.isPackaged
   ? join(dirname(process.execPath), 'proposer-link')
   : join(import.meta.dirname, '../transport/target/debug/proposer-link')
@@ -38,6 +43,7 @@ function openWorkspace(sample) {
   if (live?.busy.size || live?.running || live?.evaluating)
     throw Error('Wait for the current connection check to finish')
   const next = new Desktop(sample ? paths.sample : paths.personal, sample)
+  closeSearch()
   devices?.close()
   service?.app.bus.db.close()
   service = next
@@ -74,6 +80,31 @@ function snapshot(result) {
   return { state: { ...service.snapshot(), ...live.snapshot(), devices: devices.snapshot() }, result }
 }
 async function owner(command, data) {
+  if (command === 'searchWindow') {
+    const { token, action } = data
+    if (action === 'start') {
+      const current = live
+      const { query, event } = current.failedSearch(token)
+      if (search?.view.active()) throw Error('Close the other search window first.')
+      const view = searchWindow({ BrowserWindow, session }, query, () => current.failedSearch(token))
+      search = { token, view }
+      current.b.log(event, { actor: 'owner', outcome: 'Opened DuckDuckGo in a temporary browser' })
+      return { result: true }
+    }
+    if (search?.token !== token || !search?.view.active()) return { result: false }
+    const { view } = search
+    if (action === 'close') closeSearch()
+    else if (action === 'show') view.show()
+    else if (action === 'preview') return { result: await view.preview() }
+    else if (action === 'save') {
+      const text = await view.text()
+      if (search?.view !== view || !view.active()) throw Error('Search window closed.')
+      const id = live.saveSearchPage(token, text)
+      closeSearch()
+      return snapshot(id)
+    } else throw Error('Unknown browser action.')
+    return { result: true }
+  }
   if (command === 'devices') {
     devices.command(data)
     return snapshot()
@@ -110,7 +141,17 @@ async function owner(command, data) {
       .finally(pushRefresh)
     return snapshot(id)
   }
-  if (command === 'configure') return snapshot(live.configure(data))
+  if (command === 'configure') {
+    const id = live.configure(data)
+    if (search) {
+      try {
+        live.failedSearch(search.token)
+      } catch {
+        closeSearch()
+      }
+    }
+    return snapshot(id)
+  }
   if (command === 'sync') {
     const result = await live.sync(data.id, data.action)
     await live.evaluate()
@@ -178,6 +219,7 @@ function window() {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-navigate', (e) => e.preventDefault())
   win.on('closed', () => {
+    closeSearch()
     win = null
   })
   win.loadURL(entry)
@@ -227,6 +269,7 @@ else
       app.quit()
     })
 app.on('before-quit', () => {
+  closeSearch()
   devices?.close()
   live?.stop()
 })

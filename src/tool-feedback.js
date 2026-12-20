@@ -43,3 +43,41 @@ export function planningFeedback(name, error) {
       'this action cannot be prepared for this review; choose a different action or finish.')
   )
 }
+
+// Only fixed rules can cross from a private-file check into model context.
+const watchedRules = new Map([
+  [
+    'Edit text missing',
+    'No exact match. The before text must match exactly once. Copy a verified excerpt, preserving spaces, punctuation and line breaks.'
+  ],
+  [
+    'Edit text ambiguous',
+    'Multiple matches. Extend before with surrounding text until it matches exactly once. Preserve that context in after.'
+  ],
+  ['File changed.', 'The file changed. Review the latest file input before proposing another edit.'],
+  ['Edit exceeds watcher limit.', 'The edited file must fit within 262144 bytes. Reduce the replacement.'],
+  ['unavailable', 'Could not verify or write the original file. Check file access and review a fresh input.']
+])
+
+export function watchedFailure(error) {
+  const rule = watchedRules.has(error.message) ? error.message : 'unavailable'
+  const reason = watchedRules.get(rule)
+  return { watchedRule: rule, error: reason, outcome: 'Watched edit failed — ' + reason }
+}
+
+export function lastEditFailure(bus, input) {
+  const last = bus.one(
+    `SELECT o.state, json_extract(t.detail,'$.watchedRule') AS rule
+     FROM operations o LEFT JOIN trace t ON t.event=o.event
+       AND json_extract(t.detail,'$.token')=o.token AND json_extract(t.detail,'$.state')='failed'
+     WHERE o.actor='external' AND o.approved=1 AND json_extract(o.plan,'$.watched.input')=?
+     ORDER BY o.event DESC LIMIT 1`,
+    input
+  )
+  if (last?.state === 'failed' && watchedRules.has(last.rule))
+    return (
+      'Approved files_edit failed. ' +
+      watchedRules.get(last.rule) +
+      ' Use only verified text. Any corrected proposal needs fresh approval.'
+    )
+}

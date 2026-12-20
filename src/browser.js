@@ -83,6 +83,13 @@ async function request(url, options) {
     if (redirect && [301, 302, 303, 307, 308].includes(response.status)) return { redirect }
     throw Error('HTTP ' + response.status)
   }
+  return {
+    body: (await limitedBody(response)).toString(),
+    type: response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
+  }
+}
+
+async function limitedBody(response) {
   const chunks = []
   let size = 0
   for await (const chunk of response.body) {
@@ -90,10 +97,7 @@ async function request(url, options) {
     if (size > 2 * 1024 * 1024) throw Error('Page too large')
     chunks.push(chunk)
   }
-  return {
-    body: Buffer.concat(chunks).toString(),
-    type: response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
-  }
+  return Buffer.concat(chunks)
 }
 
 function extract(body, search = false) {
@@ -167,6 +171,7 @@ export const browserAdapter = (send = request) => ({
         'https://api.search.brave.com/res/v1/web/search?' + new URLSearchParams({ q: query, count: '5' })
     } else if (tool === 'browser.keenable') {
       if (c.provider === 'keenable' && secret) headers['x-api-key'] = secret
+      else headers['x-keenable-title'] = 'Proposer'
       headers['content-type'] = 'application/json'
       target = 'https://api.keenable.ai/v1/search' + (headers['x-api-key'] ? '' : '/public')
       options.method = 'POST'
@@ -190,3 +195,44 @@ export const browserAdapter = (send = request) => ({
     )
   }
 })
+
+// Chromium renders the search form, but requests still use the public-address
+// dispatcher. Never pass through browser credentials, scripts or arbitrary headers.
+export function searchOrigin(value) {
+  const url = URL.parse(value)
+  return (
+    !!url &&
+    url.protocol === 'https:' &&
+    !url.username &&
+    !url.password &&
+    ['https://html.duckduckgo.com', 'https://duckduckgo.com'].includes(url.origin)
+  )
+}
+
+export async function searchPage(req, send = fetch) {
+  const url = new URL(req.url)
+  if (!searchOrigin(url.href) || !['GET', 'POST'].includes(req.method))
+    throw Error('Unsupported search request')
+  const options = { dispatcher, redirect: 'manual', signal: AbortSignal.timeout(20000), method: req.method }
+  if (req.method === 'POST') {
+    if (!req.headers.get('content-type')?.startsWith('application/x-www-form-urlencoded')) throw Error()
+    const body = await req.text()
+    if (body.length > 16384) throw Error()
+    options.body = body
+    options.headers = { 'content-type': 'application/x-www-form-urlencoded' }
+  }
+  const response = await send(url, options)
+  const headers = {
+    'content-security-policy':
+      "default-src 'none'; style-src 'unsafe-inline' https://duckduckgo.com https://html.duckduckgo.com; img-src https://duckduckgo.com https://html.duckduckgo.com; form-action https://duckduckgo.com https://html.duckduckgo.com; base-uri 'none'",
+    'content-type': response.headers.get('content-type') || 'text/plain',
+    'x-content-type-options': 'nosniff'
+  }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel()
+    const next = new URL(response.headers.get('location'), url)
+    if (!searchOrigin(next.href)) throw Error()
+    return Response.redirect(next, 303)
+  }
+  return new Response(await limitedBody(response), { headers, status: response.status })
+}

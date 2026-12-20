@@ -118,6 +118,10 @@ the conversation that requested it, which can be about a different input.
 **Approve** shares the displayed text. Any file edit follows its own permissions.
 **Reject** withholds the answer. **Decline all** declines all pending decisions.
 
+For a whole watched-file input, the desktop shows the path, change, modification
+time when available, changes and captured contents. Removed files show their previous
+contents. Expand **Exact input to share (JSON)** to check the complete snapshot.
+
 In **Inputs**, open **Review disclosure** and use the button at the top to jump to the
 pending decisions.
 Compare each answer against the original. A generated answer may be wrong. Check the
@@ -159,6 +163,8 @@ Open an item in **Inputs**. The source and capture time appear first. **Start de
 shows the event metadata. The timeline follows the one-word hint, proposer decisions,
 reader answers, policy checks, approvals and execution in order. Question numbers stay
 the same when an invalid answer gets a correction attempt.
+
+In Proposer chat, expand **Available tools** to see the names behind the count for each model request.
 
 In Processing history and Proposer chat, check the bottom for the current wait.
 A request can be waiting for a reader, a correction or your sharing decision.
@@ -223,7 +229,26 @@ Historical sender visibility is never inferred from today’s permissions.
 Rule-based processing has no model prompt.
 
 For a watched text file, you can ask Proposer to update the file that triggered the
-review. When Sandbox is off and workspace edits are enabled, Proposer can pass the
+review. The watcher’s **Edit original watched file** tool (`files_edit`) accepts
+one exact excerpt and its replacement for the current Markdown, TXT or CSV input.
+It works with Sandbox on. Choose Ask or Off under the connection’s Tools tab.
+On desktop and Android, **Requested edit** shows removed lines in red (−) and
+added lines in green (+). This compares the proposed excerpts only. Open **Exact
+arguments** to check both strings. The watcher location can be a folder. Check
+**View input** for the original path (requires original input access on Android).
+Sharing text with the agent and approving a patch are separate decisions.
+Before asking you, Proposer checks that the file is unchanged, the excerpt
+matches exactly once and the result fits within 256 KiB. It also checks that
+new files and folders have an unused name in a watched folder. The timeline
+shows failed checks. The agent gets the rule and can correct the proposal
+without receiving the original file text. The host checks again at execution
+because the file can change while you decide.
+For a missing match, check spaces, punctuation and line breaks in `before`.
+For multiple matches, include enough unchanged text on both sides of the edit
+to identify one occurrence. A corrected edit needs fresh approval. The original capture is
+available until input expiry. The watcher does not create a backup in your folder.
+
+Separately, when Sandbox is off and workspace edits are enabled, Proposer can pass the
 current file’s HMAC to `edit` in place of a path. This works even when the watcher
 shows a relative name. The local file reference above is a different value.
 The edit must match one exact passage. Normal Edit permissions apply. With Ask,
@@ -291,7 +316,8 @@ files even if the corresponding file tools are denied. This includes automatic
 reviews of untrusted inputs. Use Ask or Deny for Bash if you want to review or
 prevent that access. Turning Sandbox back on affects future calls.
 
-- **ls** lists children. **find** matches part of a path. **grep** searches literal
+- **ls** shows a file’s size in bytes (like `wc -c`) or lists a folder’s contents
+  with file sizes. **find** matches part of a path. **grep** searches literal
   text. **read** opens a text file. **bash** runs a shell command. A review can
   make up to eight inspection calls.
 - **edit** replaces one exact match. **write** creates or replaces a text document

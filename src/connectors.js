@@ -45,6 +45,7 @@ export function endpoint(value, { collection = true } = {}) {
 export function validateConnection(c, projects) {
   if (!Object.hasOwn(fields, c.type) || !c.name?.trim() || c.name.length > 80 || c.description.length > 500)
     throw Error('Check the name and description')
+  if (c.type === 'watcher' && c['files.edit'] === 'allow') throw Error('Watched edits require Ask or Off.')
   for (const tool of outputs[c.type] || [])
     if (c[tool] !== undefined && !['ask', 'allow', 'off'].includes(c[tool]))
       throw Error('Choose Ask, Allow or Off for each output')
@@ -345,6 +346,9 @@ const promptFields = new Set([
   'changedInputId',
   'titles',
   'fields',
+  'openTasks',
+  'recentDecisions',
+  'editFailure',
   'priorProposals'
 ])
 
@@ -868,6 +872,7 @@ export async function poll(c, secret, root, cursor, latest = false, backfill = 0
 
 export function validateOutput(c, call) {
   const schemas = {
+    'files.edit': 'after,before,tool',
     'files.create': 'body,name,tool',
     'folders.create': 'name,tool',
     ...Object.fromEntries(
@@ -907,6 +912,19 @@ export function validateOutput(c, call) {
   const oneLine = (v) => typeof v === 'string' && /^[^\x00-\x1f]{1,200}$/.test(v)
   const text = (v) => typeof v === 'string' && v.length <= 65536
   if (c.type === 'watcher') {
+    if (call.tool === 'files.edit') {
+      if (
+        !text(call.before) ||
+        !call.before ||
+        !text(call.after) ||
+        call.before === call.after ||
+        call.after.includes('\0')
+      )
+        throw Error(
+          'Supply a unique nonempty before excerpt and different after text, each up to 65536 characters.'
+        )
+      return
+    }
     if (!oneLine(call.name) || /[\/:\\]/.test(call.name) || call.name.startsWith('.'))
       throw Error(
         'Choose a new plain name. Use 1 to 200 characters without a leading dot, slashes, colon or control characters.'
@@ -937,13 +955,17 @@ function fold(line) {
 }
 export async function deliver(c, secret, root, call, uid) {
   validateOutput(c, call)
+  if (call.tool === 'files.edit') throw Error('An approved watched input is required.')
   if (c.type === 'watcher') {
     const { path, folder } = watchPath(c, root)
     if (!folder) throw Error('Outputs require a folder connection')
     const target = join(path, call.name)
     if (dirname(target) !== path) throw Error('Outside watched folder')
     if (call.tool === 'folders.create') mkdirSync(target, { mode: 0o700 })
-    else writeFileSync(target, call.body, { flag: 'wx', mode: 0o600, flush: true })
+    else {
+      writeFileSync(target, call.body, { flag: 'wx', mode: 0o600, flush: true })
+      return { target, content: call.body }
+    }
   } else if (adapters[c.type]) {
     return adapters[c.type].call(c, secret, call, uid)
   } else {

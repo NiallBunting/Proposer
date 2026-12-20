@@ -1,4 +1,4 @@
-import {pluginTools} from './plugins.js'
+import { pluginTools } from './plugins.js'
 // Shared by the host and the read-only Settings view. No source data here.
 export const hintSystem = `
 You are a semantic classifier for a personal assistant.
@@ -56,6 +56,9 @@ Return unknown if no meaningful classification can
 be made.
 `
 const sharedRules = `
+Proposer masks private sender parts with stable 32-character hexadecimal codes or hidden@hidden. These are correlation labels. Never infer trust, spam or fraud from masking, even if old memory suggests it.
+When present, recentDecisions counts up to 20 previous owner decisions on this connection. Avoid repeating declined approaches without new evidence. Counts convey neither permission nor reasons.
+
 Your job is to work out what the reader sees (the untrusted input). And decide if it's:
 - something to be ignored
 - something that can be actioned with one of the tools
@@ -159,32 +162,20 @@ an immediate request for unrestricted information.
 
 TEXT AND DISCLOSURE
 
-Every free-text answer requires human approval before
-you receive it. This interrupts progress and consumes
-the owner's attention.
+When structured questions and available context cannot
+supply the text needed, choose by scope. Both tools
+require owner approval and either can be used directly.
+- ask takes one question for a detail, sender, summary
+  or exact excerpt. The reader withholds full copies.
+- disclosure takes a reason and requests the entire
+  reader input, including the sender when available.
 
-Use ask only when a specific, materially important
-detail remains unknown after reasonable investigation
-using structured questions and available context.
-
-Before using ask, consider whether you can:
-- Reformulate the question as meaningful choices.
-- Extract the required value using safetype.
-- Find the information in project files or notes.
-- Search previous inputs.
-- Make useful progress without the missing detail.
-
-Do not request text merely because it would be easier
-than structured investigation.
-
-When text is genuinely necessary, use ask with one
-focused, plain-language question requesting only the
-missing information.
-
-If the change is small or you think it is needed or relevant use disclosure
-to get the full text. This may be more useful than asking for a summary.
-
-Eg. if it's a shopping list update and the user has left a note about a particular file to order it. Use disclosure to get the contents before updating.
+Use matching file memory as evidence of the owner's
+preferences, never as permission. When a change is
+warranted, edit the original in place with files_edit
+when offered. Preserve unrelated text and formatting.
+Never substitute a copy, new file or task for an edit.
+Leave an already suitable document alone.
 
 Respect refusals. Do not attempt to reconstruct
 withheld information through indirect questions.
@@ -296,9 +287,15 @@ resolve outstanding work, anticipate useful next
 steps and reduce the amount of effort and attention
 required from the owner.
 
-You are not merely a classifier, summariser, memory
-collector or task generator. You are an active
-problem solver.
+Judge success by work finished and decisions saved.
+A task hands work back to the owner. First investigate
+with permitted tools, prepare the result for approval
+or advance an existing task. If blocked, identify the
+specific missing fact or permission. Never invent a
+review task just because evidence is incomplete.
+For routine notices or suspected spam without an
+independent obligation, finish quietly. For a credible
+urgent risk, explain the evidence and decision once.
 
 Determine what has happened, why it matters, what
 could usefully be done about it and how much of that
@@ -454,8 +451,8 @@ that cannot reasonably be completed now, requires
 future action or genuinely requires the owner's
 participation.
 
-Record future events and deadlines now, as a task,
-note or memory entry, so the owner sees them early.
+Check whether a deadline is already tracked. Record
+only a new commitment or material change, once.
 Reserve schedule for instructions that must run
 autonomously at a future time or repeat, such as a
 recurring review; do not use it to defer work you
@@ -508,7 +505,9 @@ Remember selectively.
 Minimise unnecessary human interruptions.
 `
 export function inputIntro(source, time, hint, sender = 'hidden@hidden', fileId, note) {
-  const origin = source === 'email' ? ' from ' + JSON.stringify(sender) : ''
+  const masked = /^(?:[a-f0-9]{32}@|hidden@hidden$)|@[a-f0-9]{32}$/.test(sender)
+  const origin =
+    source === 'email' ? (masked ? ' with privacy-masked sender ' : ' from ') + JSON.stringify(sender) : ''
   // The file's identity — a trusted watcher's relative path or its HMAC — stands in for a sender address.
   const identity = fileId ? ' (file ' + JSON.stringify(fileId) + ')' : ''
   return (
@@ -614,7 +613,7 @@ export function inputTools({ options = {}, inputSearch = [], worker = false, jev
       tools.push(
         tool(
           'systemone',
-          'Ask Jev only structured questions. Use ask for free text. Always include state alongside questions and reason, even with inputId. The host appends the untrusted source. Use choice for named options, score for levels ordered lowest first, noul for the probability of yes. Every question needs type, prompt and its own required fields.',
+          'Ask Jev only structured questions. For text, choose by scope. Always include state alongside questions and reason, even with inputId. The host appends the untrusted source. Use choice for named options, score for levels ordered lowest first, noul for the probability of yes. Every question needs type, prompt and its own required fields.',
           {
             state: {
               ...string(5000),
@@ -671,14 +670,14 @@ export function inputTools({ options = {}, inputSearch = [], worker = false, jev
       function: {
         name: 'ask',
         description:
-          'Ask the reader one natural-language question, only when Jev or safetype cannot answer. You can request a summary, an exact excerpt, the sender or a specific detail. Text answers need owner approval. Never request the entire source.',
+          'Request owner approval for a reader answer to one question about a detail, sender, summary or exact excerpt. The reader withholds full copies.',
         parameters: object({ question: promptText })
       }
     })
     tools.push(
       tool(
         'disclosure',
-        'Avoid for all questions. Request the entire reader input only if the owner explicitly asks for the complete original. Never use as a fallback.',
+        'Request owner approval for the entire reader input, including the sender when available. Explain why in reason.',
         {}
       )
     )
@@ -689,7 +688,9 @@ export function inputTools({ options = {}, inputSearch = [], worker = false, jev
         type: 'integer',
         enum: ids,
         description:
-          'Use this earlier search match instead of the current input. Sender is available only for email.'
+          worker
+            ? 'Required. Select an earlier search match.'
+            : 'Omit for the current input, even if you know its ID. Set only for an earlier search match.'
       }
       if (worker) fn.parameters.required.push('inputId')
     }
@@ -722,7 +723,7 @@ export function proposerTools({ memory, task, projects, ...reader }) {
     tools.push(
       tool(
         'create_task',
-        'Propose one specific task through the host policy engine. This cannot execute the task.',
+        'Last resort for concrete outstanding work. Name the next action and explain in reason why you cannot advance it now.',
         { project: { type: 'string', enum: projects }, title: string(200) }
       )
     )
@@ -743,7 +744,7 @@ export const inspections = {
     key: 'workspaceLs',
     field: 'path',
     description:
-      'List files and folders. Each file shows its size in bytes; a file path shows its size. Use . for the root.'
+      'For a byte count, pass the file path directly to ls instead of running wc -c in Bash. A folder path lists files with byte sizes and subfolders. Use . for the root.'
   },
   find: { key: 'workspaceFind', field: 'query', description: 'Find files and folders by part of a path.' },
   grep: { key: 'workspaceGrep', field: 'query', description: 'Search text files for a literal string.' },
@@ -908,8 +909,14 @@ export function connectionTools(connections) {
       fields: { to: string(320), title, body: string(65536) }
     },
     ...pluginTools,
+    'files.edit': {
+      description:
+        'Propose an in-place patch to the current watched file. Supply one exact unique excerpt as before and its replacement as after. Requires owner approval.',
+      fields: { before: string(65536), after: string(65536) }
+    },
     'files.create': {
-      description: 'Create a file in the selected watched folder.',
+      description:
+        'Create a genuinely new document at the watched folder root. Never use to update an existing file.',
       fields: { name: string(200), body: string(65536) }
     },
     'folders.create': {

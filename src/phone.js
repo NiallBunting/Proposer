@@ -1,7 +1,7 @@
 import { chatTurns, workFor, waitingSteers } from './chat-work.js'
 import { phoneApprovals, phoneDecision, phoneSummary } from './phone-approvals.js'
 import { toolLabel } from './tool-catalog.js'
-import { phoneHistory } from './phone-history.js'
+import { phoneHistory, phoneOriginal } from './phone-history.js'
 import { acknowledgeDisplay, displays } from './displays.js'
 import { createHash } from 'node:crypto'
 
@@ -107,17 +107,33 @@ function activity(step) {
 }
 
 // Only the authenticated phone pipe can call this. Never forward arbitrary owner IPC.
-export async function phoneRequest(live, request, expanded = true, reviewer = false) {
+export async function phoneRequest(live, request, expanded = true, reviewer = false, originals = false) {
   const { app } = live
   const { bus, files } = app
   let { op, thread, text } = request
   if (expanded && reviewer && ['preview', 'decide'].includes(op)) return phoneDecision(live, request)
   if (op === 'tasks') return { tasks: tasks(files) }
   if (op === 'workspace') return expanded ? workspace(app, reviewer) : { limited: true, tasks: tasks(files) }
-  if (expanded && ['history', 'readMessage', 'dismissMessage', 'dismissTile'].includes(op)) {
+  if (expanded && ['history', 'original', 'readMessage', 'dismissMessage', 'dismissTile'].includes(op)) {
     const { id } = request
     if (!Number.isSafeInteger(id) || id < 1) throw Error('Invalid event')
-    if (op === 'history') return phoneHistory(bus, id)
+    if (op === 'original') {
+      if (!originals) throw Error('Original unavailable')
+      return phoneOriginal(bus, id)
+    }
+    if (op === 'history') {
+      const result = phoneHistory(bus, id, originals)
+      if (reviewer && result.history.steps) {
+        const children = result.history.children.filter((c) => c.topic === 'proposal.requested')
+        result.history.reviews = phoneApprovals(app)
+          .filter((row) => row.event === id || children.some((c) => c.id === row.event))
+          .map((row) => {
+            const { ref, title } = phoneSummary(app, row)
+            return { ref, title }
+          })
+      }
+      return result
+    }
     acknowledgeDisplay(bus, id, op)
     return workspace(app, reviewer)
   }
@@ -191,6 +207,7 @@ export async function phoneRequest(live, request, expanded = true, reviewer = fa
           work: workFor(bus, id, steps, reviewer)
         }
       })
+    const pending = reviewer && request.inlineReviews === true ? phoneApprovals(app) : []
     const running = history.find((e) => e.work.active)
     const steering = waitingSteers(running)
     for (const { events, items, active, label } of chatTurns(history)) {
@@ -218,7 +235,12 @@ export async function phoneRequest(live, request, expanded = true, reviewer = fa
         })
       }
       if (reply) messages.push({ role: 'PA', text: reply.reply })
-      if (!active && (!reply || last.action === 'pending')) {
+      const reviews = pending.filter((row) => events.some((event) => event.id === row.event))
+      for (const row of reviews) {
+        const preview = phoneSummary(app, row, true)
+        messages.push({ role: 'Action', text: 'Review · ' + preview.title, preview })
+      }
+      if (!reviews.length && !active && (!reply || last.action === 'pending')) {
         const text =
           last.action === 'pending'
             ? reviewer

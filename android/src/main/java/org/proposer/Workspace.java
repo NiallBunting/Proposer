@@ -37,7 +37,7 @@ final class Workspace {
 
     void render(String tab, JSONObject data) throws JSONException {
         if (data.has("preview")) {
-            review(data.getJSONObject("preview"));
+            review(data.getJSONObject("preview"),false);
             return;
         }
         if (data.has("history")) {
@@ -238,21 +238,26 @@ final class Workspace {
         app.label(box, "Why  " + item.getString("reason"), 14, false);
     }
 
-    private void review(JSONObject item) throws JSONException {
+    void review(JSONObject item, boolean inline) throws JSONException {
         String ref = item.getString("ref");
-        link(list, "Back to Inbox", () -> app.open("Inbox"));
+        java.util.function.Consumer<String> decide = action -> {
+            if (inline) app.decideInChat(list, ref, action);
+            else app.decide(ref, action);
+        };
+        if (!inline) link(list, "Back to Inbox", () -> app.open("Inbox"));
         LinearLayout box = panel();
-        app.label(box, item.getString("title"), 18, true);
+        if (!inline) app.label(box, item.getString("title"), 18, true);
         if (item.has("destination")) app.label(box, item.getString("destination"), 15, false).setTextColor(ACCENT);
         facts(box, item);
         link(box, "View input #" + item.getLong("input"), () -> app.inspect(item.optLong("input")));
-        if (item.has("chat")) link(box, "View chat", () -> app.openThread(item.optString("chat")));
+        if (!inline && item.has("chat")) link(box, "View chat", () -> app.openThread(item.optString("chat")));
         if (item.optBoolean("stale")) {
             note("File changed. Refresh this proposal on your Mac before approving.");
         } else {
             if (item.has("explanation")) note(item.getString("explanation"));
+            boolean excerpt = item.optBoolean("excerpt");
             if (item.has("diff")) {
-                note("Proposed changes");
+                note(excerpt ? "Requested edit · − remove / + add" : "Proposed changes");
                 String diff = item.getString("diff");
                 android.text.SpannableString text = new android.text.SpannableString(diff);
                 for (int i=0; i<diff.length();) {
@@ -269,22 +274,45 @@ final class Workspace {
                 view.setText(text);
                 view.setTextIsSelectable(true);
             } else if (item.has("before")) {
-                note("Current file");
+                note(excerpt ? "Matched text" : "Current file");
                 app.label(panel(),item.getString("before"),14,false);
-                note("File after approval");
+                note(excerpt ? "Replacement" : "File after approval");
                 app.label(panel(),item.getString("after"),14,false);
             } else app.label(panel(),item.getString("content"),15,false).setTextIsSelectable(true);
+            if (excerpt) {
+                LinearLayout args = app.fold(list, "edit-" + ref, "Exact arguments", false);
+                app.label(args, item.getString("content"), 14, false).setTextIsSelectable(true);
+            }
             if (item.has("choices")) {
                 JSONArray choices = item.getJSONArray("choices");
                 for (int i=0; i<choices.length(); i++) {
                     JSONObject choice = choices.getJSONObject(i);
-                    app.button(list, choice.getString("label"), () -> app.decide(ref,choice.optString("action")));
+                    app.button(list, choice.getString("label"), () -> decide.accept(choice.optString("action")));
                 }
-            } else app.button(list,"Approve",() -> app.decide(ref,"approve"));
+            } else app.button(list,"Approve",() -> decide.accept("approve"));
         }
-        TextView reject = app.button(list,"Reject",() -> app.decide(ref,"reject"));
+        TextView reject = app.button(list,"Reject",() -> decide.accept("reject"));
         app.card(reject,PANEL);
         reject.setTextColor(INK);
+    }
+
+    void original(JSONArray fields) throws JSONException {
+        ScrollView scroll = new ScrollView(app);
+        LinearLayout content = new LinearLayout(app);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setBackgroundColor(PAPER);
+        content.setPadding(app.dp(18), app.dp(10), app.dp(18), app.dp(18));
+        scroll.addView(content);
+        for (int i = 0; i < fields.length(); i++) {
+            JSONObject field = fields.getJSONObject(i);
+            String name = field.getString("label");
+            app.label(content, name, 14, true).setTextColor(ACCENT);
+            TextView value = app.label(content, field.getString("text"), 16, false);
+            value.setTextIsSelectable(true);
+            if (name.equals("File diff")) value.setTypeface(android.graphics.Typeface.MONOSPACE);
+        }
+        new android.app.AlertDialog.Builder(app).setTitle("Untrusted original")
+            .setView(scroll).setPositiveButton("Close", null).show();
     }
 
     private void history(JSONObject event) throws JSONException {
@@ -293,9 +321,20 @@ final class Workspace {
         back.setMinHeight(app.dp(44));
         back.setOnClickListener(v -> app.leaveHistory());
         LinearLayout summary = panel();
-        app.label(summary, event.getString("topic") + "  ·  " + event.getString("created") + " UTC", 13, false).setTextColor(DIM);
+        app.label(summary, event.getString("topic").replace('.', ' ') + "  ·  " + event.getString("created") + " UTC", 13, false).setTextColor(DIM);
         app.label(summary, event.getString("status"), 18, true);
-        if (event.optBoolean("pendingSender")) app.label(summary, "Sender sharing awaits a decision in Inbox.", 14, false);
+        if (event.has("progress")) app.label(summary, event.getString("progress"), 14, false);
+        if (event.optBoolean("canViewOriginal"))
+            link(summary, "View original input", () -> app.original(event.optLong("id")));
+        else if (event.has("canViewOriginal"))
+            app.label(summary, "Original available on Mac. Enable originals in Settings → Devices to view it here.", 13, false).setTextColor(DIM);
+        JSONArray reviews = event.optJSONArray("reviews");
+        if (reviews != null) {
+            for (int i = 0; i < reviews.length(); i++) {
+                JSONObject review = reviews.getJSONObject(i);
+                link(summary, "Review · " + review.getString("title"), () -> app.review(review.optString("ref")));
+            }
+        } else if (event.optBoolean("pendingSender")) app.label(summary, "Sender sharing awaits a decision in Inbox.", 14, false);
         if (event.has("schedule")) app.label(summary, event.getString("schedule"), 15, false);
         if (event.has("task")) app.label(summary, event.getString("task"), 16, true);
         if (event.has("tool")) app.label(summary, "Tool  ·  " + event.getString("tool"), 14, false);
@@ -330,25 +369,42 @@ final class Workspace {
         if (steps == null) return;
         section("Processing history", steps.length(), null);
         if (steps.length() == 0) note("No processing steps available on this device.");
+        boolean reader = false;
+        for (int i = 0; i < steps.length(); i++)
+            if (steps.getJSONObject(i).has("items")) reader = true;
+        if (reader) note("Reader answers are unverified. Policy checks their format and controls what can be shared.");
         for (int i = 0; i < steps.length(); i++) {
             JSONObject step = steps.getJSONObject(i);
             LinearLayout box = panel();
-            app.label(box, step.getString("role") + "  ·  " + step.getString("at") + " UTC", 13, true).setTextColor(DIM);
-            String title = step.getString("title");
+            String heading = step.getString("role");
+            if (step.has("round")) heading += "  ·  Round " + step.getInt("round");
+            String at = step.optString("at");
+            if (!at.isEmpty()) heading += "  ·  " + (at.length() == 19 ? at.substring(11) : at) + " UTC";
+            app.label(box, heading, 13, true).setTextColor(ACCENT);
+            TextView title = app.label(box, step.getString("title"), 16, true);
+            if (step.optBoolean("warning")) title.setTextColor(0xffffb18a);
+            if (!step.isNull("note")) app.label(box, step.getString("note"), 14, false);
+            JSONArray items = step.optJSONArray("items");
+            if (items != null) {
+                for (int j = 0; j < items.length(); j++) {
+                    JSONObject item = items.getJSONObject(j);
+                    app.label(box, "Q" + item.getInt("number") + "   " + item.getString("prompt"), 15, false);
+                    if (item.has("options")) app.label(box, item.getString("options"), 14, false).setTextColor(DIM);
+                    if (item.has("answer")) {
+                        TextView answer = app.label(box, item.getString("answer"), 15, true);
+                        app.card(answer, PAPER);
+                        if (item.optBoolean("rejected")) answer.setTextColor(0xffffb18a);
+                    }
+                }
+            } else if (step.has("answer")) {
+                app.label(box, "Unverified answer · " + step.getString("answer"), 15, false);
+            }
             String detail = step.optString("detail");
-            boolean open = step.has("answer");
-            if (open) detail = "Unverified answer · " + step.optString("answer") + (detail.isEmpty() ? "" : "\n" + detail);
-            TextView heading = app.label(box, title, 15, true);
-            if (detail.isEmpty()) continue;
-            TextView body = app.label(box, detail, 15, false);
-            body.setVisibility(open ? View.VISIBLE : View.GONE);
-            heading.setText((open ? "▾  " : "▸  ") + title);
-            heading.setTextColor(ACCENT);
-            box.setOnClickListener(v -> {
-                boolean show = body.getVisibility() == View.GONE;
-                body.setVisibility(show ? View.VISIBLE : View.GONE);
-                heading.setText((show ? "▾  " : "▸  ") + title);
-            });
+            if (!detail.isEmpty()) {
+                String key = "history/" + event.getLong("id") + "/" + i;
+                LinearLayout body = app.fold(box, key, "More details", false);
+                app.label(body, detail, 15, false).setTextIsSelectable(true);
+            }
         }
     }
 }

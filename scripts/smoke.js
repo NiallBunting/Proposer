@@ -861,7 +861,7 @@ try {
   reviewThought.resolve()
   await temporary.filter({ hasText: 'Proposer chat' }).waitFor()
   assert.match(
-    await chat.locator('.activity pre').filter({ hasText: 'notify.draw' }).first().textContent(),
+    await chat.locator('.availableTools li').filter({ hasText: 'notify.draw' }).first().textContent(),
     /notify_draw/
   )
   for (const selector of ['.systemPrompt', '.inputMessage']) {
@@ -871,8 +871,22 @@ try {
     await details.locator('summary').click()
   }
   assert.equal(await chat.locator('.systemPrompt pre').first().innerText(), lastEmailTurn()[0].content)
+  const tools = chat.locator('.activity').filter({ hasText: 'Available tools' }).first()
+  const messages = chat.locator('.messages')
+  const fits = () => messages.evaluate((el) => el.scrollWidth <= el.clientWidth)
+  assert.ok(await fits())
+  await tools.locator('summary').click()
+  const names = tools.locator('.availableTools li')
+  await names.first().waitFor()
+  assert.equal(await tools.locator('summary span').innerText(), String(await names.count()))
+  assert.ok(await fits())
+  await messages.evaluate((el) => (el.style.maxWidth = '480px'))
+  assert.ok(await fits())
+  await tools.locator('summary').click()
+  assert.ok(await fits())
+  await messages.evaluate((el) => el.style.removeProperty('max-width'))
   const intro = await chat.locator('.inputMessage pre').first().innerText()
-  assert.match(intro, /^A new email from /)
+  assert.match(intro, /^A new email with privacy-masked sender /)
   const sender = chat.locator('.inputMessage .modelSender').first()
   await sender.waitFor()
   assert.equal(intro.split('"')[1], await sender.textContent())
@@ -897,7 +911,7 @@ try {
   await page.screenshot({ scale: 'css', path: join(dir, 'timeline.png') })
   await click('View Proposer chat')
   await chat.locator('.chatWork > summary').first().click()
-  await chat.getByText('no_action_needed', { exact: true }).click()
+  await chat.locator('summary').getByText('no_action_needed', { exact: true }).click()
   await chat.locator('details[open] pre').filter({ hasText: 'Booking noted.' }).waitFor()
   await page.screenshot({ scale: 'css', path: join(dir, 'proposer.png') })
   await chat.getByLabel('Message', { exact: true }).fill('Save the cabin number to cabin.md')
@@ -1038,6 +1052,35 @@ try {
   await reviewDialog.getByRole('button', { name: 'Reject', exact: true }).click()
   await watchedRequest.waitFor({ state: 'hidden' })
   assert.equal(readFileSync(join(watched, 'invoice.txt'), 'utf8'), 'Updated synthetic invoice')
+  await nav('Chat')
+  const sidebarChats = page.locator('.threads button')
+  for (let i = 1; i <= 7; i++) {
+    await page.getByLabel('New chat', { exact: true }).press('Enter')
+    await sidebarChats.first().filter({ hasText: 'New chat' }).waitFor()
+    await composer.fill('Sidebar chat ' + i)
+    await click('Send')
+    await sidebarChats
+      .first()
+      .filter({ hasText: 'Sidebar chat ' + i })
+      .waitFor()
+  }
+  assert.equal(await sidebarChats.count(), 6)
+  const checkMenuScroll = async () => {
+    const overflow = await page
+      .locator('aside, .threadList, .threads')
+      .evaluateAll((nodes) => nodes.map((node) => getComputedStyle(node).overflowY))
+    assert.deepEqual(overflow, ['auto', 'visible', 'visible'])
+  }
+  await checkMenuScroll()
+  await click('Show more chats')
+  await checkMenuScroll()
+  await sidebarChats.filter({ hasText: 'Sidebar chat 1' }).click()
+  await click('Show fewer chats')
+  await sidebarChats.first().filter({ hasText: 'Sidebar chat 1' }).waitFor()
+  await composer.fill('Revisit')
+  await click('Send')
+  await sidebarChats.nth(6).waitFor({ state: 'detached' })
+  assert.match(await sidebarChats.first().innerText(), /Sidebar chat 1/)
   console.log('Desktop workflows passed')
 } finally {
   server.close()

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { browserAdapter, pageURL, publicAddress } from '../src/browser.js'
+import { browserAdapter, pageURL, publicAddress, searchPage, searchOrigin } from '../src/browser.js'
 import { validateOutput } from '../src/connectors.js'
 
 const c = {
@@ -73,9 +73,12 @@ test('provider keys never accompany page requests or cross search providers', as
   assert.doesNotMatch(JSON.stringify(sent.slice(0, 3)), /CANARY/)
   assert.equal(sent[0].url.searchParams.get('q'), 'a & b')
   assert.equal(sent[2].url.pathname, '/v1/search/public')
+  assert.equal(sent[2].options.headers['x-keenable-title'], 'Proposer')
+  for (const index of [0, 1, 3]) assert.equal(sent[index].options.headers?.['x-keenable-title'], undefined)
   assert.equal(sent[3].options.headers['x-subscription-token'], 'CANARY')
   await adapter.call({ ...c, provider: 'keenable' }, 'OTHER', { tool: 'browser.keenable', query: 'test' })
   assert.equal(sent[4].options.headers['x-api-key'], 'OTHER')
+  assert.equal(sent[4].options.headers['x-keenable-title'], undefined)
   assert.equal(sent[4].url.pathname, '/v1/search')
 })
 
@@ -96,4 +99,47 @@ test('plugin registrations cannot shadow built-ins or escape their namespace', (
   assert.equal(hasTrigger(c), true)
   assert.equal(settings({}, []).browserWatchTimeout, 20)
   assert.throws(() => settings({ browserWatchTimeout: 1000 }, []))
+})
+
+import { timeline } from '../src/timeline.js'
+
+test('temporary browser restricts forms and redirects and strips private headers', async () => {
+  for (const url of [
+    'https://duckduckgo.com.example.org/',
+    'https://user@duckduckgo.com/',
+    'blob:https://duckduckgo.com/test',
+    'http://duckduckgo.com/',
+    'https://duckduckgo.com:9000/',
+    'file:///tmp/example'
+  ])
+    assert.equal(searchOrigin(url), false)
+  const request = new Request('https://html.duckduckgo.com/html/', {
+    headers: { authorization: 'CANARY', cookie: 'CANARY' }
+  })
+  const page = await searchPage(request, async (_, options) => {
+    assert.equal(options.headers, undefined)
+    assert.equal(options.redirect, 'manual')
+    return new Response('test', { status: 202, headers: { 'set-cookie': 'CANARY' } })
+  })
+  assert.equal(page.status, 202)
+  assert.equal(page.headers.has('set-cookie'), false)
+  assert.match(page.headers.get('content-security-policy'), /default-src 'none'/)
+  await assert.rejects(searchPage(request, async () => Response.redirect('https://example.org/')))
+  await assert.rejects(searchPage(new Request(request.url, { method: 'POST', body: 'text' }), assert.fail))
+})
+
+test('legacy HTTP search failures show a single reason without changing the journal or delivery labels', () => {
+  const steps = [
+    { selected: { tool: 'browser.duckduckgo' }, gate: 'proposal' },
+    { error: 'HTTP 202' },
+    { state: 'uncertain' }
+  ]
+  const labels = () => timeline({ steps }).map((row) => row.label)
+  assert.deepEqual(
+    labels().filter((label) => /HTTP|uncertain/.test(label)),
+    ['Search failed — HTTP 202']
+  )
+  assert.equal(steps.at(-1).state, 'uncertain')
+  steps[0].selected.tool = 'email.send'
+  assert.equal(labels().at(-1), 'uncertain')
 })

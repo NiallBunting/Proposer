@@ -1,4 +1,7 @@
-import { available, pluginTools, plugins, hasTrigger } from './plugins.js'
+import { watchedFailure } from './tool-feedback.js'
+import { available, pluginTools, plugins, hasTrigger, searchTools } from './plugins.js'
+import { editableCapture, watchedBinding, prepareWatchedEdit, applyWatchedEdit } from './watched-edit.js'
+import { recentDecisions } from './outcomes.js'
 import { inputSearch } from './input-search.js'
 import { recordFailure } from './review-failure.js'
 import { activeModels } from './models.js'
@@ -12,15 +15,24 @@ import {
   canRepeatChat,
   canRetryChat
 } from './assistant.js'
-import { fileContext, fileChange, capture } from './file-input.js'
+import { fileContext, fileChange, capture, revision } from './file-input.js'
 import { calendarFacts, inputNote, isUpcoming } from './input-facts.js'
 import { workerRuns, fileIdentity, taskJobs, bindFile } from './jobs.js'
 import { runAgents, textLimit } from './agents.js'
-import { dream, dreamTrigger, dreamLimits, dreamerRules, jobs, reviewEvidence, recordDream } from './dream.js'
+import {
+  dream,
+  dreamTrigger,
+  taskReview,
+  dreamLimits,
+  dreamerRules,
+  jobs,
+  reviewEvidence,
+  recordDream
+} from './dream.js'
 import { keyContext } from './workspace.js'
 import { randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
-import { realpathSync, readFileSync, writeFileSync, existsSync, renameSync, watch as fsWatch } from 'node:fs'
+import { lstatSync, realpathSync, readFileSync, writeFileSync, existsSync, renameSync, watch as fsWatch } from 'node:fs'
 import {
   fields,
   outputs,
@@ -163,6 +175,7 @@ export class Live {
     this.home = home
     this.vault = new Vault(app.files.root, codec)
     this.b = app.bus
+    app.onFileWrite = (write) => this.recordFileWrite(write)
     this.api = { poll, deliver, complete, jevChoice, jevBatch, proposerTurn, mailboxIdle, ...adapters }
     // Runtime transport settings must never alter connection identities or interview bindings.
     for (const name of ['poll', 'complete', 'jevChoice', 'jevBatch', 'proposerTurn']) {
@@ -186,7 +199,9 @@ export class Live {
       CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, target TEXT, cursor TEXT, checked INTEGER, status TEXT);
       CREATE TABLE IF NOT EXISTS waiting_files(source TEXT,key TEXT,event INTEGER UNIQUE,PRIMARY KEY(source,key));
       CREATE TABLE IF NOT EXISTS source_waits(source TEXT PRIMARY KEY, deadline INTEGER, fingerprint TEXT, note TEXT);
-      UPDATE operations SET state='uncertain' WHERE state='dispatching';`)
+      UPDATE operations SET state=CASE WHEN actor='external' AND json_extract(plan,'$.call.tool')
+        IN ('browser.read','browser.duckduckgo','browser.brave','browser.keenable') THEN 'failed'
+        ELSE 'uncertain' END WHERE state='dispatching';`)
   }
   list() {
     return this.app.files.connections()
@@ -452,6 +467,14 @@ export class Live {
         settings
       )
       if (signature(this.find(id)) !== signature(c)) throw Error('Settings changed')
+      // A workspace edit or overlapping watcher can advance this cursor
+      // while poll is awaiting its result. Discard the stale scan.
+      if (
+        c.type === 'watcher' &&
+        this.b.one('SELECT cursor FROM sources WHERE id=?', id)?.cursor !== old?.cursor
+      ) {
+        return Promise.resolve().then(() => this.sync(id, action))
+      }
       if (test) {
         status = 'Connected'
         if (c.enabled && !cursor && response.cursor) {
@@ -502,7 +525,16 @@ export class Live {
     } finally {
       this.busy.delete(id)
     }
-    this.store(id, target, cursor, status)
+    // Draining the queue can itself execute a file write.
+    if (c.type === 'watcher' && cursor)
+      this.b.run(
+        'UPDATE sources SET checked=?,status=? WHERE id=? AND target=?',
+        Date.now(),
+        status,
+        id,
+        target
+      )
+    else this.store(id, target, cursor, status)
     return status
   }
 
@@ -617,6 +649,45 @@ export class Live {
         : 0
       this.b.log(wait.event, { state: 'waited', secs })
       this.b.run('DELETE FROM waiting_files WHERE event=?', wait.event)
+    }
+  }
+  // Inside the execution transaction, advance only the written file. The
+  // quiet period creates events before commitFiles can compare text.
+  recordFileWrite({ target, content }) {
+    let file, stat
+    try {
+      file = realpathSync(target)
+      stat = lstatSync(file, { bigint: true })
+    } catch {
+      return
+    }
+    if (!stat.isFile()) return
+    for (const c of this.list()) {
+      if (c.type !== 'watcher') continue
+      const source = this.b.one(
+        'SELECT cursor FROM sources WHERE id=? AND target=?',
+        c.id,
+        digest(identity(c))
+      )
+      const cursor = source && JSON.parse(source.cursor)
+      if (!cursor) continue
+      let rel
+      try {
+        const { path, folder } = watchPath(c, this.home)
+        if (folder ? !file.startsWith(path + '/') : path !== file) continue
+        rel = folder ? file.slice(path.length + 1) : basename(file)
+      } catch {
+        continue // An unrelated watcher may be offline.
+      }
+      const parts = rel.split('/')
+      if (parts.length > 5 || parts.slice(0, -1).some((part) => part.startsWith('.'))) continue
+      const snapshot = capture(file, rel, stat)
+      // A different writer may already have replaced our output.
+      if (snapshot.content !== content) continue
+      const key = digest(rel)
+      cursor[key] = { rev: revision(stat) }
+      this.b.run('UPDATE sources SET cursor=? WHERE id=?', JSON.stringify(cursor), c.id)
+      this.b.run('INSERT OR REPLACE INTO file_baseline VALUES(?,?,?)', c.id, key, JSON.stringify(snapshot))
     }
   }
   commitFiles(c, updates = [], publish) {
@@ -835,6 +906,28 @@ export class Live {
             const projects = source?.project ? [source.project] : this.app.files.projects().concat('@memory')
             if (dreaming && options.dreamChats) evidence = reviewEvidence(this.app, input.id, models)
             const markdown = { ...keyContext(this.app.files) }
+            // Resolve by the connection-scoped identity even when real names are visible.
+            // A preference note is workspace evidence, never a grant to read the source.
+            if (
+              fileId &&
+              projects.includes('@memory') &&
+              options.workspaceTools &&
+              options.workspaceRead === 'allow'
+            ) {
+              const hash = fileIdentity(this.b, source.id, raw.key)
+              const notes = this.app.files
+                .inventory('@memory')
+                .filter(
+                  ({ file, editable }) =>
+                    editable && file.startsWith('filetool/') && file.endsWith('/' + hash + '.md')
+                )
+              if (notes.length === 1) {
+                const note = notes[0].file
+                markdown['Matching file memory · @memory/' + note] = this.app.files
+                  .read(note, '@memory')
+                  .slice(0, 4000)
+              }
+            }
             const previousActivity = worker
               ? workerRuns(this.b, input, 6)
                   .flatMap((run) => this.priorActivity(run.id, event.id, models))
@@ -866,7 +959,10 @@ export class Live {
                 if (body) markdown[project + '/' + file] = body
               }
             }
-            const connections = capabilities(this.app).filter(
+            const connections = capabilities(
+              this.app,
+              fileId && editableCapture(raw) ? source.id : undefined
+            ).filter(
               (c) => !this.find(c.connection)?.project || projects.includes(this.find(c.connection).project)
             )
             const extras = options.workspaceTools ? extraNames(grants) : []
@@ -898,6 +994,8 @@ export class Live {
                 bash: !options.sandbox || process.platform === 'darwin',
                 context: {
                   ...(fileId && { fileInputId: input.id }),
+                  ...(!worker && source && { recentDecisions: recentDecisions(this.b, input, source.id) }),
+                  ...(dreaming && meta.name === 'anticipation' && { openTasks: taskReview(this.app.files) }),
                   ...(meta.changedInputId && { changedInputId: meta.changedInputId }),
                   ...(worker
                     ? {
@@ -952,7 +1050,7 @@ export class Live {
                 validateOutput: (connectionId, call) => {
                   const c = this.find(connectionId)
                   if (!c) throw Error('Output disabled')
-                  validateOutput(c, call)
+                  this.checkOutput(c, call, boundEvent, true)
                 },
                 // Batch validation and staging share one policy decision.
                 effectivePolicy: (proposal) =>
@@ -1394,7 +1492,13 @@ export class Live {
   followUp({ op, state }) {
     if (!op) return null
     if (state === 'queued') return this.evaluate()
-    if (state === 'executed') return this.continueChat(op.event)
+    if (state === 'executed') {
+      if (op.actor === 'external' && JSON.parse(op.plan).fallbackOf) {
+        const { parent } = this.b.one('SELECT parent FROM events WHERE id=?', op.event)
+        return this.continueChat(parent)
+      }
+      return this.continueChat(op.event)
+    }
     return null
   }
 
@@ -1526,7 +1630,7 @@ export class Live {
     if (entry.result === 'executed')
       entry.resultInput = this.b.one(
         `SELECT json_extract(detail,'$.resultInput') AS id FROM trace JOIN operations USING(event)
-         WHERE token=? AND json_extract(detail,'$.resultInput') IS NOT NULL ORDER BY trace.rowid LIMIT 1`,
+         WHERE token=? AND json_extract(detail,'$.resultFor')=operations.event ORDER BY trace.rowid LIMIT 1`,
         entry.token
       )?.id
   }
@@ -1541,17 +1645,43 @@ export class Live {
   outputPolicy(connectionId, call) {
     const c = this.find(connectionId)
     if (!c || !outputs[c.type].includes(call.tool) || !c.enabled || !available(c, call.tool)) return 'off'
+    if (call.tool === 'files.edit') return c[call.tool] === 'off' ? 'off' : 'ask'
     return c[call.tool] || 'ask'
   }
 
-  stageOutput(id, call, chatEvent, proposer) {
+  checkOutput(c, call, chatEvent, proposer) {
+    validateOutput(c, call)
+    if (call.tool === 'files.edit' && (!proposer || !chatEvent))
+      throw Error('Edit requires a watched file review.')
+    if (c.type !== 'watcher') return
+    if (call.tool === 'files.edit') {
+      try {
+        const watched = watchedBinding(this.b, chatEvent, c)
+        prepareWatchedEdit(this.b, chatEvent, c, this.home, { watched, call })
+        return watched
+      } catch (error) {
+        // The correction loop logs this same host-written rule for the owner.
+        throw Error(watchedFailure(error).error)
+      }
+    }
+    let available
+    try {
+      const { path, folder } = watchPath(c, this.home)
+      available = folder && !lstatSync(join(path, call.name), { throwIfNoEntry: false })
+    } catch {
+      // Never forward filesystem exceptions or private paths to the model.
+    }
+    if (!available) throw Error('Use a watched folder and a new name that does not already exist.')
+  }
+
+  stageOutput(id, call, chatEvent, proposer, fallbackOf) {
     const c = this.find(id)
     if (!c || !outputs[c.type].includes(call.tool) || !c.enabled) throw Error('Output disabled')
     if (this.busy.has(id)) throw Error('Connection busy. Try again shortly.')
     // Every privileged role obeys the same per-connection mode.
     const policy = this.outputPolicy(id, call)
     if (policy === 'off') throw Error('Output is off for this connection')
-    validateOutput(c, call)
+    const watched = this.checkOutput(c, call, chatEvent, proposer)
     const origin = proposer ? JSON.parse(chatEvent.metadata) : null
     const e =
       chatEvent || this.b.publish('output.requested', randomUUID(), { connection: c.name, tool: call.tool })
@@ -1563,6 +1693,8 @@ export class Live {
     this.b.run("UPDATE events SET state='done' WHERE id=?", e.id)
     const plan = JSON.stringify({
       external: true,
+      watched,
+      fallbackOf,
       policy,
       ...(proposer
         ? {
@@ -1584,6 +1716,77 @@ export class Live {
     this.b.log(e.id, { selected: call, gate: 'proposal', policy, destination: location(c) })
     return { token, policy }
   }
+  // Owner-only recovery. A renderer can name an operation, never supply a URL or page text.
+  failedSearch(token) {
+    const row = this.b.one(
+      `SELECT event, plan FROM operations WHERE token=? AND approved=1
+      AND actor='external' AND state IN ('failed','uncertain')`,
+      token
+    )
+    if (!row || digest(row.plan) !== token) throw Error('Search no longer available.')
+    const plan = JSON.parse(row.plan)
+    const c = this.find(plan.connection)
+    if (
+      plan.call.tool !== 'browser.duckduckgo' ||
+      this.outputPolicy(plan.connection, plan.call) === 'off' ||
+      signature(c) !== plan.binding ||
+      plan.event !== row.event
+    )
+      throw Error('Browser settings changed. Request a new search.')
+    validateOutput(c, plan.call)
+    return { c, query: plan.call.query, event: row.event }
+  }
+
+  saveSearchPage(token, body) {
+    const { c, event } = this.failedSearch(token)
+    if (typeof body !== 'string' || !body.trim() || body.length > 65536) throw Error('Invalid page text.')
+    return this.b.transaction(() => {
+      const id = this.app.ingest(c, { body, change: 'result' }, false)
+      this.b.run("UPDATE events SET state='done' WHERE id=?", id)
+      this.b.log(event, {
+        actor: 'owner',
+        tool: 'browser.duckduckgo',
+        resultInput: id,
+        outcome: 'Browser text saved as input #' + id
+      })
+      return id
+    })
+  }
+
+  // Only the host can attach a fallback. Keep the original operation and its decision intact.
+  async searchFallback(plan, event) {
+    const c = this.find(plan.connection)
+    if (!c || signature(c) !== plan.binding || plan.fallbackOf) return 'failed'
+    if (plan.source && !this.app.inScope({ ...plan.source, call: { project: plan.project } }, 'proposer'))
+      return 'failed'
+    // An Allow call in a batch cannot introduce an unplanned approval.
+    const modes = plan.policy === 'ask' ? ['allow', 'ask'] : ['allow']
+    const tool = modes.flatMap((mode) =>
+      searchTools.filter((tool) => tool !== plan.call.tool && this.outputPolicy(c.id, { tool }) === mode)
+    )[0]
+    if (!tool) return 'failed'
+    const b = this.b
+    const parent = b.one(
+      'SELECT * FROM events WHERE id=?',
+      event.topic === 'proposal.requested' ? event.parent : plan.event
+    )
+    if (!parent || parent.hops >= 4 || (this.app.approvalBlocked(parent) && c[tool] !== 'allow'))
+      return 'failed'
+    const entry = b.transaction(() => {
+      const target = b.publish('proposal.requested', randomUUID(), JSON.parse(parent.metadata), parent)
+      const call = { tool, query: plan.call.query }
+      const staged = this.stageOutput(c.id, call, target, !!plan.source, plan.event)
+      b.log(parent.id, {
+        child: target.id,
+        tool,
+        outcome: 'Fallback · ' + pluginTools[tool].label,
+        policy: staged.policy
+      })
+      return staged
+    })
+    return entry.policy === 'ask' ? 'pending' : this.review(entry.token, true)
+  }
+
   async review(token, approve) {
     this.b.expireApprovals()
     const b = this.b
@@ -1591,23 +1794,26 @@ export class Live {
     if (!op || typeof approve !== 'boolean' || digest(op.plan) !== token) throw Error('Invalid approval')
     const plan = JSON.parse(op.plan),
       c = this.find(plan.connection)
-    const finish = (state, body) =>
+    const finish = (state, body, failure) =>
       b.transaction(() => {
         b.run('UPDATE operations SET state=? WHERE token=?', state, token)
+        if (state === 'executed' && c.type === 'watcher' && body?.target) this.recordFileWrite(body)
         if (state === 'executed' && pluginTools[plan.call.tool]?.result === 'input') {
           if (typeof body !== 'string' || body.length > 65536) throw Error('Invalid plugin result')
           // Results belong to the caller. Only independent triggers start a new review.
           const inputId = this.app.ingest(c, { body, change: 'result' }, false)
           b.run("UPDATE events SET state='done' WHERE id=?", inputId)
           const result = {
+            resultFor: plan.fallbackOf || op.event,
             resultInput: inputId,
             outcome: 'Result saved as input #' + inputId,
             tool: plan.call.tool
           }
           b.log(op.event, result)
           if (event.topic === 'proposal.requested') b.log(event.parent, result)
+          if (plan.fallbackOf && plan.fallbackOf !== event.parent) b.log(plan.fallbackOf, result)
         }
-        b.log(op.event, { state, token })
+        b.log(op.event, { state, token, ...failure })
         return state
       })
     if (!approve) return finish('rejected')
@@ -1631,17 +1837,35 @@ export class Live {
     try {
       b.log(op.event, {
         gate: 'execution',
-        actor: c[plan.call.tool] === 'ask' ? 'owner' : 'policy',
+        actor: plan.policy === 'ask' ? 'owner' : 'policy',
         state: 'dispatching'
       })
       validateOutput(c, plan.call)
+      if (plan.call.tool === 'files.edit') {
+        let write
+        try {
+          write = applyWatchedEdit(b, { ...event, id: op.event }, c, this.home, plan)
+        } catch (error) {
+          return finish('failed', undefined, watchedFailure(error))
+        }
+        return finish('executed', write)
+      }
       const result = await this.api.deliver(c, this.vault.read(c), this.home, plan.call, plan.uid)
       return finish('executed', result)
     } catch (error) {
-      b.log(op.event, { error: cleanError(error) })
-      return finish(c.type === 'watcher' ? 'failed' : 'uncertain')
+      const reason = cleanError(error)
+      if (c.type === 'browser') {
+        const search = searchTools.includes(plan.call.tool)
+        const outcome = (search ? 'Search failed' : 'Page read failed') + ' — ' + reason
+        finish('failed', undefined, { error: reason, outcome })
+        if (!search || plan.fallbackOf) return 'failed'
+      } else {
+        b.log(op.event, { error: reason })
+        return finish(c.type === 'watcher' ? 'failed' : 'uncertain')
+      }
     } finally {
       this.busy.delete(c.id)
     }
+    return this.searchFallback(plan, event)
   }
 }

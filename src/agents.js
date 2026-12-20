@@ -1,4 +1,4 @@
-import { ToolFeedback, unavailableTool, invalidReason, planningFeedback } from './tool-feedback.js'
+import { lastEditFailure, ToolFeedback, unavailableTool, invalidReason, planningFeedback } from './tool-feedback.js'
 import { rememberDetail } from './chat-work.js'
 import { internal } from './tool-names.js'
 import { randomUUID } from 'node:crypto'
@@ -676,7 +676,7 @@ export async function runAgents({
       if (!offered.some((t) => t.function.name === name)) return reject(unavailableTool(name, state))
       // Reader calls carry their own detailed checks, including the reason, so
       // their specific guidance reaches the model instead of this pre-check.
-      if (!Object.hasOwn(readerTools, name) && !bounded(reason, 500)) return reject(invalidReason)
+      if (!Object.hasOwn(readerTools, name) && !bounded(reason, 500)) return reject(name + ': ' + invalidReason)
       if (name === 'search_inputs') {
         if (!searchRequestValid(args))
           return reject('Supply a search query up to 180 characters and a reason.')
@@ -904,6 +904,7 @@ export async function runAgents({
     }
     // One owner decision per input: the model may keep gathering evidence meanwhile.
     const approvalPending = pendingApprovals()
+    const editFailure = fileId && originalId && lastEditFailure(bus, originalId)
     // Unshared senders appear as a stable HMAC pseudonym (username@domain codes) when
     // pseudonyms are enabled, so the model can correlate them without learning the address.
     const sender =
@@ -926,6 +927,7 @@ export async function runAgents({
       ...(takenActions.length && { takenActions }),
       ...(priorProposals.length && { priorProposals }),
       ...(approvalPending.length && { approvalPending }),
+      ...(editFailure && { editFailure }),
       ...(ownerNotice && { ownerNotice }),
       ...(readerValidationError && { readerValidationError }),
       workspaceResults,
@@ -1025,8 +1027,10 @@ export async function runAgents({
         bus.onThinking?.(keyForDetail, first)
       }
       try {
+        if (chatTurn) (bus.pendingChatRequests ??= new Set()).add(id)
         return await api.proposerTurn(chat, key, turnSystem, state, tools, stats, conversation)
       } finally {
+        if (chatTurn) bus.pendingChatRequests.delete(id)
         bus.steerable?.delete(id)
         bus.streamingDetails.delete(keyForDetail)
         bus.onStep?.()
@@ -1113,7 +1117,7 @@ export async function runAgents({
     // including the reason, inside readerPrep.
     const offered = tools.some((t) => t.function.name === name)
     if (!offered || (!Object.hasOwn(readerTools, name) && !bounded(reason, 500))) {
-      if (!correct(offered ? invalidReason : unavailableTool(name, state)))
+      if (!correct(offered ? name + ': ' + invalidReason : unavailableTool(name, state)))
         throw Error('Invalid proposer call')
       continue
     }
@@ -1357,7 +1361,10 @@ function readerPrep({ name, args, text, fields, jev, search }) {
       source = match.text
       sourceFields = match.fields
     } catch {
-      throw new ReaderBatchError(name + ': inputId must be an earlier search_inputs result ID.')
+      throw new ReaderBatchError(
+        name + ': inputId must be an earlier search_inputs result ID.' +
+          (text === undefined ? ' Search first.' : ' Omit inputId for the current input.')
+      )
     }
   }
   if (source === undefined)
@@ -1373,7 +1380,7 @@ function readerPrep({ name, args, text, fields, jev, search }) {
   } else if (name === 'disclosure') {
     if (!only(args, 'reason', 'inputId'))
       problems.push(
-        "disclosure takes only 'reason' and an optional search 'inputId'; use ask for every question."
+        "disclosure takes 'reason' and an optional search 'inputId'. Remove any other fields."
       )
     // Share only the selected reader snapshot, never the entire quarantine record.
     const full =

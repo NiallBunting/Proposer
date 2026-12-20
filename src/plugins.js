@@ -10,6 +10,8 @@ const search = (provider) => ({
   result: 'input'
 })
 
+export const searchTools = ['browser.keenable', 'browser.brave', 'browser.duckduckgo']
+
 const calendar = {
   name: 'Calendar',
   trigger: { label: 'Calendar change', interval: 60 },
@@ -69,7 +71,7 @@ const browser = {
     provider: { label: 'Search key for', choices: { brave: 'Brave', keenable: 'Keenable' } }
   },
   credential: 'Search API key (optional)',
-  help: 'Page rules include subdomains. Blocked domains take priority. Search queries go to the selected service independently of page rules. DuckDuckGo and public Keenable need no key. Brave requires a key. Use a second connection for another key.',
+  help: 'Page rules include subdomains. Blocked domains take priority. Search queries go to the selected service independently of page rules. DuckDuckGo and public Keenable need no key. Brave requires a key. After a failed search, another allowed provider on this connection may receive the same query. Ask requires fresh approval. Use a second connection for another key.',
   tools: {
     'browser.read': {
       label: 'Read page',

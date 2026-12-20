@@ -13,6 +13,15 @@ Pine can return external text to a tainted session. Proposer stores it in
 quarantine and gives the caller an input number. This keeps the reader boundary
 and avoids recursively starting reviews for an agent’s own searches.
 
+For [search recovery](docs/references/browser.md), the host records each
+provider as a separate operation. A fallback has a new token and cannot cascade.
+The temporary DuckDuckGo window adapts the isolated renderer in Pine’s
+`desktop/electron/browser-host.ts`. Proposer omits the debugger bridge and
+Playwright server. Only the desktop owner can reopen the recorded query, see
+captures or import visible text. An in-memory partition and a restricted HTTPS
+handler keep browser credentials and arbitrary destinations out of the session.
+Supporting only HTML forms limits compatibility with scripted challenges.
+
 ## Workspace changes
 
 The [workspace permissions](docs/references/approvals.md#workspace-tools) separate
@@ -322,6 +331,13 @@ history or survive a restart. Only phones with approval access receive arguments
 and temporary detail because either can contain private proposed changes.
 Raw prompts, approval tokens and owner IPC stay on the Mac.
 
+Both input views use [the timeline](src/timeline.js) to group rounds and decisions.
+The Mac projects only selected fields for phone history because full desktop rows
+can include commands, private answers and diagnostic data. A separate per-peer
+grant allows a one-time read per request of a retained source capture. The host
+selects display fields by event topic and never reopens watched paths. Android
+renders plain text in a dialog outside the refresh and navigation cache.
+
 The encrypted device record grants approval access separately per peer, defaulting
 to none. Changing a grant restarts the listener. A trusted phone can request one
 preview including the held text or tool arguments. A digest of the specific request
@@ -369,3 +385,20 @@ This limits interaction to local view switching but avoids a second browser,
 network permissions or executing model code on Android. Verification runs in the
 synchronous operation transaction, so a timeout can stall dispatch for up to two
 seconds. See [widget limits](docs/dev/invariants.md#overview-widgets).
+
+### Watched edits and progress feedback
+
+The watcher owns edits to a captured external document. Binding a patch to its
+triggering input lets the owner keep Sandbox enabled. The model never chooses a
+destination path. Checking a patch before approval saves the owner from reviewing
+an impossible edit. This lets Proposer infer whether a guessed excerpt occurs
+zero, one or multiple times. We accept that disclosure for this tool and keep
+source text and filesystem exceptions out of the feedback to prevent injection.
+Keep the original under the input retention policy to avoid
+copying private file contents into ordinary workspace history. See
+[file snapshots](docs/dev/input-flow.md#file-snapshots).
+
+The existing Anticipation run can investigate one open task within its normal
+budget. Prior decisions are scoped counts, so a declined proposal can influence
+planning without replaying private arguments or training a permission rule.
+Use the [outcome report](docs/dev/testing.md) alongside individual reviews.

@@ -229,6 +229,7 @@ test('an allowed output executes beside one approval-requiring proposal', async 
       ]
     }
   })
+  mkdirSync(s.watch.path)
   connId = s.add({ ...s.watch, 'files.create': 'allow' })
   const id = s.receive('ev1', 'Flight confirmed.')
   await s.live.evaluate()
@@ -318,11 +319,38 @@ test('dependent references to unreturned input IDs are rejected', async (t) => {
   })
   const id = s.receive('ev1', 'Flight to paris confirmed.')
   await s.live.evaluate()
-  assert.match(guidanceOf(turns[1]), /earlier search_inputs result/)
+  assert.match(guidanceOf(turns[1]), /earlier search_inputs result.*Omit inputId/)
   // The dependent call belongs in a later turn: the search ran alone.
   assert.equal(turns[2].inputSearch.length, 1)
   assert.equal(s.stateOf(id), 'no_action_needed')
 })
+
+for (const name of ['ask', 'disclosure']) {
+  test(name + ' can request approval directly on the first reader round', async (t) => {
+    const turns = []
+    const list = 'Milk\nEggs\nTea\nBread\nRice\nBeans\nApples'
+    const question = 'Please list the current contents of the list exactly as written (all 7 lines).'
+    const s = setup(t, {
+      complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : list),
+      proposerTurn: async (c, k, system, state, tools) => {
+        turns.push({ state, names: tools.map((tool) => tool.function.name) })
+        if (turns.length === 1) return task('Review', '')
+        if (turns.length > 2) return finish()
+        return { name, args: name === 'ask' ? { question } : { reason: 'Review the complete message.' } }
+      }
+    })
+    const id = s.receive('ev1', 'Private introduction\n' + list)
+    await s.live.evaluate()
+    assert.match(guidanceOf(turns[1].state), /^create_task: Supply reason/)
+    for (const tool of ['ask', 'disclosure']) assert.ok(turns[1].names.includes(tool))
+    assert.equal(s.stateOf(id), 'disclosure')
+    const [request] = s.desk.dispatch('trace', { id }).disclosures
+    assert.equal(request.round, 1)
+    if (name === 'ask') assert.equal(request.excerpt, list)
+    else assert.match(request.excerpt, /Private introduction/)
+    assert.doesNotMatch(JSON.stringify(turns), /Private introduction|Apples/)
+  })
+}
 
 // ---------------------------------------------------------- invalid batches
 

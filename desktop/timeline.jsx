@@ -1,3 +1,4 @@
+import { DisclosurePreview } from './disclosure.jsx'
 import React from 'react'
 import {
   RotateCcw,
@@ -117,7 +118,7 @@ export function Disclosure({ item, decide }) {
         {item.inputId && 'Input #' + item.inputId + ' · '}
         {item.prompt}
       </strong>
-      <pre>{item.excerpt}</pre>
+      <DisclosurePreview item={item} />
       <p>
         Share this unverified {kind} with {item.destination} for this input? Any task still follows its own
         policy.
@@ -256,6 +257,7 @@ export default function Timeline({ app, trace, retry, decide, deadline }) {
   return (
     <section className="inputTimeline">
       <h3>Processing history</h3>
+      <ReviewStatus trace={trace} />
       <p>Reader answers are unverified. Policy checks their format and controls what can be shared.</p>
       {rows.map(
         (
@@ -363,10 +365,14 @@ export function Transcript({ app, name, trace, retry, fileKey }) {
                 <summary>
                   <Zap />
                   <strong>Available tools</strong>
-                  <span>{data.tools.map(toolLabel).join(' · ')}</span>
+                  <span>{data.tools.length}</span>
                   <ChevronRight />
                 </summary>
-                <pre>{data.tools.map(toolLabel).join('\n')}</pre>
+                <ul className="availableTools">
+                  {data.tools.map((tool, index) => (
+                    <li key={index}>{toolLabel(tool)}</li>
+                  ))}
+                </ul>
               </details>
             </React.Fragment>
           )

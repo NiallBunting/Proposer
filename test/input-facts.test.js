@@ -154,7 +154,7 @@ test('each input tool composes its own checked sentence', () => {
 test('the input intro ends with the tool sentence, unchanged without one', () => {
   assert.equal(
     inputIntro('email', '2026-12-17 09:00:00 UTC', 'invoice'),
-    'A new email from "hidden@hidden" arrived at 2026-12-17 09:00:00 UTC. The reader gave this one-word hint: "invoice".'
+    'A new email with privacy-masked sender "hidden@hidden" arrived at 2026-12-17 09:00:00 UTC. The reader gave this one-word hint: "invoice".'
   )
   assert.equal(
     inputIntro('calendar change', '2026-12-17 09:00:00 UTC', 'meeting', undefined, undefined, 'The event starts at "2026-12-17T09:00:00Z".'),

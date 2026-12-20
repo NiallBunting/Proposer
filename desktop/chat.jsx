@@ -1,3 +1,4 @@
+import { CallFields } from './approval.jsx'
 import { toolIcons } from './tool-icons.js'
 import { activeModels } from '../src/models.js'
 import React, { useEffect, useState, useRef, useMemo, useSyncExternalStore } from 'react'
@@ -103,18 +104,29 @@ export function Decision({ op, app }) {
     })
     set(false)
   }
+  const watched = op.call.tool === 'files.edit'
   return (
     <section className="decision">
       <h2>
         <ShieldCheck />
-        {op.call.tool}
+        {watched ? `Edit original watched file · Input #${op.input}` : op.call.tool}
       </h2>
-      <p>{op.destination || app.name(op.call.project) + ' / ' + op.file}</p>
-      <pre>
-        {op.external || op.inspection || op.call.tool.startsWith('notify.')
-          ? JSON.stringify(op.call, null, 2)
-          : op.after}
-      </pre>
+      {watched ? (
+        <>
+          <p>Watcher · {op.destination}</p>
+          {op.reason && <p>{op.reason}</p>}
+          <CallFields call={op.call} />
+        </>
+      ) : (
+        <>
+          <p>{op.destination || app.name(op.call.project) + ' / ' + op.file}</p>
+          <pre>
+            {op.external || op.inspection || op.call.tool.startsWith('notify.')
+              ? JSON.stringify(op.call, null, 2)
+              : op.after}
+          </pre>
+        </>
+      )}
       <footer>
         <button onClick={() => app.open({ type: 'review', op })}>
           Details <ArrowUpRight />
@@ -157,18 +169,36 @@ export function selectedChat({ threads, storage, project, events }) {
   )
 }
 
+const recentChatLimit = 6
+
 export function ChatNav({ app, Icon, opening, create }) {
   const { page, go, threads, pending, events } = app
   const active = page === 'Chat'
   const current = active && selectedChat(app)
   const thread = current?.id
-  const chats = threads.filter((t) => !t.archived)
-  if (current?.source) chats.unshift(current)
+  const [expanded, setExpanded] = useState(false)
   const menu = useRef(null)
-  const list = useRef(null)
   useEffect(() => {
-    if (current?.source && list.current) list.current.scrollTop = 0
-  }, [thread])
+    if (!active) setExpanded(false)
+  }, [active])
+  const { chats, latest } = useMemo(() => {
+    const latest = new Map()
+    for (const event of events) {
+      if (event.topic !== 'chat.received') continue
+      const id = event.metadata.thread || 'main'
+      latest.set(id, Math.max(event.id, latest.get(id) || 0))
+    }
+    const chats = threads
+      .filter((t) => !t.archived)
+      .sort((a, b) => (latest.get(b.id) || 0) - (latest.get(a.id) || 0))
+    return { chats, latest }
+  }, [threads, events])
+  const visible = expanded ? [...chats] : chats.slice(0, recentChatLimit)
+  if (current && !current.archived && (!latest.has(thread) || !visible.includes(current))) {
+    const index = visible.indexOf(current)
+    if (index !== -1) visible.splice(index, 1)
+    visible.unshift(current)
+  }
   const change = (id) => {
     sessionStorage.setItem(app.storage, id)
     go('Chat', id)
@@ -200,8 +230,8 @@ export function ChatNav({ app, Icon, opening, create }) {
       </div>
       {active && chats.length > 0 && (
         <div className="threadList">
-          <div className="threads" ref={list}>
-            {chats.map((t) => {
+          <div className="threads">
+            {visible.map((t) => {
               const count = pending.filter((p) =>
                 events.some(
                   (e) =>
@@ -221,6 +251,12 @@ export function ChatNav({ app, Icon, opening, create }) {
               )
             })}
           </div>
+          {chats.length > recentChatLimit && (
+            <button className="moreChats" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              <ChevronRight />
+              {expanded ? 'Show fewer chats' : 'Show more chats'}
+            </button>
+          )}
         </div>
       )}
     </>

@@ -10,7 +10,7 @@ import { chatSystem } from './prompts.js'
 import { extraNames, inspectWorkspace } from './workspace-tools.js'
 import { digest, decide, proposalError } from './policy.js'
 import { keyContext } from './workspace.js'
-import { outputs, validateOutput } from './connectors.js'
+import { outputs } from './connectors.js'
 
 export const localCommand =
   /^(?:(?:tasks|projects|tools|approvals)\??$|(?:task|done|note|remember|watch(?=\s+(?:input\s*#?|#)\d+\s)|schedule(?=\s+\d\d:\d\d\s)|read|fact:|preference:|correction:)\s)/i
@@ -19,16 +19,18 @@ const schemas = {
   ...Object.fromEntries(
     Object.entries(pluginTools).map(([name, t]) => [name, t.hint || Object.keys(t.fields).join(',')])
   ),
+  'files.edit': 'before,after',
   'files.create': 'name,body',
   'folders.create': 'name'
 }
 // Internal tools come directly from the shared schemas. Only connected
 // outputs need a separate entry per enabled destination.
-export function capabilities(app) {
+export function capabilities(app, watchedId) {
   const list = []
   for (const c of app.files.connections()) {
     if (!c.enabled) continue
     for (const tool of outputs[c.type] || []) {
+      if (tool === 'files.edit' && c.id !== watchedId) continue
       if (c.type === 'mail' && !c.smtp) continue
       if (!available(c, tool) || c[tool] === 'off') continue
       // The mode decides approval: Ask waits for the owner, Allow runs immediately.
@@ -270,7 +272,7 @@ export async function assistantTurn(live, event) {
       validateOutput: (connectionId, call) => {
         const c = app.files.connections().find((x) => x.id === connectionId)
         if (!c) throw Error('Output disabled')
-        validateOutput(c, call)
+        live.checkOutput(c, call, event, false)
       },
       // Batch validation and staging share one policy decision.
       effectivePolicy: (proposal) =>

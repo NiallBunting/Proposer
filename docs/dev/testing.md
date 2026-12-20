@@ -1,5 +1,12 @@
 # Testing Proposer
 
+Run `node scripts/outcomes.js 7` to review seven days of retained operations in the
+personal journal (or a temporary `PROPOSER_HOME`). It opens SQLite read-only.
+Compare tasks added and completed, in-place edits, file creations, explicit declines
+and outstanding requests across similar periods. Verify a sample in Inputs for
+usefulness and repeated requests. An executed tool call alone cannot establish time saved.
+Proposals include superseded and expired items, so the displayed columns need not sum to the total.
+
 Use Node 24.20 or later. Run `npm ci` for a clean checkout. Use synthetic fixtures,
 temporary directories and local stand-ins. Never point automated checks at a personal
 workspace or live account.
@@ -31,6 +38,10 @@ Expect one **Confirm the flight booking if possible** task after both deliveries
 input marker, history and completion event against [the input flow](input-flow.md).
 To check rejection, repeat in a fresh temporary home and use `reject TOKEN` instead.
 The task list should stay empty.
+
+Run `node_modules/.bin/electron scripts/search-smoke.js` on the desktop for
+a temporary Chromium session with a synthetic HTTP 202 response. It checks
+preview capture, manual form submission, blocked scripts and external navigation.
 
 ## Choose checks by change
 

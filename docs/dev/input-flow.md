@@ -64,16 +64,34 @@ the reader. Proposer receives an HMAC of the watcher ID and relative-path digest
 keyed with the journal secret. The same file has a stable identity within one watcher.
 **Trust file names** replaces this label with the relative path in the input.
 
-For eligible [watched edits](../references/approvals.md#view-proposer-chat), the host
+The host looks up a unique `filetool/` Markdown note whose filename is the
+connection-scoped HMAC plus `.md`. It includes a bounded excerpt only with Memory
+in scope and Read set to Allow. The note supplies context, never authority.
+[Watched edits](../../src/watched-edit.js) bind the original event and snapshot
+digest to a patch. Only the current watcher's review can stage this Ask-only
+output. The host resolves the captured path, checks the snapshot and renders the
+unique replacement in memory during proposal validation and staging. It repeats
+these checks after approval before atomically replacing the file in its own directory.
+Only fixed validation guidance enters the correction loop. A failed execution
+also supplies that guidance on later turns for the same input.
+The original remains in quarantine under normal retention.
+
+For eligible unsandboxed [watched edits](../references/approvals.md#view-proposer-chat), the host
 offers the current HMAC in the tool schema even when file names are trusted.
 Single calls and batches resolve it against the captured path and current watcher
 before ordinary workspace validation. The approval and version bind the resolved file.
-The cursor digest and baseline remain unchanged.
+The HMAC identifies the path independently of its content.
 
 A rewrite whose captured text equals the baseline publishes nothing, so inode
 and mtime jitter cannot kick off the same change twice. A removal uses the previous snapshot. Comparisons have a work limit.
 Older cursors seed unchanged files silently. Missing history is labelled in the owner view.
 See [watched files](../../README.md#watched-files) for size, storage and cleanup.
+
+After a successful file tool write, `Live.recordFileWrite` verifies the captured
+text against the output and advances that path’s cursor revision and snapshot
+together for each matching watcher. This happens before the quiet period can
+publish a waiting event. A poll that overlaps a cursor update rescans. If the
+output cannot be verified, normal detection continues.
 
 Detected changes hold for a shared quiet period (the `watcherDelay` setting, whole
 seconds, default 120, 0 disables) before capture. Each file gets a `waiting` event and
@@ -192,9 +210,13 @@ after the first is approved. See [proposal limits](../references/approvals.md#pr
   The reader interprets requests for excerpts and summaries. An exact echo of the entire
   message or file triggers correction and is withheld if repeated.
 - `disclosure` takes a reason and requests the complete reader snapshot locally.
-  It accepts no question or field selector. The prompt reserves this for an
-  explicit owner request. The host always requires approval before release.
-  Both tools accept a checked `inputId` for search matches.
+  It accepts no question or field selector.
+
+Either tool can be used directly. Both require owner approval to release text.
+The reader determines whether a requested excerpt covers the whole source.
+For example, a seven-line list may be just one section of an email.
+Omit `inputId` for the current input. For a search match, both tools require an ID
+returned by an earlier search. Workers without a current input must search first.
 
 After the third round reader tools disappear. Workspace inspection has its own budget. The proposer can finish earlier.
 `no_action_needed` records a reason and finishes the review; with earlier actions
@@ -239,8 +261,10 @@ to unverified history. Declining removes it. Free-form tasks still require separ
 approval. Event expiry removes interviews with their source. Pending decisions prevent
 expiry.
 
-The [desktop timeline](../../desktop/timeline.js) groups older and current records by
-role and round. It shows checked answers, host errors, decision reasons and tool requests.
+The [shared timeline](../../src/timeline.js) groups older and current records by
+role and round. Desktop shows checked answers, host errors, decision reasons and tool requests.
+[Phone history](../../src/phone-history.js) selects display fields from these rows.
+The [original input](../references/android.md#view-original-inputs) requires a separate request and grant.
 Unapproved text appears only in its disclosure control. The trace never needs provider
 reasoning or rejected payloads.
 
@@ -312,6 +336,13 @@ event removes the reference. Pending text, a declined answer or a raw snippet
 never becomes a search result. The reader still
 receives the source under the configured reader policy. Match membership can
 reveal whether a term occurs, so IDs are evidence and are not anonymous.
+
+## Feedback on prior proposals
+
+[Recent decisions](../../src/outcomes.js) groups up to 20 prior explicit decisions on
+the same connection by tool. Only counts of approved executions and declines reach
+the model. Expiry, supersession and automatic execution are excluded. Neither those
+counts nor an anonymised sender code is evidence of authority or sender trust.
 
 ## Prompt reuse during tool calls
 

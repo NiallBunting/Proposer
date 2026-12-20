@@ -23,7 +23,10 @@ as trusted host code. Review them like any connector with network or file access
    `call(connection, secret, call, uid)`. Keep extra semantic validation here.
    For a quarantined string response declare `result: 'input'`. Return at most
    65,536 characters. Other outputs return no content. An interrupted external
-   dispatch is uncertain and never automatically replayed.
+   delivery is uncertain and never automatically replayed. Browser reads and
+   searches instead fail when no result was saved. A search failure can stage one
+   separate provider operation under its own policy. An Allow batch cannot
+   introduce an extra Ask. See [Browser](../references/browser.md).
 4. For a polling source add `trigger` with a label and interval in seconds.
    Its optional `field` names a connection field whose empty value disables
    polling. Optional family-wide integer `settings` use namespaced keys,

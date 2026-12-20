@@ -346,7 +346,7 @@ public class Main extends Activity {
     private JSONObject request(String op,String... fields) {
         try {
             JSONObject data=new JSONObject().put("op",op);
-            if(op.equals("read") || op.equals("new") || op.equals("send") || op.equals("queue") || op.equals("steer") || op.equals("moveQueued") || op.equals("cancelQueued"))data.put("progress",true);
+            if(op.equals("read") || op.equals("new") || op.equals("send") || op.equals("queue") || op.equals("steer") || op.equals("moveQueued") || op.equals("cancelQueued"))data.put("progress",true).put("inlineReviews",true);
             for(int i=0;i<fields.length;i+=2) data.put(fields[i],fields[i+1]);
             return data;
         } catch(JSONException impossible){throw new IllegalStateException(impossible);}
@@ -392,6 +392,11 @@ public class Main extends Activity {
         load("Inbox", request("preview","ref",ref));
     }
 
+    void decideInChat(View card, String ref, String action) {
+        if(!card.isAttachedToWindow() || current==null || !"read".equals(current.optString("op")))return;
+        load("Chat",request("decide","ref",ref,"action",action));
+    }
+
     void decide(String ref, String action) {
         if(current == null || !ref.equals(current.optString("ref")) || !"preview".equals(current.optString("op"))) return;
         load("Inbox", request("decide","ref",ref,"action",action));
@@ -410,6 +415,10 @@ public class Main extends Activity {
             case "uncertain": return "Delivery uncertain. Check the destination before trying again.";
             default: return "Request closed or replaced. Check Inbox.";
         }
+    }
+
+    void original(long id) {
+        eventRequest("original",id);
     }
 
     void inspect(long id) {
@@ -461,11 +470,23 @@ public class Main extends Activity {
                 try{
                     JSONObject data=new JSONObject(result==null?"":result);
                     if(data.has("error"))throw new JSONException("Unavailable");
+                    // Keep untrusted originals out of navigation history and automatic refresh.
+                    if(op.equals("original")) {
+                        status.setText("PROPOSER   /   WORKSPACE");
+                        if(visible) new Workspace(this,list).original(data.getJSONArray("original"));
+                        return;
+                    }
                     if(deciding || data.optBoolean("closed")) {
                         Toast.makeText(this,outcome(data.optString("decision")),Toast.LENGTH_LONG).show();
-                        current=request("workspace");
                         workspace=null;
                         list.removeAllViews();
+                        if(deciding && destination.equals("Chat")){
+                            rememberDraft();
+                            rendered=null;
+                            load("Chat",current);
+                            return;
+                        }
+                        current=request("workspace");
                         load("Inbox",current);
                         return;
                     }
@@ -698,6 +719,12 @@ public class Main extends Activity {
             for(int i=0;i<messages.length();i++){
                 JSONObject m=messages.getJSONObject(i);
                 String role=m.getString("role");
+                if(m.has("preview")){
+                    JSONObject preview=m.getJSONObject("preview");
+                    LinearLayout body=fold(list,"review/"+preview.getString("ref"),m.getString("text"),false);
+                    new Workspace(this,body).review(preview,true);
+                    continue;
+                }
                 if(role.equals("Work")){
                     work(m);
                     continue;
@@ -738,7 +765,7 @@ public class Main extends Activity {
         bubble.setTextIsSelectable(true);
     }
 
-    private LinearLayout fold(LinearLayout parent,String key,String title,boolean expanded){
+    LinearLayout fold(LinearLayout parent,String key,String title,boolean expanded){
         return fold(parent,key,title,expanded,0);
     }
 

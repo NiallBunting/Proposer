@@ -964,9 +964,11 @@ pre {
   height: 14px;
   width: 14px;
 }
-.threads {
-  max-height: clamp(90px, calc(100vh - 660px), 370px);
-  overflow: auto;
+.threadList .moreChats {
+  color: #c9b8fa;
+}
+.moreChats[aria-expanded='true'] svg {
+  transform: rotate(90deg);
 }
 .conversation {
   background: #1c1f29;
@@ -1041,6 +1043,16 @@ button.chosen {
   padding: 6px 0;
   color: #a6aec7;
   font-size: 14px;
+}
+.availableTools {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 6px 16px;
+  list-style: none;
+  padding: 12px 14px;
+  margin: 4px 0;
+  background: #14151b;
+  border-radius: 8px;
 }
 .activity summary:hover {
   color: white;
@@ -2277,6 +2289,9 @@ pre.approvalDiff {
 .chatWork summary {
   cursor: pointer;
   padding-block: 5px;
+  max-width: 100%;
+}
+.chatWork > summary {
   width: fit-content;
 }
 .chatWork summary:hover,
@@ -2309,14 +2324,13 @@ pre.approvalDiff {
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: 100%;
 }
 .workTool summary svg {
   flex: none;
 }
 .workTool summary strong {
   color: #d8e1ed;
-  flex: none;
+  flex: 0 1 auto;
 }
 .workTool summary span {
   overflow: hidden;
@@ -2325,4 +2339,44 @@ pre.approvalDiff {
 }
 .workTool[open] summary svg:last-child {
   transform: rotate(90deg);
+}
+
+.searchPreview {
+  margin: 16px 0;
+  padding: 16px;
+  border: 1px solid #80889955;
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+.searchPreview > div {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.searchPreview .searchFrame {
+  display: block;
+  width: 100%;
+  height: auto;
+  padding: 0;
+  overflow: hidden;
+}
+.searchFrame img {
+  display: block;
+  width: 100%;
+  max-height: 320px;
+  object-fit: contain;
+}
+
+.fileDisclosure {
+  margin: 12px 0;
+}
+.fileDisclosure h4 {
+  margin: 14px 0 6px;
+}
+.fileDisclosure pre {
+  margin: 6px 0 12px;
+}
+.fileDisclosure summary {
+  color: var(--dim);
+  font-size: 13px;
 }

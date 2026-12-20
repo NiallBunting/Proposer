@@ -75,7 +75,15 @@ test('device approval requires an authenticated candidate and the active workspa
   const grant = { action: 'enableReview', id, sample: true }
   assert.throws(() => devices.command({ ...grant, id: 'f'.repeat(64) }))
   assert.throws(() => devices.command({ ...grant, sample: false }))
+  const access = { ...grant, action: 'enableOriginals' }
+  assert.deepEqual(open(true).snapshot().originals, [])
+  assert.throws(() => devices.command({ ...access, id: 'f'.repeat(64) }))
+  devices.command(access)
+  assert.deepEqual(open(true).snapshot().originals, [id])
+  assert.deepEqual(open(true).snapshot().reviewers, [])
   devices.command(grant)
+  devices.command({ ...access, action: 'disableOriginals' })
+  assert.deepEqual(open(true).snapshot().originals, [])
   assert.deepEqual(open(true).snapshot().reviewers, [id])
   devices.command({ ...grant, action: 'disableReview' })
   assert.deepEqual(open(true).snapshot().reviewers, [])
@@ -85,15 +93,18 @@ test('device approval requires an authenticated candidate and the active workspa
   const legacy = open(true)
   assert.equal(legacy.snapshot().expanded, false)
   assert.throws(() => legacy.command(grant))
+  assert.throws(() => legacy.command(access))
   assert.throws(() => legacy.command({ action: 'expand', sample: false }), /active/)
   legacy.command({ action: 'expand', sample: true })
   const restored = open(true)
   assert.equal(restored.snapshot().expanded, true)
   assert.deepEqual(restored.snapshot().ids, [id])
   restored.command(grant)
+  restored.command(access)
   restored.command({ ...request, action: 'remove' })
   assert.deepEqual(open(true).snapshot().reviewers, [])
   assert.deepEqual(open(true).snapshot().ids, [])
+  assert.deepEqual(open(true).snapshot().originals, [])
 })
 
 test('workspace shares display data and scoped documents without owner authority', async (t) => {
@@ -238,11 +249,18 @@ test('phone approval is scoped to the granted device and exact current plan', as
     await assert.rejects(phoneRequest(live, request, false, true))
   }
   const { preview } = await rpc('preview', ref)
+  const chat = { op: 'read', thread: 'main', progress: true, inlineReviews: true }
+  const inline = async (reviewer) =>
+    (await phoneRequest(live, chat, true, reviewer)).messages.filter((m) => m.preview)
+  assert.deepEqual(await inline(false), [])
+  assert.equal((await inline(true))[0].preview.ref, ref)
+  assert.equal((await inline(true))[0].preview.diff, preview.diff)
   assert.match(preview.diff, /\+.*Review the ticket/)
   assert.doesNotMatch(JSON.stringify(preview), /token|binding|metadata/)
   assert.deepEqual(await rpc('decide', op.token, 'approve'), { closed: true })
   await assert.rejects(rpc('decide', ref, 'allow'))
   assert.deepEqual(await rpc('decide', ref, 'approve'), { decision: 'executed' })
+  assert.deepEqual(await inline(true), [])
   assert.deepEqual(await rpc('decide', ref, 'approve'), { closed: true })
   assert.equal(app.files.tasks().filter((x) => x.text.includes('Review the ticket')).length, 1)
   assert.deepEqual(phoneUpdates(app).inbox, initial.inbox)
@@ -304,4 +322,83 @@ test('mobile disclosure keeps held content out of the list and checks the specif
   assert.deepEqual(await rpc('decide', ref, 'approve'), { closed: true })
   assert.equal(resumed, 1)
   assert.match(bus.one('SELECT history FROM interviews WHERE event=?', id).history, /Private answer/)
+})
+
+test('originals require a separate peer grant and return only captured display fields', async (t) => {
+  const { app, live, bus } = mobileFixture(t)
+  const id = app.pending().find((p) => p.call.project === 'summer-holiday').event
+  const request = { op: 'original', id, originals: true }
+  const original = () => phoneRequest(live, request, true, false, true)
+  await assert.rejects(phoneRequest(live, request, true, true))
+  await assert.rejects(phoneRequest(live, request, false, false, true))
+  await assert.rejects(phoneRequest(live, { ...request, id: String(id) }, true, false, true))
+  const history = { op: 'history', id }
+  const reviewer = (await phoneRequest(live, history, true, true)).history
+  assert.equal(reviewer.canViewOriginal, false)
+  assert.ok(reviewer.reviews.some((r) => r.ref && r.title))
+  const view = (await phoneRequest(live, history, true, false, true)).history
+  assert.equal(view.canViewOriginal, true)
+  assert.equal(view.reviews, undefined)
+  assert.doesNotMatch(JSON.stringify(view), /@example.test|Please confirm your flight/)
+  assert.ok((await original()).original.some((f) => f.text === 'air@example.test'))
+  const capture = (topic, raw) => {
+    bus.run('UPDATE events SET topic=? WHERE id=?', topic, id)
+    bus.run(
+      'UPDATE quarantine SET raw=?,rejected=? WHERE event=?',
+      JSON.stringify({ ...raw, key: 'PRIVATE', extra: 'PRIVATE' }),
+      'PRIVATE',
+      id
+    )
+  }
+  capture('email.received', { subject: 'Subject', body: 'Subject\nBody', to: 'recipient', date: 'today' })
+  assert.deepEqual(
+    (await original()).original.map((f) => f.text),
+    ['Subject', 'recipient', 'today', 'Body']
+  )
+  capture('file.changed', { path: '/fixture', diff: '-old', content: 'snapshot' })
+  assert.deepEqual(
+    (await original()).original.map((f) => f.text),
+    ['/fixture', '-old', 'snapshot']
+  )
+  for (const topic of ['calendar.changed', 'plugin.input']) {
+    capture(topic, { body: '<script>example</script>' })
+    assert.deepEqual((await original()).original, [
+      { label: 'Original input', text: '<script>example</script>' }
+    ])
+  }
+  for (const topic of ['chat.received', 'expired']) {
+    capture(topic, { body: 'PRIVATE' })
+    await assert.rejects(original())
+  }
+})
+
+test('phone timeline groups checked answers and explains rejected and missing replies', async (t) => {
+  const { app, live, bus } = mobileFixture(t)
+  const id = app.pending().find((p) => p.call.project === 'summer-holiday').event
+  const questions = [
+    { type: 'boolean', prompt: 'Confirmed?' },
+    { type: 'choice', prompt: 'Which?', options: ['a', 'b'] },
+    { type: 'text', prompt: 'PRIVATE' }
+  ]
+  bus.log(id, { actor: 'proposer', decision: 'ask', round: 2, questions })
+  bus.log(id, { actor: 'reader', question: questions[0], round: 2, index: 0, valid: true, answer: false })
+  bus.log(id, {
+    actor: 'reader',
+    question: questions[1],
+    round: 2,
+    index: 1,
+    valid: false,
+    answer: 'PRIVATE',
+    issue: 'PRIVATE'
+  })
+  const { history } = await phoneRequest(live, { op: 'history', id })
+  assert.doesNotMatch(JSON.stringify(history), /PRIVATE/)
+  const rows = history.steps.filter((s) => s.round === 2)
+  assert.equal(rows[0].items[1].options, 'a / b')
+  assert.match(rows[1].note, /Q3 unanswered/)
+  assert.deepEqual(
+    rows[2].items.map((q) => q.answer),
+    ['false', 'Rejected']
+  )
+  assert.equal(rows[3].title, '1 passed format checks · 1 rejected')
 })

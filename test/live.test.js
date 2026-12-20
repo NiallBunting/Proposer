@@ -1,3 +1,4 @@
+import { fileIdentity } from '../src/jobs.js'
 import { expire } from '../src/retention.js'
 import { inputSearch } from '../src/input-search.js'
 import { settings } from '../src/settings.js'
@@ -18,6 +19,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import { complete, mailboxIdle, proposerTurn } from '../src/connectors.js'
+import { phoneApprovals } from '../src/phone-approvals.js'
 import { phoneRequest, phoneUpdates } from '../src/phone.js'
 import { Desktop } from '../src/desktop.js'
 import { locations } from '../src/storage.js'
@@ -339,6 +341,17 @@ test('an obsolete per-connection wait key cannot override the tool setting', asy
   assert.deepEqual(desk.dispatch('disclosureRequests'), [])
   assert.doesNotMatch(JSON.stringify(desk.snapshot()), /4417|invoice.txt/)
 })
+test('agent file creation skips only its own revision in a watched folder', async (t) => {
+  const { folder, live, add, watch } = fixture(t)
+  const id = add({ ...watch, 'files.create': 'allow' })
+  await live.sync(id)
+  writeFileSync(join(folder, 'other.md'), 'Owner')
+  assert.equal(await live.proposeOutput(id, { tool: 'files.create', name: 'new.md', body: 'Agent' }), 'executed')
+  await live.sync(id)
+  const inputs = live.b.all("SELECT raw FROM quarantine JOIN events ON event=id WHERE topic='file.changed'")
+  assert.deepEqual(inputs.map(({ raw }) => JSON.parse(raw).body), ['other.md'])
+})
+
 test('approval covers destination and settings, file writes never replace or escape', async (t) => {
   const { folder, home, live, desk, add, watch } = fixture(t)
   const id = add(watch)
@@ -351,9 +364,15 @@ test('approval covers destination and settings, file writes never replace or esc
   assert.ok(!existsSync(join(folder, call.name)))
   const token = desk.app.pending()[0].token
   assert.equal(await live.review(token, true), 'executed')
-  assert.equal(await live.proposeOutput(id, { ...call, body: 'overwrite' }), 'pending')
+  await assert.rejects(live.proposeOutput(id, { ...call, body: 'overwrite' }), /new name/)
+  await assert.rejects(live.proposeOutput(id, { tool: 'folders.create', name: call.name }), /new name/)
+  assert.equal(desk.app.pending().length, 0)
+  assert.equal(await live.proposeOutput(id, { ...call, name: 'race.md' }), 'pending')
+  writeFileSync(join(folder, 'race.md'), 'other')
+
   const second = desk.app.pending().find((o) => o.token !== token).token
   assert.equal(await live.review(second, true), 'failed')
+  assert.equal(readFileSync(join(folder, 'race.md'), 'utf8'), 'other')
   assert.equal(readFileSync(join(folder, call.name), 'utf8'), 'approved')
   add({ ...live.find(id), 'files.create': 'allow' })
   assert.equal(await live.proposeOutput(id, { ...call, name: 'auto.md' }), 'executed')
@@ -1824,7 +1843,7 @@ test('proposer sees workspace and a hidden email, and may finish immediately', a
     timeline(trace, { chat: true }).some((r) => r.data?.proposerRequest),
     true
   )
-  assert.match(turns[0].state.input, /email from "[a-f0-9]{32}@[a-f0-9]{32}".*UTC.*invoice/)
+  assert.match(turns[0].state.input, /email with privacy-masked sender "[a-f0-9]{32}@[a-f0-9]{32}".*UTC.*invoice/)
   assert.match(turns[0].state.markdown['USER.md'], /morning meetings/)
   assert.doesNotMatch(JSON.stringify(turns), /SECRET|private@example/)
   assert.equal(live.b.trace(id).event.state, 'no_action_needed')
@@ -2506,6 +2525,11 @@ test('Dreamer queues all five model turns in order and carries each reply into t
     turns.map((turn) => turn.description),
     jobs.map((job) => job.description)
   )
+  const consolidation = turns[1].input
+  assert.match(consolidation, /file-specific preferences/)
+  assert.match(consolidation, /Preserve uncertainty and source IDs/)
+  assert.match(consolidation, /Do not create maintenance tasks/)
+  assert.match(consolidation, /leave it unchanged/)
   assert.deepEqual(
     turns.map((turn) => turn.previousActivity.at(-1)?.reply || ''),
     ['', 'reply 1', 'reply 2', 'reply 3', 'reply 4']
@@ -3501,6 +3525,15 @@ test('watched HMAC edits use the current nested file and the ordinary approval p
   assert.equal(await live.decision(op.token, true), 'executed')
   assert.equal(readFileSync(file, 'utf8'), 'Coffee and cake')
   assert.equal(live.b.one('SELECT before FROM versions WHERE event=?', op.event).before, 'Tea and cake')
+  desk.dispatch('settings', { key: 'watcherDelay', value: 60, base: desk.snapshot().config })
+  await live.sync(id)
+  assert.equal(live.b.all("SELECT id FROM events WHERE topic='file.changed'").length, 1)
+  desk.dispatch('settings', { key: 'watcherDelay', value: 0, base: desk.snapshot().config })
+  writeFileSync(file, 'Milk and cake')
+  await live.sync(id)
+  const inputs = live.b.all("SELECT raw FROM quarantine JOIN events ON event=id WHERE topic='file.changed' ORDER BY id")
+  assert.equal(inputs.length, 2)
+  assert.match(JSON.parse(inputs[1].raw).diff, /-Coffee and cake/)
 })
 
 test('watched file HMACs cannot bypass Sandbox, including after a follow-up', async (t) => {
@@ -5005,7 +5038,10 @@ test('steering supersedes an in-flight call and after-yield messages wait in thr
   await started.promise
   const event = desk.snapshot().events.find((e) => e.work?.steerable)
   assert.throws(() => live.steer(event.id + 1, 'Wrong chat'), /finished/)
+  const status = () => reviewStatus(desk.dispatch('trace', { id: event.id }))
+  assert.match(status(), /waiting for the LLM provider/)
   live.steer(event.id, 'Just the date')
+  assert.match(status(), /waiting for the LLM provider/)
   live.steer(event.id, 'Use local time')
   const second = live.queueChat('main', 'What about tomorrow?')
   const third = live.queueChat('main', 'tasks')
@@ -5014,6 +5050,7 @@ test('steering supersedes an in-flight call and after-yield messages wait in thr
   assert.equal(live.b.trace(second).event.state, 'after_yield')
   release.resolve()
   await first
+  assert.equal(status(), undefined)
   assert.deepEqual(requests[1].steering, ['Just the date', 'Use local time'])
   assert.deepEqual(requests[1].inputSearch, [])
   assert.doesNotMatch(JSON.stringify(live.b.trace(event.id)), /discard me/)
@@ -5226,4 +5263,259 @@ test('browser trigger commits a quarantined input and its cursor together', asyn
   assert.equal(rows.length, 1)
   assert.doesNotMatch(JSON.stringify(rows), /PRIVATE_CANARY/)
   assert.match(live.b.one('SELECT raw FROM quarantine WHERE event=?', rows[0].id).raw, /PRIVATE_CANARY/)
+})
+
+test('sandbox watcher patches the original only after approval and rejects stale or redirected edits', async (t) => {
+  let connection
+  const turns = []
+  const { live, desk, add, folder, watch } = fixture(t, {
+    complete: async () => 'groceries',
+    proposerTurn: async (c, k, system, state, tools) => {
+      if (state.takenActions || state.readerValidationError) return finish()
+      turns.push({ system, state, tools })
+      return {
+        name: 'files_edit',
+        args: { connection, before: 'Tea', after: 'Coffee', reason: 'Update the shopping list' }
+      }
+    }
+  })
+  add({ type: 'model', url: 'https://example.test/v1', model: 'example' })
+  connection = add(watch)
+  mkdirSync(join(folder, 'private'))
+  await live.sync(connection)
+  const file = join(folder, 'private', 'list.md')
+  desk.dispatch('settings', { key: 'workspaceRead', value: 'allow', base: desk.snapshot().config })
+  for (const [i, approve] of [false, true, true, true].entries()) {
+    const content = 'Tea and cake ' + i
+    writeFileSync(file, content)
+    await live.sync(connection)
+    if (i === 0) {
+      const key = live.b.one('SELECT key FROM file_baseline').key
+      const hash = fileIdentity(live.b, connection, key)
+      desk.app.save('@memory', 'filetool/example/' + hash + '.md', '', 'Preserve the heading.')
+    }
+    if (i === 2)
+      desk.dispatch('settings', { key: 'workspaceRead', value: 'off', base: desk.snapshot().config })
+    await live.evaluate()
+    assert.equal(Object.values(turns.at(-1).state.markdown).includes('Preserve the heading.'), i < 2)
+    const [op] = desk.app.pending()
+    assert.equal(
+      op?.call.tool,
+      'files.edit',
+      JSON.stringify(
+        live.b.trace(live.b.one("SELECT max(id) AS id FROM events WHERE topic='file.changed'").id)
+      ).slice(-750)
+    )
+    const { ref } = phoneApprovals(desk.app).find((row) => row.op?.token === op.token)
+    const { preview } = await phoneRequest(live, { op: 'preview', ref }, true, true)
+    assert.equal(preview.excerpt, true)
+    assert.equal(preview.diff.trimEnd(), '-Tea\n+Coffee')
+    assert.equal(preview.input, op.watched.input)
+    assert.deepEqual(JSON.parse(preview.content), op.call)
+    assert.doesNotMatch(JSON.stringify(preview), /list\.md|and cake/)
+    assert.match(turns.at(-1).system, /edit the original in place/)
+    assert.doesNotMatch(JSON.stringify(turns), /list\.md|and cake/)
+    assert.equal(readFileSync(file, 'utf8'), content)
+    if (i === 1)
+      assert.deepEqual(
+        turns.at(-1).state.recentDecisions.map((x) => x.declined),
+        [1]
+      )
+    const direct = i === 1 && add({ type: 'watcher', path: file })
+    if (direct) await live.sync(direct)
+    if (i === 2) {
+      assert.equal(turns.at(-1).state.recentDecisions[0].approvedAndExecuted, 1)
+      writeFileSync(file, 'newer')
+    }
+    if (i === 3) {
+      unlinkSync(file)
+      symlinkSync(join(folder, 'other.md'), file)
+    }
+    // A scan already underway must not restore the pre-approval cursor.
+    const scan = direct && live.sync(direct)
+    assert.equal(await live.decision(op.token, approve), ['rejected', 'executed', 'failed', 'failed'][i])
+    if (i === 2) {
+      const rows = timeline(live.b.trace(op.event))
+      assert.ok(rows.some((row) => row.label.includes('The file changed')))
+      live.command(op.watched.input, 'Check the last edit')
+      await live.evaluate()
+      assert.match(turns.at(-1).state.editFailure, /The file changed/)
+      assert.equal(desk.app.pending().length, 0)
+    }
+    if (direct) {
+      await scan
+      desk.dispatch('settings', { key: 'watcherDelay', value: 60, base: desk.snapshot().config })
+      await live.sync(connection)
+      await live.sync(direct)
+      assert.equal(live.b.all("SELECT id FROM events WHERE topic='file.changed'").length, 2)
+      desk.dispatch('settings', { key: 'watcherDelay', value: 0, base: desk.snapshot().config })
+    }
+    if (i < 3) assert.equal(readFileSync(file, 'utf8'), [content, 'Coffee and cake 1', 'newer'][i])
+    assert.equal(existsSync(join(folder, 'list.md')), false)
+  }
+  assert.throws(
+    () => live.stageOutput(connection, { tool: 'files.edit', before: 'a', after: 'b' }),
+    /watched file review/
+  )
+})
+
+test('search HTTP failure stages one fresh Ask and limits the retry to the same query', async (t) => {
+  const calls = []
+  const { live, add, desk } = fixture(t, {
+    deliver: async (c, key, home, call) => {
+      calls.push(call)
+      throw Error('HTTP 202')
+    }
+  })
+  const id = add({ type: 'browser' })
+  const call = { tool: 'browser.duckduckgo', query: 'example' }
+  await live.proposeOutput(id, call)
+  const original = desk.app.pending()[0]
+  assert.equal(await live.review(original.token, true), 'pending')
+  assert.deepEqual(calls, [call])
+  const trace = desk.dispatch('trace', { id: original.event })
+  assert.ok(trace.steps.some((s) => s.state === 'failed' && s.outcome === 'Search failed — HTTP 202'))
+  const [retry] = desk.app.pending()
+  assert.deepEqual(retry.call, { tool: 'browser.keenable', query: 'example' })
+  assert.notEqual(retry.token, original.token)
+  assert.equal(await live.review(retry.token, true), 'failed')
+  assert.equal(calls.length, 2)
+  assert.equal(desk.app.pending().length, 0)
+  assert.throws(() => live.failedSearch(retry.token))
+  const saved = live.saveSearchPage(original.token, 'PRIVATE_BROWSER_CANARY')
+  assert.match(live.b.one('SELECT raw FROM quarantine WHERE event=?', saved).raw, /PRIVATE_BROWSER_CANARY/)
+  assert.doesNotMatch(JSON.stringify(live.b.trace(original.event)), /PRIVATE_BROWSER_CANARY/)
+  add({ ...live.find(id), 'browser.duckduckgo': 'off' })
+  assert.throws(() => live.failedSearch(original.token))
+})
+test('allowed search fallback records a separate result without exposing page text', async (t) => {
+  const { live, add } = fixture(t, {
+    deliver: async (c, key, home, call) => {
+      if (call.tool === 'browser.duckduckgo') throw Error('PRIVATE_ERROR')
+      return 'PRIVATE_RESULT'
+    }
+  })
+  const id = add({ type: 'browser', 'browser.duckduckgo': 'allow', 'browser.keenable': 'allow' })
+  const entry = live.stageOutput(id, { tool: 'browser.duckduckgo', query: 'test' })
+  await live.deliverAllowed(entry)
+  assert.equal(entry.result, 'executed')
+  assert.ok(entry.resultInput)
+  assert.deepEqual(
+    live.b.all("SELECT state FROM operations WHERE actor='external' ORDER BY event").map((r) => r.state),
+    ['failed', 'executed']
+  )
+  assert.doesNotMatch(JSON.stringify(live.b.all('SELECT detail FROM trace')), /PRIVATE_/)
+})
+test('Off and missing credentials prevent search fallback, page reads never switch providers', async (t) => {
+  let count = 0
+  const { live, add } = fixture(t, {
+    deliver: async () => {
+      count++
+      throw Error('HTTP 403')
+    }
+  })
+  const id = add({
+    type: 'browser',
+    'browser.duckduckgo': 'allow',
+    'browser.keenable': 'off',
+    'browser.read': 'allow'
+  })
+  assert.equal(await live.proposeOutput(id, { tool: 'browser.duckduckgo', query: 'test' }), 'failed')
+  assert.equal(await live.proposeOutput(id, { tool: 'browser.read', url: 'https://example.org' }), 'failed')
+  assert.equal(count, 2)
+  assert.equal(live.app.pending().length, 0)
+})
+
+test('nightly anticipation can advance an open general task from scoped evidence', async (t) => {
+  const turns = []
+  const { live, desk, add } = fixture(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (state.takenActions) return finish()
+      return {
+        name: 'add_note',
+        args: { project: '@memory', title: 'Option A fits the budget.', reason: 'Prepare a comparison' }
+      }
+    }
+  })
+  add({ type: 'model', url: 'https://example.test/v1', model: 'example' })
+  const before = desk.app.files.read('TASKS.md', '@memory')
+  desk.app.save('@memory', 'TASKS.md', before, '- [x] Done\n- [ ] Compare options <!-- PA proposal 2 -->\n')
+  desk.dispatch('dream', { name: 'anticipation' })
+  await live.evaluate()
+  assert.deepEqual(turns[0].openTasks, [{ project: '@memory', title: 'Compare options' }])
+  assert.match(turns[0].input, /prepare a concrete result/)
+  assert.equal(desk.app.files.tasks().length, 1)
+  assert.equal(desk.app.pending()[0]?.call.tool, 'projects.add_note')
+})
+
+test('watcher edits are scoped to one connection, cannot auto-run, and reject ambiguous excerpts', async (t) => {
+  const offered = []
+  const corrections = []
+  let connection
+  const { live, desk, add, watch, folder } = fixture(t, {
+    complete: async () => 'draft',
+    proposerTurn: async (c, k, system, state, tools) => {
+      if (state.readerValidationError) corrections.push(state.readerValidationError)
+      if (state.takenActions || state.readerValidationError) return finish()
+      const edit = tools.find((t) => t.function.name === 'files_edit')
+      offered.push(edit?.function.parameters.properties.connection.enum)
+      return edit
+        ? { name: 'files_edit', args: { connection, before: 'repeat', after: 'new', reason: 'Fix wording' } }
+        : finish()
+    }
+  })
+  assert.throws(() => add({ ...watch, 'files.edit': 'allow' }), /Ask or Off/)
+  add({ type: 'model', url: 'https://example.test/v1', model: 'example' })
+  connection = add(watch)
+  const file = join(folder, 'draft.md')
+  await live.sync(connection)
+  writeFileSync(file, 'repeat repeat')
+  await live.sync(connection)
+  await live.evaluate()
+  assert.deepEqual(offered, [[connection]])
+  assert.equal(desk.app.pending().length, 0)
+  assert.match(corrections[0], /Multiple matches.*surrounding text/)
+  const rows = () =>
+    timeline(live.b.trace(live.b.one("SELECT max(id) AS id FROM events WHERE topic='file.changed'").id))
+  assert.ok(rows().some((row) => row.label.includes('Multiple matches')))
+  assert.equal(readFileSync(file, 'utf8'), 'repeat repeat')
+  writeFileSync(file, 'private contents')
+  await live.sync(connection)
+  await live.evaluate()
+  assert.equal(desk.app.pending().length, 0)
+  assert.match(corrections[1], /No exact match.*must match exactly once/)
+  assert.doesNotMatch(corrections[1], /private contents|draft.md/)
+  assert.ok(rows().some((row) => row.label.includes('No exact match')))
+  add({ ...live.find(connection), 'files.edit': 'off' })
+  await live.sync(connection)
+  writeFileSync(file, 'repeat once')
+  await live.sync(connection)
+  await live.evaluate()
+  assert.equal(offered.at(-1), undefined)
+  assert.equal(desk.app.pending().length, 0)
+})
+
+test('only the corrected watched edit reaches approval after an extra trailing hyphen', async (t) => {
+  let connection
+  const { live, desk, add, watch, folder } = fixture(t, {
+    complete: async () => 'groceries',
+    proposerTurn: async (c, k, system, state) => {
+      if (state.takenActions) return finish()
+      const before = state.readerValidationError ? 'fish' : 'fish\n\n\n-'
+      return { name: 'files_edit', args: { connection, before, after: 'tea', reason: 'Update list' } }
+    }
+  })
+  add({ type: 'model', url: 'https://example.test/v1', model: 'example' })
+  connection = add(watch)
+  const file = join(folder, 'list.md')
+  await live.sync(connection)
+  writeFileSync(file, 'fish\n\n\n')
+  await live.sync(connection)
+  await live.evaluate()
+  const requests = desk.app.pending()
+  assert.deepEqual(requests.map((op) => op.call.before), ['fish'])
+  assert.equal(readFileSync(file, 'utf8'), 'fish\n\n\n')
+  assert.equal(await live.decision(requests[0].token, true), 'executed')
+  assert.equal(readFileSync(file, 'utf8'), 'tea\n\n\n')
 })

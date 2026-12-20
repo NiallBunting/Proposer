@@ -37,7 +37,11 @@ export const types = {
   watcher: {
     name: 'File / Folder Watcher',
     icon: toolIcons.watcher,
-    outputs: { 'files.create': 'Create text file', 'folders.create': 'Create folder' },
+    outputs: {
+      'files.edit': 'Edit original watched file (current input only)',
+      'files.create': 'Create text file',
+      'folders.create': 'Create folder'
+    },
     schema:
       'Added, changed or removed up to four levels deep · Item identity is hashed. The reader receives the path, diff and full UTF-8 text up to 256 KiB. A native folder watch accelerates detection; polling remains the baseline. Detected changes wait a configurable quiet period before processing.'
   },
@@ -122,6 +126,7 @@ function Row({ title, desc, children }) {
 function outputAccess(options, key, enabled = true) {
   if (!enabled || options[key] === 'off' || (key === 'widgetScript' && options['notify.draw'] === 'off'))
     return 'No agent access'
+  if (key === 'files.edit') return 'Proposer · current watched input only'
   const roles = ['Proposer', 'Scheduled']
   if (key !== 'memory.add' || options['memory.maintain'] !== 'off') roles.push('Dreamer')
   if (options.chat) roles.push('PA chat')
@@ -461,7 +466,7 @@ function Connection({ original, app, choose }) {
                 </small>
                 <select value={draft[tool] || 'ask'} onChange={(e) => update(tool, e.target.value)}>
                   <option value="ask">Ask</option>
-                  <option value="allow">Allow</option>
+                  {tool !== 'files.edit' && <option value="allow">Allow</option>}
                   <option value="off">Off</option>
                 </select>
               </label>
@@ -1394,6 +1399,28 @@ function DeviceSettings({ app: { devices: d, run, sample } }) {
                   }}
                 >
                   Enable approvals
+                </button>
+              ))}
+            {!d.session &&
+              d.expanded &&
+              !d.pairing &&
+              (d.originals.includes(id) ? (
+                <button onClick={() => send('disableOriginals', id)}>Disable originals</button>
+              ) : (
+                <button
+                  className="secondary"
+                  onClick={() => {
+                    if (
+                      confirm(
+                        'Allow Android ' +
+                          id.slice(0, 12) +
+                          ' to read all retained and future original emails, sender addresses, watched file paths, contents and diffs, calendar changes and tool inputs in this workspace? This can include private information. Disabling access cannot recall data already viewed.'
+                      )
+                    )
+                      send('enableOriginals', id)
+                  }}
+                >
+                  Enable originals
                 </button>
               ))}
             {!d.session && <button onClick={() => send('remove', id)}>Remove</button>}

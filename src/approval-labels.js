@@ -14,6 +14,7 @@ const actions = {
   'schedules.create': 'Schedule task',
   'email.send': 'Send email to',
   'calendar.create': 'Create calendar event',
+  'files.edit': 'Edit original watched file',
   'files.create': 'Create file',
   'folders.create': 'Create folder',
   'notify.user': 'Send notification',

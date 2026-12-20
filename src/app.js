@@ -833,6 +833,8 @@ export class App {
           }
           this.files.install(plan, token)
         }
+        if (plan.sandbox === false && !plan.removal && op.actor !== 'owner')
+          this.onFileWrite?.({ target: plan.file, content: plan.after })
         const changed = b.publish(
           project.startsWith('@') ? 'workspace.changed' : 'project.changed',
           'change/' + token,
