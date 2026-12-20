@@ -185,6 +185,10 @@ be incorrect. Earlier events can only show details that were originally recorded
 When a tool call fails validation, the model can correct it within the remaining
 turns. If the PA reaches its turn limit on a rejected call, the chat reply includes
 the last correction. Check the proposed path before approving a corrected write.
+Widget corrections identify the failing grid, UTC deadline, markup, script
+syntax, tab or chart rule. Script execution still waits for permission. A
+rendering failure appears in history with guidance for simplifying the widget.
+
 For a Markdown note, include the extension in the request, for example
 `@memory/filetool/obsidian/<hash>.md`.
 
@@ -303,6 +307,14 @@ for private notes and profile maintenance apply to edit and write only.
 Inspection tools retain **Deny**, **Ask** and **Allow**. The model receives inspection results. Tools can overlap. For example,
 denying read still lets grep and Bash see text if enabled. The
 [standard model context](../../README.md#models) is independent of these settings.
+
+Before asking for approval, the host checks file and folder metadata, including
+search roots, file sizes and individual file grants. A missing target or an
+oversized Bash staging set returns a correction to the agent. This can reveal
+whether a proposed path is usable. The check does not return file contents,
+run commands or grant access. Execution repeats the checks in case the target
+changed while you were deciding. Sandboxed Bash can stage up to 500 files
+totalling 5,000,000 bytes.
 
 **Sandbox is on by default.** It limits tools to eligible projects and granted
 files. Unpinned inputs can use all projects and personal memory. On macOS,

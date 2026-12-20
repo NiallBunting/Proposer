@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
+  accessSync,
   constants,
   closeSync,
   fstatSync,
@@ -43,9 +44,19 @@ export function grantFile(path, home) {
   return { path: real, dev: stat.dev, ino: stat.ino }
 }
 
+function checkGrant(grant, home) {
+  try {
+    const checked = grantFile(grant.path, home)
+    if (checked.path === grant.path && checked.dev === grant.dev && checked.ino === grant.ino)
+      return grant.path
+  } catch {
+    // The grant can become inaccessible or point at a different file.
+  }
+  throw new ToolFeedback('Extra file unavailable. Ask the owner to select it again or choose another file.')
+}
+
 function extraText(grant, home) {
-  const checked = grantFile(grant.path, home)
-  if (checked.path !== grant.path || checked.dev !== grant.dev || checked.ino !== grant.ino) fail()
+  checkGrant(grant, home)
   const fd = openSync(grant.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stat = fstatSync(fd)
@@ -202,13 +213,93 @@ export function validateInspection(options, projects, name, args) {
   return options[key]
 }
 
+// The approval preview checks metadata only. Rebuild it at execution so a
+// missing file, changed grant or larger staging set cannot reuse an old check.
+function prepareInspection(app, home, options, name, { project, path }) {
+  const host = options.sandbox === false && project !== '@extra'
+  const unavailable = () => {
+    throw new ToolFeedback(
+      name === 'read'
+        ? 'File unavailable in this scope. Use ls or find and copy an exact readable file path (up to 500000 bytes).'
+        : name === 'ls'
+          ? 'Choose an existing file or folder in scope. Use . for the project root.'
+          : 'Choose an accessible directory as the search or command root.'
+    )
+  }
+  if (host) {
+    const target = app.files.hostPath(path || '.', project)
+    const stat = lstatSync(target, { throwIfNoEntry: false })
+    if (name === 'read') {
+      if (!stat?.isFile() || stat.nlink !== 1 || stat.size > 500000) unavailable()
+      accessSync(target, constants.R_OK)
+    } else if (name !== 'ls' || !stat?.isFile()) {
+      if (!stat?.isDirectory()) unavailable()
+      accessSync(target, constants.R_OK | constants.X_OK)
+    }
+    if (name === 'bash') accessSync('/bin/bash', constants.X_OK)
+    return { target, host }
+  }
+  const inventory = project === '@extra' ? [] : app.files.inventory(project)
+  const grants = project === '@extra' ? app.extraFiles() : []
+  const entries =
+    project === '@extra'
+      ? extraNames(grants).map((file, i) => ({
+          file,
+          grant: grants[i],
+          read: () => extraText(grants[i], home)
+        }))
+      : inventory
+          .filter((e) => e.editable)
+          .map(({ file, size }) => ({ file, size, read: () => app.files.read(file, project) }))
+  const entry = entries.find((e) => e.file === path)
+  function readable(e) {
+    const target = e.grant ? checkGrant(e.grant, home) : app.files.path(e.file, project)
+    accessSync(target, constants.R_OK)
+    return e.size ?? lstatSync(target).size
+  }
+  if (name === 'read') {
+    if (!entry) unavailable()
+    readable(entry)
+  }
+  if (name === 'ls' && entry?.grant) readable(entry)
+  if (name === 'grep' && project === '@extra') entries.slice(0, 500).forEach(readable)
+  if (name === 'ls' && path !== '.' && !entry && !inventory.some((e) => e.folder && e.file === path))
+    unavailable()
+  if (name === 'bash') {
+    if (entries.length > 500)
+      throw new ToolFeedback('Bash staging exceeds 500 files. Use scoped read or search tools instead.')
+    if (entries.reduce((size, e) => size + readable(e), 0) > 5000000)
+      throw new ToolFeedback('Bash staging exceeds 5000000 bytes. Use scoped read or search tools instead.')
+    try {
+      if (process.platform !== 'darwin') fail()
+      accessSync('/usr/bin/sandbox-exec', constants.X_OK)
+      accessSync('/bin/bash', constants.X_OK)
+    } catch {
+      throw new ToolFeedback('Bash sandbox unavailable. Use read, find or grep instead.')
+    }
+  }
+  return { inventory, entries, entry }
+}
+
+export function checkInspection(app, home, projects, name, args) {
+  const options = app.options()
+  const policy = validateInspection(options, projects, name, args)
+  prepareInspection(app, home, options, name, args)
+  return policy
+}
+
 export async function inspectWorkspace(app, home, projects, name, args, approved = false) {
   const options = app.options()
   if (validateInspection(options, projects, name, args) === 'ask' && !approved) fail()
-  const { project, path, query, command } = args
-  const host = options.sandbox === false && project !== '@extra'
+  const { path, query, command } = args
+  const {
+    target,
+    host,
+    inventory = [],
+    entries: scoped,
+    entry
+  } = prepareInspection(app, home, options, name, args)
   if (host) {
-    const target = app.files.hostPath(path || '.', project)
     if (name === 'bash') return runShell(target, command)
     if (name === 'ls') {
       const stat = lstatSync(target, { throwIfNoEntry: false })
@@ -225,33 +316,10 @@ export async function inspectWorkspace(app, home, projects, name, args, approved
     }
     if (name === 'read') return app.files.readPlan({ file: target, sandbox: false }).slice(0, limit)
   }
-  const grants = app.extraFiles()
-  const inventory = host || project === '@extra' ? [] : app.files.inventory(project)
-  const entries = host
-    ? hostEntries(app.files.hostPath(path || '.', project))
-    : project === '@extra'
-      ? extraNames(grants).map((file, i) => ({ file, read: () => extraText(grants[i], home) }))
-      : inventory
-          .filter((e) => e.editable)
-          .map(({ file, size }) => ({ file, size, read: () => app.files.read(file, project) }))
-  if (name === 'read') {
-    const entry = entries.find((e) => e.file === path)
-    if (!entry)
-      throw new ToolFeedback(
-        'File unavailable in this scope. Use ls or find if available and copy an exact readable path.'
-      )
-    return entry.read().slice(0, limit)
-  }
-  // A file path asked of ls shows that file's size instead of an empty listing.
-  if (name === 'ls' && path !== '.') {
-    const self = entries.find((e) => e.file === path)
-    if (self) return self.size === undefined ? path : path + '  ' + self.size
-  }
-  if (name === 'bash') {
-    if (entries.length > 500)
-      throw new ToolFeedback('Bash staging exceeds 500 files. Use scoped read or search tools instead.')
-    return bash(entries, command)
-  }
+  if (name === 'read') return entry.read().slice(0, limit)
+  if (name === 'ls' && entry) return entry.size === undefined ? path : path + '  ' + entry.size
+  if (name === 'bash') return bash(scoped, command)
+  const entries = host ? hostEntries(target) : scoped
   const result = []
   const seen = new Set()
   let size = 0

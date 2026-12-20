@@ -81,3 +81,47 @@ export function lastEditFailure(bus, input) {
       ' Use only verified text. Any corrected proposal needs fresh approval.'
     )
 }
+
+// Only host-authored corrections travel to later turns. Never include response
+// bodies, provider messages, command output or exceptions from widget scripts.
+const browserRules = new Map([
+  ['Search key unavailable', 'Re-enter the saved search key or choose another permitted provider.'],
+  ['HTTP 202', 'No results returned yet. Check for a fallback result before retrying.'],
+  ['HTTP 400', 'Request rejected. Check the URL or simplify the query before retrying.'],
+  ['HTTP 401', 'Check the selected provider and API key before retrying.'],
+  ['HTTP 403', 'Access denied. Check provider access or use another permitted source.'],
+  ['HTTP 404', 'Check the requested address before retrying.'],
+  ['HTTP 429', 'Rate limited. Wait before retrying.'],
+  ['Unexpected search redirect', 'Search redirected. Try another permitted provider.'],
+  [
+    'Invalid search response',
+    'Search returned an unsupported result format. Try another permitted provider.'
+  ],
+  ['Page outside allowed domains.', 'Choose a URL whose redirects also stay within permitted domains.'],
+  ['Unsupported page type', 'Choose a supported text or HTML page.'],
+  ['Page too large', 'Choose a smaller page under 2 MiB.'],
+  ['Too many redirects', 'Use a direct URL within the permitted domains.']
+])
+
+export function browserFailure(error, reason) {
+  const rule = browserRules.get(error.message)
+  if (rule) return reason.startsWith('HTTP ') ? reason + '. ' + rule : rule
+  if (/^HTTP 5\d\d$/.test(reason)) return reason + '. Provider error. Try again later.'
+  if (error instanceof SyntaxError) return 'Invalid provider response. Try another permitted source.'
+  if (error.name === 'TimeoutError') return 'Request timed out. Check connectivity or try again later.'
+  if (/^HTTP \d{3}$/.test(reason) || ['Host not found', 'Connection refused'].includes(reason)) return reason
+  return 'Request failed. Check connectivity and provider settings before retrying.'
+}
+
+export function executionFeedback(bus, id) {
+  return bus
+    .all(
+      `SELECT json_extract(detail,'$.executionFeedback') AS message FROM trace
+     WHERE (event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic='proposal.requested'))
+     AND json_type(detail,'$.executionFeedback')='text' ORDER BY rowid DESC LIMIT 3`,
+      id,
+      id
+    )
+    .reverse()
+    .map((row) => row.message)
+}

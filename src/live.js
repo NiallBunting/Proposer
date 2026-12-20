@@ -1,11 +1,11 @@
-import { watchedFailure } from './tool-feedback.js'
+import { browserFailure, executionFeedback, watchedFailure } from './tool-feedback.js'
 import { available, pluginTools, plugins, hasTrigger, searchTools } from './plugins.js'
 import { editableCapture, watchedBinding, prepareWatchedEdit, applyWatchedEdit } from './watched-edit.js'
 import { recentDecisions } from './outcomes.js'
 import { inputSearch } from './input-search.js'
 import { recordFailure } from './review-failure.js'
 import { activeModels } from './models.js'
-import { inspectWorkspace, extraNames } from './workspace-tools.js'
+import { checkInspection, inspectWorkspace, extraNames } from './workspace-tools.js'
 import {
   capabilities,
   localCommand,
@@ -815,7 +815,13 @@ export class Live {
         reply: steps.find((s) => s.actor === 'proposer' && s.reply)?.reply,
         tool: steps.find((s) => s.selected)?.selected?.tool,
         decisions: steps.filter((s) => s.actor === 'proposer' && s.reason).map((s) => s.reason),
-        result: this.b.one('SELECT state FROM operations WHERE event=?', row.id)?.state
+        result:
+          [
+            ...executionFeedback(this.b, row.id),
+            ...steps
+              .filter((s) => s.resultInput)
+              .map((s) => s.tool + ' result saved as input #' + s.resultInput)
+          ].join(' ') || this.b.one('SELECT state FROM operations WHERE event=?', row.id)?.state
       }
     })
   }
@@ -1020,6 +1026,14 @@ export class Live {
                   ...(connections.length ? { connections } : {})
                 },
                 binding: signature([models, projects, grants, options.sandbox, options.workspaceTools]),
+                checkInspection: (name, args) =>
+                  checkInspection(
+                    this.app,
+                    this.home,
+                    extras.length ? [...projects, '@extra'] : projects,
+                    name,
+                    args
+                  ),
                 inspect: (name, args, approved) =>
                   inspectWorkspace(
                     this.app,
@@ -1649,8 +1663,24 @@ export class Live {
     return c[call.tool] || 'ask'
   }
 
+  // Public searches and page reads never need another provider's key.
+  browserKey(c, tool) {
+    if (tool !== 'browser.' + c.provider || !c.credential) return ''
+    try {
+      const key = this.vault.read(c)
+      if (typeof key === 'string' && key.trim() && !/[^\x20-\x7e]/.test(key)) return key
+    } catch {
+      // Keep vault exceptions and the key out of the correction loop.
+    }
+    return null
+  }
+
   checkOutput(c, call, chatEvent, proposer) {
     validateOutput(c, call)
+    if (c.type === 'browser' && this.browserKey(c, call.tool) === null)
+      throw Error(
+        'The saved search key is unavailable or invalid. Re-enter it or choose another permitted provider.'
+      )
     if (call.tool === 'files.edit' && (!proposer || !chatEvent))
       throw Error('Edit requires a watched file review.')
     if (c.type !== 'watcher') return
@@ -1762,7 +1792,12 @@ export class Live {
     // An Allow call in a batch cannot introduce an unplanned approval.
     const modes = plan.policy === 'ask' ? ['allow', 'ask'] : ['allow']
     const tool = modes.flatMap((mode) =>
-      searchTools.filter((tool) => tool !== plan.call.tool && this.outputPolicy(c.id, { tool }) === mode)
+      searchTools.filter(
+        (tool) =>
+          tool !== plan.call.tool &&
+          this.outputPolicy(c.id, { tool }) === mode &&
+          this.browserKey(c, tool) !== null
+      )
     )[0]
     if (!tool) return 'failed'
     const b = this.b
@@ -1850,14 +1885,21 @@ export class Live {
         }
         return finish('executed', write)
       }
-      const result = await this.api.deliver(c, this.vault.read(c), this.home, plan.call, plan.uid)
+      const secret = c.type === 'browser' ? this.browserKey(c, plan.call.tool) : this.vault.read(c)
+      if (secret === null) throw Error('Search key unavailable')
+      const result = await this.api.deliver(c, secret, this.home, plan.call, plan.uid)
       return finish('executed', result)
     } catch (error) {
       const reason = cleanError(error)
       if (c.type === 'browser') {
         const search = searchTools.includes(plan.call.tool)
-        const outcome = (search ? 'Search failed' : 'Page read failed') + ' — ' + reason
-        finish('failed', undefined, { error: reason, outcome })
+        const guidance = browserFailure(error, reason)
+        const outcome = (search ? 'Search failed' : 'Page read failed') + ' — ' + guidance
+        finish('failed', undefined, {
+          error: guidance,
+          outcome,
+          executionFeedback: plan.call.tool + ': ' + outcome
+        })
         if (!search || plan.fallbackOf) return 'failed'
       } else {
         b.log(op.event, { error: reason })

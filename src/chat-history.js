@@ -1,3 +1,5 @@
+import { executionFeedback } from './tool-feedback.js'
+
 // Only previousActivity counts. The system prompt, workspace and current
 // request travel separately and never enter the compaction plan.
 const threshold = 40000
@@ -34,7 +36,7 @@ function read(bus, row) {
     ].join('\n'),
     assistant: steps.find((s) => s.reply)?.reply,
     tool: steps.find((s) => s.selected)?.selected?.tool,
-    result: results.join(', ') || row.state
+    result: [...executionFeedback(bus, row.id), ...results].join(', ') || row.state
   }
 }
 

@@ -1,10 +1,16 @@
-import { lastEditFailure, ToolFeedback, unavailableTool, invalidReason, planningFeedback } from './tool-feedback.js'
+import {
+  executionFeedback,
+  lastEditFailure,
+  ToolFeedback,
+  unavailableTool,
+  invalidReason,
+  planningFeedback
+} from './tool-feedback.js'
 import { rememberDetail } from './chat-work.js'
 import { internal } from './tool-names.js'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { senderAlias, visibleSender } from './contacts.js'
-import { validateInspection } from './workspace-tools.js'
 import { memoryNote } from './mail.js'
 import { validate, vocabulary } from './guard.js'
 import { searchLimit, searchRequestValid } from './input-search.js'
@@ -666,7 +672,11 @@ export async function runAgents({
     const effects = []
     const readerFailures = []
     let readerCalls = 0
-    let inspectionCalls = 0
+    const inspectionCalls = calls.filter(({ name }) => inspect.includes(name)).length
+    if (readCount + inspectionCalls > inspectionLimit)
+      return reject(
+        'The response needs more workspace inspections than remain. Use fewer calls or finish with existing evidence.'
+      )
     let searchCalls = 0
     let proposalCalls = 0
     let blocking = 0
@@ -705,16 +715,10 @@ export async function runAgents({
       if (inspect.includes(name)) {
         let policy
         try {
-          policy = validateInspection(
-            actions.options,
-            actions.extras.length ? [...projects, '@extra'] : projects,
-            name,
-            args
-          )
+          policy = actions.checkInspection(name, args)
         } catch (error) {
           return reject(inspectionFeedback(name, error))
         }
-        inspectionCalls++
         plans.push({ kind: 'inspect', call: item, policy })
         if (policy === 'ask') blocking++
         continue
@@ -740,10 +744,6 @@ export async function runAgents({
     if (readerCalls + history.length > budget)
       return reject(
         'The response needs more reader rounds than remain. Split the reader questions across turns.'
-      )
-    if (readCount + inspectionCalls > inspectionLimit)
-      return reject(
-        'The response needs more workspace inspections than remain. Use fewer calls or finish with existing evidence.'
       )
     if (searchCalls + search.results.length > searchLimit)
       return reject('The retained input search limit is reached. Use existing results or finish.')
@@ -840,6 +840,16 @@ export async function runAgents({
           continue
         }
         const { name, args } = entry.call
+        // Earlier batch work may have awaited a model or changed this target.
+        try {
+          if (actions.checkInspection(name, args) !== 'ask') {
+            correct(name + ': inspection permissions changed. Review the current tools before continuing.')
+            return false
+          }
+        } catch (error) {
+          correct(inspectionFeedback(name, error))
+          return false
+        }
         readCount++
         const step = {
           ...decisionFor(entry.call),
@@ -904,6 +914,7 @@ export async function runAgents({
     }
     // One owner decision per input: the model may keep gathering evidence meanwhile.
     const approvalPending = pendingApprovals()
+    const failures = executionFeedback(bus, id)
     const editFailure = fileId && originalId && lastEditFailure(bus, originalId)
     // Unshared senders appear as a stable HMAC pseudonym (username@domain codes) when
     // pseudonyms are enabled, so the model can correlate them without learning the address.
@@ -927,6 +938,7 @@ export async function runAgents({
       ...(takenActions.length && { takenActions }),
       ...(priorProposals.length && { priorProposals }),
       ...(approvalPending.length && { approvalPending }),
+      ...(failures.length && { executionFeedback: failures }),
       ...(editFailure && { editFailure }),
       ...(ownerNotice && { ownerNotice }),
       ...(readerValidationError && { readerValidationError }),
@@ -1170,12 +1182,7 @@ export async function runAgents({
     if (inspect.includes(name)) {
       let policy
       try {
-        policy = validateInspection(
-          actions.options,
-          actions.extras.length ? [...projects, '@extra'] : projects,
-          name,
-          args
-        )
+        policy = actions.checkInspection(name, args)
       } catch (error) {
         if (!correct(inspectionFeedback(name, error))) throw Error('Invalid proposal')
         continue

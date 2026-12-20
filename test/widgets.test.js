@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { toolCatalog } from '../src/tool-catalog.js'
-import { decide } from '../src/policy.js'
+import { decide, proposalError } from '../src/policy.js'
 import { actionTools } from '../src/prompts.js'
 import { verifyViews, widgetTree } from '../src/widgets.js'
 
@@ -99,5 +99,20 @@ test('listing a disabled tool never authorizes it or gives a reader output acces
       assert.equal(decide(options, actor, call), 'off')
       assert.equal(decide({ [call.tool]: 'allow' }, actor, call), actor === 'reader' ? 'off' : 'allow')
     }
+  }
+})
+
+test('widget corrections name the failing rule without echoing script or markup', () => {
+  for (const [fields, rule] of [
+    [{ rows: 4 }, /columns.*rows/],
+    [{ expiresAt: 'yesterday' }, /future UTC/],
+    [{ html: '<img src="PRIVATE">' }, /visible text/],
+    [{ script: 'PRIVATE (' }, /JavaScript/],
+    [{ tabs: ['PRIVATE'] }, /Tabs require/],
+    [{ bars: [{ label: 'PRIVATE', value: -1 }] }, /nonnegative/]
+  ]) {
+    const message = proposalError({ ...tile, ...fields }, {})
+    assert.match(message, rule)
+    assert.doesNotMatch(message, /PRIVATE/)
   }
 })

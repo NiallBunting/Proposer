@@ -23,7 +23,7 @@ import { phoneApprovals } from '../src/phone-approvals.js'
 import { phoneRequest, phoneUpdates } from '../src/phone.js'
 import { Desktop } from '../src/desktop.js'
 import { locations } from '../src/storage.js'
-import { grantFile, inspectWorkspace } from '../src/workspace-tools.js'
+import { checkInspection, grantFile, inspectWorkspace } from '../src/workspace-tools.js'
 import { Live } from '../src/live.js'
 import { mailbox, deliver, endpoint } from '../src/connectors.js'
 import { capabilities } from '../src/assistant.js'
@@ -5374,7 +5374,9 @@ test('search HTTP failure stages one fresh Ask and limits the retry to the same 
   assert.equal(await live.review(original.token, true), 'pending')
   assert.deepEqual(calls, [call])
   const trace = desk.dispatch('trace', { id: original.event })
-  assert.ok(trace.steps.some((s) => s.state === 'failed' && s.outcome === 'Search failed — HTTP 202'))
+  assert.ok(
+    trace.steps.some((s) => s.state === 'failed' && /Search failed — HTTP 202.*fallback/.test(s.outcome))
+  )
   const [retry] = desk.app.pending()
   assert.deepEqual(retry.call, { tool: 'browser.keenable', query: 'example' })
   assert.notEqual(retry.token, original.token)
@@ -5518,4 +5520,97 @@ test('only the corrected watched edit reaches approval after an extra trailing h
   assert.equal(readFileSync(file, 'utf8'), 'fish\n\n\n')
   assert.equal(await live.decision(requests[0].token, true), 'executed')
   assert.equal(readFileSync(file, 'utf8'), 'tea\n\n\n')
+})
+
+test('Ask rejects missing paths before approval and rechecks the corrected read on dispatch', async (t) => {
+  const seen = []
+  const { desk, live, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      seen.push(state.readerValidationError || state.workspaceResults[0]?.result)
+      if (state.workspaceResults.length) return finish()
+      const path = state.readerValidationError ? 'example.md' : 'PRIVATE_missing.md'
+      return { name: 'read', args: { project: '@memory', path, reason: 'Review example' } }
+    }
+  })
+  desk.dispatch('settings', { key: 'workspaceRead', value: 'ask', base: desk.snapshot().config })
+  desk.app.save('@memory', 'example.md', '', 'PRIVATE_CONTENT')
+  await live.evaluate()
+  const [op] = desk.snapshot().pending
+  assert.equal(op.call.path, 'example.md')
+  assert.match(seen[1], /exact readable file path/)
+  assert.ok(timeline(live.b.trace(id)).some((row) => row.label === seen[1]))
+  unlinkSync(desk.app.files.path('example.md', '@memory'))
+  await live.decision(op.token, true)
+  assert.match(seen.at(-1).error, /File unavailable/)
+  assert.doesNotMatch(JSON.stringify(seen), /PRIVATE/)
+})
+
+test('inspection checks validate host roots and sandbox staging without executing commands', (t) => {
+  const { desk, home, folder } = fixture(t)
+  const check = (name, args) =>
+    checkInspection(desk.app, home, ['@memory'], name, {
+      project: '@memory',
+      reason: 'Check',
+      ...args
+    })
+  assert.throws(() => check('ls', { path: 'missing' }), /existing file or folder/)
+  const marker = join(folder, 'marker')
+  const command = 'touch ' + marker
+  desk.dispatch('sandbox', { enabled: false })
+  check('bash', { command })
+  assert.equal(existsSync(marker), false)
+  const path = join(folder, 'large.md')
+  writeFileSync(path, 'x'.repeat(500001))
+  assert.throws(() => check('read', { path }), /500000/)
+  for (const name of ['find', 'grep'])
+    assert.throws(() => check(name, { path, query: 'test' }), /accessible directory/)
+  desk.dispatch('sandbox', { enabled: true })
+  for (let i = 0; i < 11; i++)
+    writeFileSync(desk.app.files.path('file' + i + '.md', '@memory'), 'x'.repeat(490000))
+  assert.throws(() => check('bash', { command }), /5000000 bytes/)
+  assert.equal(existsSync(marker), false)
+})
+
+test('search checks the selected key locally and returns safe HTTP guidance to the agent', async (t) => {
+  let count = 0
+  const { live, add, desk } = fixture(t, {
+    deliver: async () => {
+      count++
+      throw Error('HTTP 400')
+    }
+  })
+  const id = add(
+    { type: 'browser', provider: 'brave', 'browser.keenable': 'allow', 'browser.duckduckgo': 'off' },
+    'invalid\nkey'
+  )
+  await assert.rejects(live.proposeOutput(id, { tool: 'browser.brave', query: 'test' }), /search key/)
+  assert.equal(count, 0)
+  assert.equal(desk.app.pending().length, 0)
+  const entry = live.stageOutput(id, { tool: 'browser.keenable', query: 'test' })
+  await live.deliverAllowed(entry)
+  assert.equal(count, 1)
+  const { event } = live.b.one('SELECT event FROM operations WHERE token=?', entry.token)
+  assert.ok(live.b.trace(event).steps.some((s) => /HTTP 400.*simplify the query/.test(s.executionFeedback)))
+  assert.equal(desk.app.pending().length, 0)
+})
+
+test('PA sees the browser correction on its next turn without provider data', async (t) => {
+  let connection
+  const turns = []
+  const { live, add } = fixture(t, {
+    deliver: async () => {
+      throw Error('HTTP 429')
+    },
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1)
+        return { name: 'browser_keenable', args: { connection, query: 'news', reason: 'Check news' } }
+      return { name: 'reply', args: { message: 'Try later.', reason: 'Rate limited' } }
+    }
+  })
+  connection = add({ type: 'browser', 'browser.keenable': 'allow', 'browser.duckduckgo': 'off' })
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1' })
+  await live.chat('Search news')
+  await live.chat('What happened to the search?')
+  assert.match(turns[1].previousActivity.at(-1).result, /HTTP 429.*Wait before retrying/)
 })

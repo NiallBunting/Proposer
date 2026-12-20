@@ -1,5 +1,5 @@
 import { validTask, scheduleError, scheduleFields, addJob } from './jobs.js'
-import { validWidget } from './widgets.js'
+import { validWidget, widgetError } from './widgets.js'
 import { vocabulary } from './guard.js'
 import { createHash } from 'node:crypto'
 
@@ -225,7 +225,8 @@ export function proposalError(call, config) {
     )
       return 'Supply a nonempty message up to 4000 characters without NUL characters.'
     return call.tool === 'notify.draw'
-      ? 'Check the grid, future UTC expiresAt, bars, permitted HTML and script syntax. Try a plain text tile.'
+      ? widgetError(call) ||
+          'Use only offered fields. Supply 1 to 10 bars with a single-line label up to 48 characters and a nonnegative numeric value, or omit bars.'
       : 'Supply only title, message and reason.'
   }
   return 'Use only the required fields from the offered tool schema.'

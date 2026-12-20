@@ -804,10 +804,9 @@ export class App {
                 if (Date.parse(plan.call.expiresAt) <= Date.now()) return transition('blocked')
                 b.log(op.event, { actor: 'host', outcome: 'Widget views verified', widgetViews: views })
               } catch {
-                b.log(op.event, {
-                  actor: 'host',
-                  outcome: 'Widget failed verification. Check script output, markup and runtime limits.'
-                })
+                const outcome =
+                  'Widget failed verification. Return short supported HTML for every tab within the runtime limit, or omit script and tabs.'
+                b.log(op.event, { actor: 'host', outcome, executionFeedback: outcome })
                 return transition('failed')
               }
             }

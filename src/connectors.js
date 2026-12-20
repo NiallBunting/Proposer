@@ -348,6 +348,7 @@ const promptFields = new Set([
   'fields',
   'openTasks',
   'recentDecisions',
+  'executionFeedback',
   'editFailure',
   'priorProposals'
 ])

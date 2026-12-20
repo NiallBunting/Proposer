@@ -26,6 +26,14 @@ mode the order is Keenable, Brave, then DuckDuckGo. Off and unavailable provider
 are skipped. To keep queries with one provider, turn the others Off. A page read
 never switches providers. A failed search can still have reached the provider.
 
+Before approval, the host checks the request and whether the selected key can
+be read locally and used in a request header. Only a live request can confirm
+provider acceptance. Processing history and the agent’s next turn include
+guidance for common failures. HTTP 202 means the request returned no usable
+results, HTTP 400 suggests checking the request, and HTTP 429 means wait before
+retrying. Check for an alternate provider’s result first. These messages omit
+provider response bodies and keys.
+
 Enter comma-separated allowed or blocked page domains, such as
 `example.org, example.com`. Rules include subdomains. Blocks take precedence.
 An empty allow list permits any supported public site. These rules cover page reads,

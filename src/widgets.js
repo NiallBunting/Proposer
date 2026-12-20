@@ -36,8 +36,14 @@ export function widgetTree(html) {
 }
 
 export function validWidget(c, now = Date.now()) {
+  return !widgetError(c, now)
+}
+
+export function widgetError(c, now = Date.now()) {
+  let rule = 'Use 1 or 2 columns and 1 to 3 rows.'
   try {
     check([1, 2].includes(c.columns) && [1, 2, 3].includes(c.rows))
+    rule = 'Use a valid future UTC expiresAt ending in Z, with seconds and optional milliseconds.'
     check(
       typeof c.expiresAt === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(c.expiresAt)
     )
@@ -47,7 +53,10 @@ export function validWidget(c, now = Date.now()) {
         new Date(expires).toISOString() ===
           (c.expiresAt.includes('.') ? c.expiresAt : c.expiresAt.replace('Z', '.000Z'))
     )
+    rule =
+      'Use visible text and simple HTML up to 8192 characters. Only color and background-color with six-digit hex values are allowed in style. Omit HTML if unsure.'
     if (c.html !== undefined) widgetTree(c.html)
+    rule = 'Supply a valid JavaScript function body up to 8192 characters or omit script and tabs.'
     if (c.script !== undefined) {
       check(
         typeof c.script === 'string' && c.script.trim() && c.script.length <= 8192 && !c.script.includes('\0')
@@ -55,6 +64,7 @@ export function validWidget(c, now = Date.now()) {
       const program = parse('function render(html,tab,index){\n' + c.script + '\n}', { ecmaVersion: 2023 })
       check(program.body.length === 1)
     }
+    rule = 'Tabs require a script and 2 to 5 distinct single-line labels of 1 to 24 characters.'
     if (c.tabs !== undefined) {
       check(
         c.script &&
@@ -65,9 +75,9 @@ export function validWidget(c, now = Date.now()) {
           c.tabs.every((t) => typeof t === 'string' && t.trim() && /^[^\x00-\x1f]{1,24}$/.test(t))
       )
     }
-    return true
+    return null
   } catch {
-    return false
+    return rule
   }
 }
 

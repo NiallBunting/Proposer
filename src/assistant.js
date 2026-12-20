@@ -7,7 +7,7 @@ import { inputSearch } from './input-search.js'
 import { activeModels } from './models.js'
 import { runAgents } from './agents.js'
 import { chatSystem } from './prompts.js'
-import { extraNames, inspectWorkspace } from './workspace-tools.js'
+import { checkInspection, extraNames, inspectWorkspace } from './workspace-tools.js'
 import { digest, decide, proposalError } from './policy.js'
 import { keyContext } from './workspace.js'
 import { outputs } from './connectors.js'
@@ -253,6 +253,8 @@ export async function assistantTurn(live, event) {
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         now: new Date().toISOString()
       },
+      checkInspection: (name, args) =>
+        checkInspection(app, live.home, extras.length ? [...projects, '@extra'] : projects, name, args),
       inspect: (name, args, approved) =>
         inspectWorkspace(
           app,
