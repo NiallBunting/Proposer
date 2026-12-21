@@ -1,7 +1,6 @@
 import { plugins, pluginSettings } from './plugins.js'
 import { memoryCaps, mode, project, tools } from './policy.js'
-import { inspections, readerTools } from './prompts.js'
-import { defaultPersona } from './workspace.js'
+import { inspections, readerTools, defaultPersona } from './prompts.js'
 
 const pollDefaults = {
   mail: 60,

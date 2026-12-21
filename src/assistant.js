@@ -7,7 +7,6 @@ import { toolCatalog } from './tool-catalog.js'
 import { inputSearch } from './input-search.js'
 import { activeModels } from './models.js'
 import { runAgents } from './agents.js'
-import { chatSystem } from './prompts.js'
 import { extraNames } from './workspace-tools.js'
 import { digest, decide, proposalError } from './policy.js'
 import { keyContext } from './workspace.js'
@@ -232,7 +231,8 @@ export async function assistantTurn(live, event) {
     projects,
     markdown,
     worker: true,
-    system: chatSystem,
+    prompts: app.files.prompts,
+    system: app.files.prompts.chatSystem,
     source: event.topic,
     description: request,
     meta: { ...meta, worker: event.topic, name: meta.thread },

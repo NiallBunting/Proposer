@@ -154,6 +154,9 @@ export class Desktop {
       b = a.bus
     let result
     switch (command) {
+      case 'prompts':
+        result = a.files.prompts.preview
+        break
       case 'dismissMessage':
       case 'dismissTile':
       case 'readMessage':
@@ -285,6 +288,18 @@ export class Desktop {
           next.workspaceTools = true
         }
         settings(next, a.files.projects())
+        if (data.key === 'dreamerPrompt') {
+          if (data.base !== a.files.read('policy.json', '@config'))
+            throw Error('Settings changed. Reload before saving.')
+          a.save(
+            '@config',
+            'dreamer_agent.md',
+            data.personaBase ?? a.files.prompts.defaultPersona,
+            data.value
+          )
+          a.files.prompts.defaultPersona = data.value
+          break
+        }
         a.save('@config', 'policy.json', data.base, JSON.stringify(next, null, 2) + '\n')
         break
       }

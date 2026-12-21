@@ -1,4 +1,4 @@
-import { actionTools, connectionTools, inspections, proposerTools, readerTools } from './prompts.js'
+import { actionTools, connectionTools, inspections, proposerTools, readerTools } from './tool-definitions.js'
 import { internal, outputs } from './tool-names.js'
 
 const external = Object.values(outputs).flat()
@@ -26,7 +26,7 @@ export function toolLabel(name) {
 // live requests, including tools that have no eligible connection right now.
 export function toolCatalog({ options, projects, connections, extras = [], bash, jev }) {
   const schemas = [
-    ...proposerTools({ projects, jev: true, memory: true, task: true, roundsLeft: 3 }),
+    ...proposerTools({ projects, jev: true, memory: true, task: true }),
     ...actionTools({
       projects,
       options: { workspaceTools: true, sandbox: options.sandbox, widgetScript: options.widgetScript },

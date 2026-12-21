@@ -111,12 +111,10 @@ test('a batch combines a search and a reader question without extra rounds', asy
   assert.equal(turns[0].turnBudget, 32)
   assert.equal(turns[0].turnsUsed, 0)
   assert.equal(turns[0].turnsRemaining, 32)
-  assert.equal(turns[0].roundsLeft, 3)
   assert.equal(turns[0].inspectionsLeft, 8)
   assert.equal(turns[0].searchesLeft, 3)
   assert.equal(turns[0].proposalLimit, 2)
   assert.equal(turns[1].turnsUsed, 1)
-  assert.equal(turns[1].roundsLeft, 2)
   assert.equal(turns[1].inputSearch.length, 1)
   assert.deepEqual(
     turns[1].history.map((batch) => batch.map((x) => x.answer)),
@@ -126,25 +124,26 @@ test('a batch combines a search and a reader question without extra rounds', asy
   assert.equal(s.stateOf(id), 'no_action_needed')
 })
 
-test('each reader call in a batch consumes its own round', async (t) => {
+test('two batches can gather four reader answers in two turns', async (t) => {
   const turns = []
   const s = setup(t, {
     complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
     proposerTurn: async (c, k, system, state) => {
       turns.push(state)
       if (turns.length === 1) return [safe('First?'), safe('Second?')]
-      return [safe('Third?'), safe('Fourth?')]
+      return turns.length === 2 ? [safe('Third?'), safe('Fourth?')] : finish()
     }
   })
   s.set('toolBudget', 3)
   const id = s.receive('ev1', 'Flight to paris confirmed.')
   await s.live.evaluate()
-  // Two rounds in the first batch; the next two-call batch would overflow the last round.
-  // The rejected correction repeats until the model-turn budget stops the review.
   assert.equal(turns.length, 3)
-  assert.equal(turns[1].roundsLeft, 1)
-  assert.match(guidanceOf(turns[2]), /more reader rounds than remain/)
-  assert.equal(s.stateOf(id), 'done')
+  assert.equal(turns[2].turnsRemaining, 1)
+  assert.deepEqual(
+    turns[2].history.flat().map((item) => item.answer),
+    [4, 4, 4, 4]
+  )
+  assert.equal(s.stateOf(id), 'no_action_needed')
 })
 
 test('systemone and safetype batch together on a Jev reader', async (t) => {
@@ -180,7 +179,6 @@ test('systemone and safetype batch together on a Jev reader', async (t) => {
     turns[1].history.map((batch) => batch.map((x) => x.answer)),
     [['USD'], [4]]
   )
-  assert.equal(turns[1].roundsLeft, 1)
   assert.equal(s.stateOf(id), 'no_action_needed')
 })
 
@@ -662,10 +660,8 @@ test('an invalid preflight reader call consumes no reader round', async (t) => {
   const id = s.receive('ev1', 'Flight confirmed.')
   await s.live.evaluate()
   // The rejected call was never dispatched: no round was reserved.
-  assert.equal(turns[1].roundsLeft, 3)
   assert.deepEqual(turns[1].history, [])
   // The corrected call consumed the single round it used.
-  assert.equal(turns[2].roundsLeft, 2)
   assert.deepEqual(
     turns[2].history.map((batch) => batch.map((x) => x.answer)),
     [[4]]
@@ -739,7 +735,7 @@ test('every response spends one turn of the budget', async (t) => {
   const s = setup(t, {
     complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
     proposerTurn: async (c, k, system, state) => {
-      turns.push(state)
+      turns.push(structuredClone(state))
       if (turns.length === 1) return [safe('First?'), safe('Second?')]
       if (turns.length === 2) return safe('Third?')
       return finish()
@@ -754,8 +750,7 @@ test('every response spends one turn of the budget', async (t) => {
   assert.equal(turns[0].turnsRemaining, 2)
   assert.equal(turns[1].turnsUsed, 1)
   assert.equal(turns[1].turnsRemaining, 1)
-  // The batch's two reader rounds are already spent.
-  assert.equal(turns[1].roundsLeft, 1)
+  assert.equal(turns[1].history.length, 2)
   const steps = s.live.b.trace(id).steps
   assert.ok(steps.some((step) => /Stopped: turn budget of 2 reached/.test(step.outcome ?? '')))
   assert.equal(s.stateOf(id), 'done')
@@ -1142,7 +1137,6 @@ test('a single reader call missing its reason reaches the detailed validation', 
   )
   // The invalid request consumed a model turn but no reader round.
   assert.equal(turns[1].turnsUsed, 1)
-  assert.equal(turns[1].roundsLeft, 3)
   assert.deepEqual(turns[1].history, [])
   assert.equal(s.stateOf(id), 'no_action_needed')
 })
@@ -1170,7 +1164,6 @@ test('a batch reports every malformed reader call together', async (t) => {
   const guidance = guidanceOf(turns[1]) ?? ''
   assert.match(guidance, /safetype: Add a short 'reason'/)
   assert.match(guidance, /safetype: 'questions' must be an array with 1–10 questions\./)
-  assert.equal(turns[1].roundsLeft, 3)
   assert.deepEqual(turns[1].history, [])
   assert.equal(s.stateOf(id), 'no_action_needed')
 })
@@ -1202,7 +1195,6 @@ test('a batch whose action cannot be planned executes nothing', async (t) => {
     'write: this action cannot be prepared for this review; choose a different action or finish.'
   )
   // Nothing in the batch ran: no reader round, no staged operation, no file.
-  assert.equal(turns[1].roundsLeft, 3)
   assert.deepEqual(turns[1].history, [])
   assert.equal(s.desk.app.pending().length, 0)
   assert.equal(existsSync(join(s.home, 'evil.md')), false)

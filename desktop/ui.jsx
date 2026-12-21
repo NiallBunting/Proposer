@@ -1755,12 +1755,31 @@ function Markdown({ text, change }) {
     </div>
   )
 }
+function fileHint(id, file) {
+  if (file === 'TASKS.md')
+    return 'Manage open and completed tasks here or in To-do. Dreamer can review open tasks and suggest next steps.'
+  if (file === 'PROJECT.md')
+    return 'Describe what belongs here so Proposer can route new work. You maintain this description.'
+  if (id !== '@memory') return
+  switch (file) {
+    case 'AGENT.md':
+      return 'You set standing instructions here, including how the assistant should use memory.'
+    case 'SOUL.md':
+      return 'You set the assistant’s tone and style here. Add examples of how you like it to respond.'
+    case 'USER.md':
+      return 'Your profile and preferences. You can edit them directly, and Dreamer can update them with permission.'
+    case 'MEMORY.md':
+      return 'Key facts and links to detailed notes. Dreamer can maintain this file with permission. You can edit it anytime.'
+  }
+}
+
 function Editor({ item, onSave }) {
   const { run, notify } = useApp()
   const [file] = useState(Object.keys(item.docs)[0]),
     [draft, edit] = useState(),
     [history, show] = useState(),
     [mode, mark] = useState('read')
+  const hint = fileHint(item.id, file)
   const base = item.docs[file]
   const text = draft?.text ?? base
   const change = (value) => edit({ base: draft?.base ?? base, text: value })
@@ -1792,6 +1811,7 @@ function Editor({ item, onSave }) {
           Save changes
         </button>
       </div>
+      {hint && <small className="muted">{hint}</small>}
       <div className="editorBody">
         {mode === 'read' ? (
           <Markdown key={draft?.base ?? base} text={text} change={change} />
@@ -1873,7 +1893,9 @@ function ProjectFiles({ item, initialFile }) {
   )
   const [adding, add] = useState('')
   const [hidden, hide] = useState(false)
-  const [closed, collapse] = useState({})
+  const [closed, collapse] = useState(() =>
+    Object.fromEntries(entries.filter((e) => e.folder).map((e) => [e.file, true]))
+  )
   const dragging = useRef()
   const [target, highlight] = useState(null)
   const [doc, loaded] = useState()

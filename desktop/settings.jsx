@@ -8,7 +8,7 @@ import { plugins } from '../src/plugins.js'
 import { toolIcons } from './tool-icons.js'
 import { activeModels } from '../src/models.js'
 import ToolCatalog from './tools.jsx'
-import { prompts, readerTools, inspections, inputIntro } from '../src/prompts.js'
+import { readerTools, inspections, inputIntro } from '../src/tool-definitions.js'
 import React, { useState } from 'react'
 import {
   Smartphone,
@@ -28,6 +28,7 @@ import {
 
 export default function Settings({ app }) {
   const { connections, options: o, config, run, go, storage, open } = app
+  const [prompts, setPrompts] = useState({})
   const latestDream = app.events.find((e) => e.topic === 'dream.run')
   const [current, choose] = useState(app.project === 'Dreamer' ? 'Dreamer' : 'General'),
     [expanded, expand] = useState(''),
@@ -50,6 +51,7 @@ export default function Settings({ app }) {
           : '')
       }
       onClick={() => {
+        if (id === 'Prompts') run('prompts', {}, setPrompts)
         choose(id)
         page('General')
       }}
@@ -377,9 +379,11 @@ export default function Settings({ app }) {
                 </Row>
                 <Row
                   title="Agent prompt"
-                  desc="The persona that leads the Dreamer's prompts, stored in settings. Dreamer maintains supporting knowledge under dreamer/ inside @memory."
+                  desc="Edits are saved to prompts/dreamer/dreamer_agent.md. Dreamer maintains supporting knowledge under dreamer/ inside @memory."
                 >
-                  <button onClick={() => setPromptDraft(o.dreamerPrompt)}>Edit prompt</button>
+                  <button onClick={() => setPromptDraft({ base: o.dreamerPrompt, text: o.dreamerPrompt })}>
+                    Edit prompt
+                  </button>
                 </Row>
                 {toggle(
                   'dreamChats',
@@ -484,10 +488,18 @@ export default function Settings({ app }) {
             )}
             {current === 'Prompts' && (
               <section className="panel">
+                <Row
+                  title="Prompt files"
+                  desc="Edit the Markdown files in this workspace’s prompts folder. Restart Proposer to load your edits."
+                >
+                  <button onClick={() => run('revealPrompts')}>
+                    Show prompts in Finder <FolderOpen />
+                  </button>
+                </Row>
                 <p>
-                  The proposer gets USER.md, SOUL.md, AGENT.md and MEMORY.md, plus PROJECT.md, TASKS.md and
-                  SUMMARY.md for eligible projects. The reader gets the original in a separate chat. Only
-                  checked answers and text you approve reach the proposer.
+                  The proposer gets USER.md, SOUL.md, AGENT.md and MEMORY.md, plus PROJECT.md and TASKS.md for
+                  eligible projects. The reader gets the original in a separate chat. Only checked answers and
+                  text you approve reach the proposer.
                 </p>
                 {[
                   [
@@ -552,7 +564,7 @@ export default function Settings({ app }) {
                       </Row>
                       <Row
                         title="Maximum model turns per review"
-                        desc="Every model response counts as one turn, however many independent calls it contains. Each tool has its own smaller limit. Start a chat message with /finish to allow twice this many turns for that request."
+                        desc="Every model response counts as one turn, however many independent calls it contains. Reader calls share this budget. Searches and workspace inspections have separate limits. Start a chat message with /finish to allow twice this many turns for that request."
                       >
                         <input
                           className="budgetInput"
@@ -677,16 +689,24 @@ export default function Settings({ app }) {
               aria-label="Agent prompt"
               rows={16}
               style={{ width: '100%' }}
-              value={promptDraft}
-              onChange={(e) => setPromptDraft(e.target.value)}
+              value={promptDraft.text}
+              onChange={(e) => setPromptDraft({ ...promptDraft, text: e.target.value })}
             />
             <footer style={{ display: 'flex', gap: 8 }}>
               <button
                 className="primary"
-                disabled={promptDraft === o.dreamerPrompt}
+                disabled={promptDraft.text === promptDraft.base}
                 onClick={() => {
-                  change('dreamerPrompt', promptDraft)
-                  setPromptDraft(null)
+                  run(
+                    'settings',
+                    {
+                      key: 'dreamerPrompt',
+                      value: promptDraft.text,
+                      base: config,
+                      personaBase: promptDraft.base
+                    },
+                    () => setPromptDraft(null)
+                  )
                 }}
               >
                 Save

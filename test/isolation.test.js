@@ -138,7 +138,7 @@ test('an invalid Jev answer stays Unknown and never crosses', async (t) => {
       complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
       jevBatch: async () => ({ q0: { choice: bad } }),
       proposerTurn: async (c, k, system, state) =>
-        state.roundsLeft < 3
+        state.history.length > 0
           ? finish()
           : askBatch([{ type: 'choice', prompt: 'Currency?', options: ['USD', 'GBP'] }], 'systemone')
     },
@@ -168,7 +168,9 @@ test('an invalid SafeType answer triggers host-authored correction only', async 
       return safe === 1 ? '["' + bad + '"]' : '[4]'
     },
     proposerTurn: async (c, k, system, state) =>
-      state.roundsLeft < 3 ? finish() : askBatch([{ type: 'integer', prompt: 'How many?', min: 0, max: 10 }])
+      state.history.length > 0
+        ? finish()
+        : askBatch([{ type: 'integer', prompt: 'How many?', min: 0, max: 10 }])
   })
   const eventId = s.receive('ev1', 'Order ' + raw + ' quantity?')
   await s.live.evaluate()
@@ -200,7 +202,9 @@ test('malformed reader payloads and types fail closed without echoing', async (t
       return replies[i++]
     },
     proposerTurn: async (c, k, system, state) =>
-      state.roundsLeft < 3 ? finish() : askBatch([{ type: 'integer', prompt: 'How many?', min: 0, max: 10 }])
+      state.history.length > 0
+        ? finish()
+        : askBatch([{ type: 'integer', prompt: 'How many?', min: 0, max: 10 }])
   })
   const eventId = s.receive('ev1', 'Order ' + raw)
   await s.live.evaluate()
@@ -225,7 +229,9 @@ test('a reader transport failure cannot carry private details into prompts', asy
       throw Error('provider exploded with ' + bad)
     },
     proposerTurn: async (c, k, system, state) =>
-      state.roundsLeft < 3 ? finish() : askBatch([{ type: 'integer', prompt: 'How many?', min: 0, max: 10 }])
+      state.history.length > 0
+        ? finish()
+        : askBatch([{ type: 'integer', prompt: 'How many?', min: 0, max: 10 }])
   })
   const eventId = s.receive('ev1', 'Order quantity?')
   await s.live.evaluate()
@@ -283,7 +289,7 @@ test('full disclosure releases exactly the selected snapshot on approval', async
   const s = setup(t, {
     complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : 'unused'),
     proposerTurn: async (c, k, system, state) =>
-      state.roundsLeft < 3
+      state.history.length > 0
         ? finish()
         : { name: 'disclosure', args: { reason: 'Owner asked for the full input.' } }
   })
@@ -701,8 +707,11 @@ test('a file change carries only its checked counts into the privileged prompt',
   const fileTurns = turns.filter((state) => state.source === 'file change')
   assert.ok(fileTurns.length >= 1, 'the file change reached the proposer')
   // The checked sentence reports counts, never the file text.
-  assert.ok(fileTurns.some((state) => /The change edits 2 lines and the file is 2 lines long\./.test(state.input)))
-  for (const state of fileTurns) assert.ok(!state.input.includes(secret), 'file content leaked into the input line')
+  assert.ok(
+    fileTurns.some((state) => /The change edits 2 lines and the file is 2 lines long\./.test(state.input))
+  )
+  for (const state of fileTurns)
+    assert.ok(!state.input.includes(secret), 'file content leaked into the input line')
   for (const envelope of s.privileged())
     assert.ok(!envelope.includes(secret), 'file content leaked to a privileged request')
 })
@@ -793,7 +802,9 @@ test('the privileged request boundary excludes state fields outside the allowlis
   )
   assert.equal(bodies.length, 1)
   // Allowlisted state reaches the wire; everything else stays inside the host.
-  const prompt = JSON.parse(bodies[0]).messages.map((m) => m.content).join('\n')
+  const prompt = JSON.parse(bodies[0])
+    .messages.map((m) => m.content)
+    .join('\n')
   assert.ok(prompt.includes('"hint":"invoice"'))
   assert.ok(!bodies[0].includes(leak))
 })
@@ -856,7 +867,9 @@ test('a live review serialises no quarantine content into the real request', asy
     total: 120
   })
   // The real serialised request carries validated state but no quarantine content.
-  const prompt = JSON.parse(bodies[0]).messages.map((m) => m.content).join('\n')
+  const prompt = JSON.parse(bodies[0])
+    .messages.map((m) => m.content)
+    .join('\n')
   assert.ok(prompt.includes('"hint":"invoice"'))
   assert.ok(!bodies[0].includes(raw))
   assert.ok(!bodies[0].includes('private@example.test'))

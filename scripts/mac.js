@@ -37,7 +37,11 @@ for (const f of ['style.css', 'index.html', 'bundle.js', 'main.js', 'phone.js', 
   cpSync('desktop/' + f, dir + '/desktop/' + f)
 cpSync('transport/target/debug/proposer-link', contents + '/MacOS/proposer-link')
 run('codesign', '--force', '--sign', '-', contents + '/MacOS/proposer-link')
-cpSync('src', dir + '/src', { recursive: true })
+for (const folder of ['src', 'prompts'])
+  cpSync(folder, dir + '/' + folder, {
+    recursive: true,
+    filter: (path) => !path.split('/').pop().startsWith('.')
+  })
 const lock = JSON.parse(readFileSync('package-lock.json'))
 for (const [path, info] of Object.entries(lock.packages)) {
   if (!path.startsWith('node_modules/') || info.dev || path.includes('/node_modules/')) continue

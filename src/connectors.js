@@ -8,7 +8,7 @@ export { watchPath } from './connectors/files.js'
 export { endpoint, mailbox, watch }
 import { plugins, pluginTools, available } from './plugins.js'
 import { browserAdapter } from './browser.js'
-import { argumentLimit } from './prompts.js'
+import { argumentLimit, reviewInstruction } from './prompts.js'
 import { ToolFeedback, unavailableTool } from './tool-feedback.js'
 import { Agent, fetch as modelFetch } from 'undici'
 import { defaultModelTimeoutMinutes } from './settings.js'
@@ -253,10 +253,10 @@ export async function jevQuestion(c, key, state, id, spec) {
   return answers?.[id]?.choice
 }
 
-export async function jevChoice(c, key, state) {
+export async function jevChoice(c, key, state, instructions = reviewInstruction) {
   return jevQuestion(c, key, state, 'decision', {
     type: 'choice',
-    instructions: 'Evaluate the fixed review task against the source context.',
+    instructions,
     criteria: { review: 'Keep the proposed task for policy review', skip: 'Discard the proposed task' }
   })
 }
@@ -315,7 +315,7 @@ const promptFields = new Set([
   'priorProposals'
 ])
 
-const counters = ['roundsLeft', 'turnsUsed', 'turnsRemaining', 'inspectionsLeft', 'searchesLeft']
+const counters = ['turnsUsed', 'turnsRemaining', 'inspectionsLeft', 'searchesLeft']
 const additions = ['inputSearch', 'takenActions']
 
 // Recreate this input's conversation from the journal. Provider-specific call

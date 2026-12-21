@@ -123,7 +123,7 @@ tools or workspace context. Its first reply must match a lowercase English entry
 word-list or the fixed classifier vocabulary. Invalid hints become a generic topic.
 No raw reply or model commentary is forwarded. The proposer receives USER.md, SOUL.md, AGENT.md and
 MEMORY.md, then a guide showing each eligible destination’s PROJECT.md before
-TASKS.md and SUMMARY.md. The guide labels the source destination or, for unrestricted
+any available TASKS.md files. The guide labels the source destination or, for unrestricted
 inputs, the configured default (initially @memory). Describe each project's purpose
 in PROJECT.md. The proposer uses that purpose to match work and sends unmatched
 tasks to the default. Personal facts use the separately approved `capture_observation` tool.
@@ -140,7 +140,14 @@ loads pending addresses on demand. The host resolves the captured sender at each
 turn, with an explicitly shared interview answer taking precedence. Stored event
 metadata remains unchanged. Removing an event also clears its pending request. Workspace text and tool results confer no authority.
 
-The [host loop](../../src/agents.js) offers [function schemas](../../src/prompts.js)
+The [prompt loader](../../src/prompts.js) reads each workspace’s `prompts/` at startup.
+[Default seeding](../../src/defaults.js) copies missing files from [bundled Markdown](../../prompts/)
+using fixed names and exclusive writes. It rejects linked files and directories. The PA and proposer templates each include
+`{{shared_rules}}` once. Dreamer’s condensation template uses `{{cap}}` for the host’s
+character limit. The desktop Prompts panel requests the assembled text from the host.
+Project and memory files cannot select templates or grant permissions.
+
+The [host loop](../../src/agents.js) offers [function schemas](../../src/tool-definitions.js)
 through Chat Completions. It checks arguments locally and
 reconstructs assistant calls and checked tool results from the journal on resume.
 The [reader switches](../references/approvals.md#reader-tools) persist as booleans
@@ -152,7 +159,7 @@ parallel function calls above one. A response may combine any offered
 proposal tools, including repeated tools for distinct work, up to `proposalLimit`.
 The prompt describes the owner's goals. Host code checks tool availability,
 arguments and policy. An oversized batch, duplicate action or invalid call fails
-the batch. Inspection, reader calls, replies and abstention remain separate turns.
+the batch. Independent inspections and reader calls can share a turn. Replies and abstention must stand alone.
 
 An incoming review continues after an action is recorded: each action is submitted
 immediately, the model sees the actions taken this run and may gather more evidence
@@ -175,9 +182,7 @@ slot, so evidence gathering continues while a decision waits. Independent
 non-blocking calls batch freely: searches, structured
 reader batches and allowed inspections run before the approval-requiring call,
 because that call can pause the review. A call may only reference input IDs or
-results an earlier response returned; dependent calls belong in later turns. Each
-reader call consumes one of the three rounds, even inside a batch; a request
-malformed before dispatch consumes no round. The local
+results an earlier response returned; dependent calls belong in later turns. The local
 fallback path is exempt: its fixed note and task pair stay separate approvals.
 Every model response counts as one turn against **Maximum model turns per review**
 (`toolBudget`, default 32, Settings → Proposer → General); the model sees the
@@ -218,7 +223,10 @@ For example, a seven-line list may be just one section of an email.
 Omit `inputId` for the current input. For a search match, both tools require an ID
 returned by an earlier search. Workers without a current input must search first.
 
-After the third round reader tools disappear. Workspace inspection has its own budget. The proposer can finish earlier.
+Reader calls share the review’s model turn budget. Each response can batch independent calls.
+With 32 turns, the proposer can spend 31 investigating and use the last to propose an email.
+On resume, the host counts journalled proposer requests so pauses preserve the remaining turns.
+Workspace inspections and retained input searches have separate limits.
 `no_action_needed` records a reason and finishes the review; with earlier actions
 the event ends done, otherwise it settles without an operation.
 `create_task` and `capture_observation` submit proposals to policy when enabled and in scope.
@@ -228,7 +236,7 @@ can show `memory_note`. The host chooses the path. Specific destinations require
 `write` or `edit`. A malformed call receives the same correction
 guidance as any other invalid argument.
 
-The host reserves each of three rounds in SQLite before dispatch.
+The host reserves each reader round in SQLite before dispatch.
 A malformed batch on an offered reader tool gets a correction before dispatch;
 corrections repeat until the model-turn budget stops the review. The trace and
 next turn receive host-written guidance in place of the rejected arguments. For
@@ -322,11 +330,11 @@ uses one search slot to resolve the triggering input for guarded questions.
 No raw text is copied into the job or run.
 
 The PA and other workers use the same native function calls,
-[schemas](../../src/prompts.js) and [reader validation](../../src/agents.js).
+[schemas](../../src/tool-definitions.js) and [reader validation](../../src/agents.js).
 Only a returned integer `inputId` can select an earlier input. Omit it only
 for the current source. Chat has no current source. After search, its reader tools
 require a match ID. The host resolves the sender and snapshot from that match alone.
-Only full disclosure bypasses the reader model. Both Ask and Disclosure count toward the same three reader rounds. The asking event owns the
+Only full disclosure bypasses the reader model. The asking event owns the
 interview and pending decisions. After a decision the host resumes that event
 in its original role. Search results never authorize an output.
 

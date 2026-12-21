@@ -56,7 +56,8 @@ For public web searches, page reads and page-change triggers, see
 ## Working with files
 
 In **Projects** or **Memory**, use the panel button beside **New file** to hide or show
-the file tree. Use a folder’s arrow to fold it. Drag a file onto a folder to move it,
+the file tree. Folders start collapsed each time you open the viewer. Use a folder’s arrow
+to expand or collapse it. Drag a file onto a folder to move it,
 or onto the workspace name at the top of the tree to return it to the root.
 
 Select a file and use the pencil to rename it, including its extension. Select a file or folder and
@@ -78,6 +79,8 @@ Press Enter to render the finished line and continue typing on the next one. For
 
 Memory is the default space: unrouted review tasks, PA defaults and schedules land there. The
 Memory page works like a project page — file tree, editor, versions, new files and folders.
+Above the four shared files, PROJECT.md and TASKS.md, the editor explains what each file
+is for and who maintains it. These hints stay outside the saved text.
 Four key files are seeded and appended to model prompts by default, cached by content:
 USER.md about you, SOUL.md for the assistant's manner, AGENT.md for standing agent instructions
 and MEMORY.md for core facts. [Dreamer limits](#scheduled-and-dreamer) apply when Dreamer edits them.
@@ -237,7 +240,7 @@ memory note only saves the note. Routine confirmations may need no action.
 
 Under **Settings → Proposer → Inputs**, switch [reader tools](docs/references/approvals.md#reader-tools) on or off individually. All four start enabled.
 
-The proposer calls one reader tool per round, for up to three rounds. Each call requests one text item or up to ten structured answers.
+Reader calls share the review’s model turn budget (32 by default). A batch of independent calls takes one turn. Each call requests one text item or up to ten structured answers.
 
 - **Jev** (`systemone`) is preferred when enabled. It receives the original and proposer-supplied context for choices, scores and yes probabilities.
 - **SafeTypes** (`safetype`) extracts bounded numbers, dates and timestamps.
@@ -398,7 +401,22 @@ independently of chat retention. Dreamer can write private notes without approva
 including in new subfolders; `dreamer/dreams/` is reserved for session records. Turning off
 workspace tools or the relevant write or edit tool blocks model changes. The owner-editable
 persona is the **Agent prompt** setting under **Settings → Dreamer**, opened in a small
-editor with Save and Discard.
+editor with Save and Discard. Saving updates `prompts/dreamer/dreamer_agent.md` immediately.
+An existing Dreamer setting seeds this file on upgrade.
+
+### Agent prompt files
+
+Open **Settings → Prompts → Show prompts in Finder**. Each workspace has a `prompts/`
+folder beside `memory/`. Edit the Markdown there and restart Proposer to load changes.
+Startup creates missing folders and files from the [bundled defaults](prompts/) and preserves
+existing files. To restore one default, move that file out of the folder and restart.
+
+- [Proposer](prompts/proposer_agent.md) and [PA](prompts/pa_agent.md) include
+  [shared instructions](prompts/shared_rules.md) at `{{shared_rules}}`. Keep this marker once in each.
+- The reader uses separate prompts for [topic hints](prompts/hint_word_agent.md),
+  [structured answers](prompts/reader_agent.md) and [plain text](prompts/reader_text.md).
+- [Dreamer](prompts/dreamer/) has a persona, rules and one file per job, including
+  [assimilation](prompts/dreamer/assimilation.md). Keep `{{cap}}` in `condense.md`.
 
 **Review PA conversations** is off by default. When enabled, the chat model can review up to
 16 recent PA turns across threads (including archived threads, up to 1,200 characters per side)

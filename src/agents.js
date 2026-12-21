@@ -16,20 +16,8 @@ import { validate, vocabulary } from './guard.js'
 import { searchLimit, searchRequestValid } from './input-search.js'
 import { digest, flightConfirmationTask } from './policy.js'
 import { pendingApproval, approvalRows, revisionTarget } from './bus.js'
-import {
-  inspections,
-  actionTools,
-  inputIntro,
-  hintSystem,
-  triageSystem,
-  revisionInstructions,
-  safeSystem,
-  textSystem,
-  readerTools,
-  proposerTools
-} from './prompts.js'
+import { inspections, actionTools, inputIntro, defaults, readerTools, proposerTools } from './prompts.js'
 
-export const budget = 3
 export const textLimit = 8000
 // Workspace inspections and retained searches have their own per-run ceilings.
 const inspectionLimit = 8
@@ -51,14 +39,15 @@ const vagueTitle =
   /^review (?:the )?(?:file|document|message|note|input)(?: (?:update|change|request|confirmation|cancellation))?[.!]?$/i
 // Model-facing summaries of executed external outputs, mirroring the journal state.
 const delivery = ({ result: state, resultInput }) =>
-  resultInput ? 'Result saved as input #' + resultInput :
-  state === 'executed'
-    ? 'Delivered'
-    : state === 'blocked'
-      ? 'Blocked by policy'
-      : state === 'uncertain'
-        ? 'Delivery uncertain'
-        : 'Delivery failed'
+  resultInput
+    ? 'Result saved as input #' + resultInput
+    : state === 'executed'
+      ? 'Delivered'
+      : state === 'blocked'
+        ? 'Blocked by policy'
+        : state === 'uncertain'
+          ? 'Delivery uncertain'
+          : 'Delivery failed'
 
 const bounded = (s, n) => typeof s === 'string' && s.trim() && s.length <= n && !/[\x00-\x1f]/.test(s)
 // Question prompts and Jev context may span lines; other control characters stay rejected.
@@ -181,7 +170,7 @@ function questionProblems(q, index, backend, fields) {
   return problems
 }
 
-async function answer(api, model, key, text, questions, correction, backend, context, sender) {
+async function answer(readerSystem, api, model, key, text, questions, correction, backend, context, sender) {
   if (backend === 'systemone') {
     const specs = {}
     questions.forEach((q, i) => {
@@ -194,7 +183,6 @@ async function answer(api, model, key, text, questions, correction, backend, con
     const replies = await api.jevBatch(model, key, { context, untrusted: text }, specs)
     return { values: questions.map((q, i) => replies?.['q' + i]?.[q.type]) }
   }
-  const readerSystem = backend === 'text' ? textSystem : safeSystem
   const request =
     backend === 'text'
       ? { question: questions[0].prompt, text, sender, correction }
@@ -220,12 +208,24 @@ async function answer(api, model, key, text, questions, correction, backend, con
   return { values }
 }
 
-async function readBatch(api, model, vault, text, questions, fields, correction, backend, context) {
+async function readBatch(
+  readerSystem,
+  api,
+  model,
+  vault,
+  text,
+  questions,
+  fields,
+  correction,
+  backend,
+  context
+) {
   if (questions[0].field === 'full') return [{ value: fields.full }]
   // Let the reader answer sender questions without sending the address to the provider.
   const alias = backend === 'text' && fields.sender ? randomUUID() + '@sender.invalid' : undefined
   try {
     const result = await answer(
+      readerSystem,
       api,
       model,
       vault.read(model),
@@ -348,7 +348,8 @@ export async function runAgents({
   actions,
   search,
   originalId,
-  system = triageSystem,
+  prompts = defaults,
+  system = prompts.triageSystem,
   worker = false,
   eligible
 }) {
@@ -373,7 +374,12 @@ export async function runAgents({
           : undefined
       let word
       try {
-        word = await api.complete(model, vault.read(model), hintSystem, JSON.stringify({ text, correction }))
+        word = await api.complete(
+          model,
+          vault.read(model),
+          prompts.hintSystem,
+          JSON.stringify({ text, correction })
+        )
       } catch {
         log({ ...step, attempt, valid: false, outcome: 'Reader unavailable.' })
         break
@@ -400,6 +406,7 @@ export async function runAgents({
   if (hint === 'flight') titles.push(flightConfirmationTask)
   const steps = bus.trace(id).steps
   const steering = steps.filter((s) => s.actor === 'owner' && s.steer).map((s) => s.steer)
+  // One journal entry per turn, including batches. Approval resumes reuse the same budget.
   let requestIndex = steps.filter((s) => s.proposerRequest).length
   let previousInput = steps.findLast((s) => s.proposerRequest && s.inputMessage)?.inputMessage
   let previousSystem = steps.findLast((s) => s.proposerRequest && s.system)?.system
@@ -423,7 +430,6 @@ export async function runAgents({
   const turnBudget = actions.options.toolBudget * (finishRequested ? 2 : 1)
   if (finishRequested)
     log({ actor, outcome: 'Owner requested completion. Turn budget extended to ' + turnBudget + '.' })
-  let toolTurns = 0
   // Actions recorded this run. The model sees them so it can adapt and not repeat itself.
   const takenActions = []
   // Effects already recorded this run. A repeated effect fails closed, as within a batch.
@@ -691,7 +697,6 @@ export async function runAgents({
     const plans = []
     const effects = []
     const readerFailures = []
-    let readerCalls = 0
     const inspectionCalls = calls.filter(({ name }) => inspect.includes(name)).length
     if (readCount + inspectionCalls > inspectionLimit)
       return reject(
@@ -706,7 +711,8 @@ export async function runAgents({
       if (!offered.some((t) => t.function.name === name)) return reject(unavailableTool(name, state))
       // Reader calls carry their own detailed checks, including the reason, so
       // their specific guidance reaches the model instead of this pre-check.
-      if (!Object.hasOwn(readerTools, name) && !bounded(reason, 500)) return reject(name + ': ' + invalidReason)
+      if (!Object.hasOwn(readerTools, name) && !bounded(reason, 500))
+        return reject(name + ': ' + invalidReason)
       if (name === 'search_inputs') {
         if (!searchRequestValid(args))
           return reject('Supply a search query up to 180 characters and a reason.')
@@ -715,7 +721,6 @@ export async function runAgents({
         continue
       }
       if (Object.hasOwn(readerTools, name)) {
-        readerCalls++
         try {
           plans.push({
             kind: 'reader',
@@ -761,10 +766,6 @@ export async function runAgents({
       if (policy === 'ask') blocking++
     }
     if (readerFailures.length) return reject(readerFailures.join(' '))
-    if (readerCalls + history.length > budget)
-      return reject(
-        'The response needs more reader rounds than remain. Split the reader questions across turns.'
-      )
     if (searchCalls + search.results.length > searchLimit)
       return reject('The retained input search limit is reached. Use existing results or finish.')
     const limit = worker || chatTurn ? 1 : actions.options.proposalLimit
@@ -791,6 +792,7 @@ export async function runAgents({
     })
     const readerRound = async (entry) => {
       const answered = await askBatch({
+        prompts,
         api,
         vault,
         bus,
@@ -900,7 +902,7 @@ export async function runAgents({
   const terminalOnly = new Set(['reply', 'no_action_needed'])
   const inspect = Object.keys(inspections)
   while (eligible()) {
-    if (toolTurns >= turnBudget) {
+    if (requestIndex >= turnBudget) {
       const outcome = 'Stopped: turn budget of ' + turnBudget + ' reached.'
       const last = readerValidationError || workspaceResults.at(-1)?.result?.error
       const error = 'Turn limit reached. ' + (last || 'No final response was received.')
@@ -935,8 +937,8 @@ export async function runAgents({
       proposalLimit: worker || chatTurn ? 1 : actions.options.proposalLimit,
       // Host-calculated accounting for the model's turn planning.
       turnBudget,
-      turnsUsed: toolTurns,
-      turnsRemaining: turnBudget - toolTurns,
+      turnsUsed: requestIndex,
+      turnsRemaining: turnBudget - requestIndex,
       inspectionsLeft: inspectionLimit - readCount,
       searchesLeft: searchLimit - search.results.length,
       ...(takenActions.length && { takenActions }),
@@ -958,8 +960,7 @@ export async function runAgents({
       calls,
       fields: Object.keys(fields),
       history,
-      inputSearch: search.results,
-      roundsLeft: budget - history.length
+      inputSearch: search.results
     }
     const available = proposerTools({
       ...state,
@@ -1001,10 +1002,9 @@ export async function runAgents({
         }
       }
     // Apply the same rule to custom prompts and every role that can revise a proposal.
-    let turnSystem = revisable.size ? system + '\n\n' + revisionInstructions : system
+    let turnSystem = revisable.size ? system + '\n\n' + prompts.revisionInstructions : system
     if (actions.editTarget && tools.some((t) => t.function.name === 'edit'))
-      turnSystem +=
-        '\nFor an edit to the current watched file, pass the HMAC offered by edit as hmac and omit path. A watcher-relative name may differ from the system path.'
+      turnSystem += '\n' + prompts.watchedEdit
     const key = vault.read(chat)
     // Snapshot only model-facing labels. Never journal raw fields, document bodies,
     // search results or workspace tool output as part of the request.
@@ -1035,7 +1035,7 @@ export async function runAgents({
     const keyForDetail = id + '/' + requestIndex
     const pendingSteers = []
     const request = async () => {
-      if (toolTurns + 1 < turnBudget) (bus.steerable ??= new Map()).set(id, pendingSteers)
+      if (requestIndex < turnBudget) (bus.steerable ??= new Map()).set(id, pendingSteers)
       const live = (bus.streamingDetails ??= new Map())
       stats.onThinking = (text) => {
         const first = !live.has(keyForDetail)
@@ -1060,8 +1060,6 @@ export async function runAgents({
         return request()
       })
     } catch (error) {
-      // A response rejected by the connector still spends one model turn.
-      toolTurns += 1
       if (pendingSteers.length) {
         steering.push(...pendingSteers.map((item) => item.text))
         continue
@@ -1091,13 +1089,10 @@ export async function runAgents({
     // Discard the entire stale response before validating or dispatching any call.
     if (pendingSteers.length) {
       steering.push(...pendingSteers.map((item) => item.text))
-      toolTurns++
       continue
     }
     rememberDetail(bus, id, requestIndex, stats.reasoning)
     actions.trackCall?.(toolCall)
-    // Every model response spends one turn, however many calls it contains.
-    toolTurns += 1
     // A one-element batch is an ordinary single call.
     if (Array.isArray(toolCall) && toolCall.length === 1) toolCall = toolCall[0]
     if (Array.isArray(toolCall)) {
@@ -1302,6 +1297,7 @@ export async function runAgents({
     }
     try {
       const answered = await askBatch({
+        prompts,
         api,
         vault,
         bus,
@@ -1357,7 +1353,8 @@ function readerPrep({ name, args, text, fields, jev, search }) {
       sourceFields = match.fields
     } catch {
       throw new ReaderBatchError(
-        name + ': inputId must be an earlier search_inputs result ID.' +
+        name +
+          ': inputId must be an earlier search_inputs result ID.' +
           (text === undefined ? ' Search first.' : ' Omit inputId for the current input.')
       )
     }
@@ -1374,9 +1371,7 @@ function readerPrep({ name, args, text, fields, jev, search }) {
     questions = [{ type: 'text', prompt: args.question }]
   } else if (name === 'disclosure') {
     if (!only(args, 'reason', 'inputId'))
-      problems.push(
-        "disclosure takes 'reason' and an optional search 'inputId'. Remove any other fields."
-      )
+      problems.push("disclosure takes 'reason' and an optional search 'inputId'. Remove any other fields.")
     // Share only the selected reader snapshot, never the entire quarantine record.
     const full =
       typeof source !== 'string'
@@ -1411,6 +1406,7 @@ function readerPrep({ name, args, text, fields, jev, search }) {
 }
 
 export async function askBatch({
+  prompts = defaults,
   api,
   vault,
   bus,
@@ -1428,11 +1424,6 @@ export async function askBatch({
   const binding = digest(JSON.stringify(models))
   const log = (detail) => bus.log(id, detail)
   const { name, args } = decision.toolCall
-  if (history.length >= budget)
-    throw new ReaderBatchError(
-      name +
-        ': the reader round budget is exhausted. Finish without reader answers or use the remaining non-reader tools.'
-    )
   const {
     backend,
     questions,
@@ -1448,7 +1439,7 @@ export async function askBatch({
   }))
   history.push(batch)
   const round = history.length
-  // Reserve before dispatch so interruption cannot reset the budget.
+  // Reserve before dispatch so an interruption leaves a durable reader record.
   const reserved = bus.run(
     `INSERT INTO interviews VALUES(?,?,?,'[]') ON CONFLICT(event)
       DO UPDATE SET history=excluded.history WHERE binding=excluded.binding AND history=? AND pending='[]'`,
@@ -1491,6 +1482,7 @@ export async function askBatch({
     if (correction)
       log({ actor: 'policy', decision: 'retry', round, correction, outcome: 'Request corrected answers' })
     const results = await readBatch(
+      backend === 'text' ? prompts.textSystem : prompts.safeSystem,
       api,
       model,
       vault,

@@ -395,7 +395,7 @@ their own limits.
 
 In the same settings, **Maximum model turns per review** (default 32, range 1–100)
 bounds one review. Every model response counts as one turn, however many
-independent calls it contains, and each tool has its own smaller limit. A review
+independent calls it contains. Reader calls share that budget. Searches and workspace inspections have separate limits. A review
 continues after an action is recorded so the assistant can gather more evidence
 or act again until the goal is met or the budget runs out. Recorded actions keep
 their own approvals; a stopped review leaves them for you to review.

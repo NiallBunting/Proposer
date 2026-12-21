@@ -799,7 +799,7 @@ test('each round repairs only failed slots once and keeps validated answers', as
         return '[1,245.00,"PRIVATE INVALID",42,"Unknown","Other"]'
       }
       turns.push(state)
-      if (!state.roundsLeft) return finish()
+      if (state.history.length === 3) return finish()
       return askBatch(
         [
           { type: 'integer', min: 0, max: 10 },
@@ -815,8 +815,8 @@ test('each round repairs only failed slots once and keeps validated answers', as
   await live.evaluate()
   assert.equal(requests.length, 6)
   assert.deepEqual(
-    turns.map((x) => x.roundsLeft),
-    [3, 2, 1, 0]
+    turns.map((x) => x.turnsUsed),
+    [0, 1, 2, 3]
   )
   for (const request of requests.filter((r) => r.correction)) {
     assert.deepEqual(
@@ -1141,12 +1141,16 @@ test('proposer sees workspace and a hidden email, and may finish immediately', a
   desk.app.save('@memory', 'USER.md', before, 'Prefers morning meetings.')
   desk.dispatch('create', { title: 'Proposer' })
   desk.app.save('proposer', 'PROJECT.md', '# Proposer\n', 'Develop the assistant app.')
+  desk.app.save('proposer', 'TASKS.md', '', '- [ ] Review changes')
+  desk.app.save('proposer', 'SUMMARY.md', '', 'Private notes')
   await live.evaluate()
   assert.equal(turns.length, 1)
   const { markdown } = turns[0].state
   assert.match(turns[0].system, /Use capture_observation/)
   assert.match(turns[0].system, /use write to create the file or edit to update it/)
   assert.equal(markdown['Project · proposer/PROJECT.md'], 'Develop the assistant app.')
+  assert.equal(markdown['proposer/TASKS.md'], '- [ ] Review changes')
+  assert.ok(!('proposer/SUMMARY.md' in markdown))
   assert.ok('Personal memory and general tasks (default) · @memory/PROJECT.md' in markdown)
   assert.doesNotMatch(JSON.stringify(live.b.trace(id)), /Develop the assistant app/)
   assert.deepEqual(turns[0].tools, [
@@ -2245,7 +2249,7 @@ test('a rejected systemone question can be corrected without spending a reader r
   assert.equal(batches.length, 1)
   assert.equal(turns.length, 3)
   assert.match(turns[1].readerValidationError, /systemone.*noul.*use ask without state/)
-  assert.equal(turns[1].roundsLeft, turns[0].roundsLeft)
+  assert.equal(turns[1].history.length, 0)
   assert.equal(turns[2].readerValidationError, undefined)
   assert.equal(turns[2].calls.length, 1)
   assert.doesNotMatch(JSON.stringify(turns), /REJECTED|SECRET/)

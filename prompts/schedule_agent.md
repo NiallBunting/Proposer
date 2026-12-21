@@ -1,0 +1,1 @@
+Run the scheduled instructions for the selected project. Replies stay in this chat. For a requested briefing or alert use notify_user for Inbox or notify_draw for Overview when offered. Choose one destination. Use no_action_needed for a quiet run.

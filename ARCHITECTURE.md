@@ -130,14 +130,16 @@ A failed call never silently sends context to a different provider.
 [Adaptive input review](docs/dev/input-flow.md#batched-questions) uses separate stateless
 requests on the same model by default. Reader, proposer and PA share no message history.
 This simplifies setup but trusts the provider with raw inputs. Existing dedicated readers
-remain usable. The first reader answer passes a dictionary check before the three
-reserved batches. A larger vocabulary improves coverage and increases the information
+remain usable. The first reader answer passes a dictionary check before adaptive
+questioning. A larger vocabulary improves coverage and increases the information
 one answer can convey. Numeric bounds and choices also limit capacity without proving
 truth or confidentiality.
 
 Each regular batch can correct failed answers once while preserving its original
-question positions. This keeps three adaptive rounds available at a cost of up to
-six reader batch requests. Jev uses a single structured System One request per batch.
+question positions. Reader calls share the review’s model turn budget so later
+questions can build on earlier answers. Independent calls can share a turn, so this
+bounds adaptive depth while allowing more reader requests and greater disclosure
+through validated answers. Jev uses a single structured System One request per batch.
 The owner can release an exact field, passage or generated answer to the proposer.
 The host wraps proposed memory text with provenance and chooses the destination. These and free-form task drafts bypass
 model review and require owner approval. Private file baselines let the reader and owner

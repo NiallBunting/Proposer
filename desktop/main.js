@@ -187,6 +187,11 @@ async function owner(command, data) {
     else await shell.openPath(dir)
     return snapshot()
   }
+  if (command === 'revealPrompts') {
+    const error = await shell.openPath(join(service.app.files.root, 'prompts'))
+    if (error) throw Error('Unable to open the prompts folder. Reopen the workspace and try again.')
+    return snapshot()
+  }
   if (command === 'reveal') {
     await shell.openPath(paths.root)
     return snapshot()

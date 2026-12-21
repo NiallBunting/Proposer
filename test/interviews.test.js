@@ -2,7 +2,6 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Desktop } from '../src/desktop.js'
 import { Live } from '../src/live.js'
-import { budget } from '../src/agents.js'
 import { triageSystem } from '../src/prompts.js'
 import { fixture, agentSetup, askBatch, finish, proposeInvoice } from '../test-support/live.js'
 
@@ -109,8 +108,8 @@ test('reopening a paused interview preserves decisions and budget until event ex
   const { live, desk, id } = agentSetup(t, {
     complete: async (c, k, system, prompt) => {
       if (c.provider === 'reader') return '4417'
-      rounds.push(JSON.parse(prompt).roundsLeft)
-      return !JSON.parse(prompt).roundsLeft
+      rounds.push(JSON.parse(prompt).turnsRemaining)
+      return JSON.parse(prompt).history.length === 3
         ? finish()
         : askBatch([{ type: 'text', prompt: 'Reference?' }], 'text')
     }
@@ -124,7 +123,7 @@ test('reopening a paused interview preserves decisions and budget until event ex
       reopened.dispatch('disclose', { id, token: item.token, approve: false })
       await fresh.evaluate()
     }
-    assert.deepEqual(rounds, [3, 2, 1, 0])
+    assert.deepEqual(rounds, [32, 31, 30, 29])
     assert.equal(fresh.b.trace(id).event.state, 'no_action_needed')
     reopened.dispatch('settings', { key: 'eventDays', value: 1, base: reopened.snapshot().config })
     reopened.cleanup(new Date(Date.now() + 3 * 86400000))
@@ -163,7 +162,7 @@ test('decline all declines held text with the sender request and review resumes 
   assert.equal(desk.app.bus.trace(id).event.state, 'no_action_needed')
 })
 
-test('ten questions per batch and three rounds even on malformed reader responses', async (t) => {
+test('ten questions per batch even on malformed reader responses', async (t) => {
   for (const n of [10, 11]) {
     const prompts = [],
       calls = []
@@ -174,13 +173,13 @@ test('ten questions per batch and three rounds even on malformed reader response
           return 'SECRET'
         }
         prompts.push(prompt)
-        return !JSON.parse(prompt).roundsLeft
+        return JSON.parse(prompt).history.length === 3
           ? finish()
           : askBatch(Array(n).fill({ type: 'date', prompt: 'Payment date?' }))
       }
     })
     await live.evaluate()
-    assert.equal(calls.length, n === 10 ? budget * 2 : 0)
+    assert.equal(calls.length, n === 10 ? 3 * 2 : 0)
     // Eleven questions never dispatch; the rejected correction repeats until the budget stops.
     assert.equal(prompts.length, n === 10 ? 4 : desk.app.options().toolBudget)
     assert.doesNotMatch(JSON.stringify([prompts, live.b.trace(id)]), /SECRET/)
@@ -196,7 +195,7 @@ test('changing the proposer invalidates pending disclosure and disabling review 
         if (c.provider === 'reader') return 'SECRET'
         prompts.push(prompt)
         if (revoke) desk.dispatch('settings', { key: 'email', value: false, base: desk.snapshot().config })
-        return !JSON.parse(prompt).roundsLeft
+        return JSON.parse(prompt).history.length === 3
           ? finish()
           : askBatch([{ type: 'text', prompt: 'Reference?' }], 'text')
       }
@@ -223,26 +222,43 @@ test('reader roles can share a model but cannot gain workspace access', (t) => {
   assert.throws(() => add({ ...model, provider: 'reader', workspace: true }), /workspace/)
 })
 
-test('after three rounds a final proposal is allowed and a fourth reader call is not', async (t) => {
+test('31 reader turns leave the final turn for one permitted email', async (t) => {
+  let connection
+  let deliveries = 0
   const remaining = []
-  const { live, desk } = agentSetup(t, {
-    complete: async (c, key, system, prompt) => {
-      if (c.provider === 'reader')
-        return JSON.stringify(JSON.parse(prompt).questions.map((q) => (q.type === 'integer' ? 1 : true)))
-      if (system !== triageSystem) return 'review'
-      const state = JSON.parse(prompt)
-      if (state.roundsLeft === 0) {
-        if (state.takenActions?.length) return finish()
-        remaining.push(state.roundsLeft)
-        return proposeInvoice
+  const { live, add, mail } = agentSetup(t, {
+    complete: async () => '[1]',
+    deliver: async () => {
+      deliveries++
+    },
+    proposerTurn: async (c, key, system, state) => {
+      remaining.push(state.turnsRemaining)
+      if (state.turnsRemaining === 1) {
+        assert.equal(state.history.length, 31)
+        return {
+          name: 'email_send',
+          args: {
+            connection,
+            to: 'shop@example.test',
+            title: 'Invoice',
+            body: 'Please confirm receipt.',
+            reason: 'Check delivery.'
+          }
+        }
       }
-      remaining.push(state.roundsLeft)
-      return askBatch([{ type: 'integer', min: 0, max: 10, prompt: 'How many invoices?' }])
+      return askBatch([{ type: 'integer', min: 0, max: 10, prompt: 'Count for item ' + state.turnsUsed }])
     }
   })
+  connection = add(
+    { ...mail, smtp: 'smtp.example.test', from: 'owner@example.test', 'email.send': 'allow' },
+    'secret'
+  )
   await live.evaluate()
-  assert.deepEqual(remaining, [3, 2, 1, 0])
-  assert.equal(desk.app.pending().length, 1)
+  assert.deepEqual(
+    remaining,
+    Array.from({ length: 32 }, (_, i) => 32 - i)
+  )
+  assert.equal(deliveries, 1)
 })
 
 test('without a regular model inputs keep the fixed reader path', async (t) => {

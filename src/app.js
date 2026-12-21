@@ -20,6 +20,8 @@ import {
 import { settings, attached } from './settings.js'
 import { join } from 'node:path'
 import { Bus, pendingApproval } from './bus.js'
+import { defaultFiles } from './defaults.js'
+import { loadPrompts } from './prompts.js'
 import { Workspace } from './workspace.js'
 import { metadata, reader, propose, memoryNote } from './mail.js'
 import { interrogate } from './guard.js'
@@ -41,12 +43,22 @@ const draftChat = `id!='main' AND archived=0 AND title='New chat' AND NOT EXISTS
 export class App {
   constructor(root) {
     this.files = new Workspace(root)
-    this.bus = new Bus(join(root, 'journal.sqlite'))
     this.migrateDreamerWorkspace()
+    const base = this.files.read('policy.json', '@config')
+    const policy = JSON.parse(base)
+    this.files.prompts = loadPrompts(defaultFiles(root, policy.dreamerPrompt))
+    this.bus = new Bus(join(root, 'journal.sqlite'))
+    if (
+      Object.hasOwn(policy, 'dreamerPrompt') &&
+      policy.dreamerPrompt === this.files.prompts.defaultPersona
+    ) {
+      delete policy.dreamerPrompt
+      this.save('@config', 'policy.json', base, JSON.stringify(policy, null, 2) + '\n')
+    }
   }
 
   // One-time move of the former hidden Dreamer workspace into @memory/dreamer/. The
-  // persona becomes a setting; notes and session records keep their relative layout.
+  // The old setting seeds the persona file. Notes and sessions keep their relative layout.
   migrateDreamerWorkspace() {
     const from = join(this.files.root, 'dreamer')
     if (!lstatSync(from, { throwIfNoEntry: false })?.isDirectory()) return
@@ -86,7 +98,11 @@ export class App {
   }
 
   options() {
-    const options = settings(this.files.policy(), this.files.projects(), this.files.connections())
+    const options = settings(
+      { ...this.files.policy(), dreamerPrompt: this.files.prompts.defaultPersona },
+      this.files.projects(),
+      this.files.connections()
+    )
     options.sandbox = this.bus.one("SELECT value FROM owner_controls WHERE name='sandbox'")?.value !== 0
     return options
   }
