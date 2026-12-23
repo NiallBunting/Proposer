@@ -35,11 +35,14 @@ For public web searches, page reads and page-change triggers, see
    is coming and can propose what to do about it; one check pulls at most 25 of them and later
    checks continue. **Read ahead** under the Calendar tool page sets how far into the future
    counts as coming up (default 90 days, 0 disables the pull).
-3. **Settings → Proposer → Outputs** chooses Ask, Allow or Off for internal review tasks and
+3. **Settings → Proposer → Outputs** lists connected tools and agent access. For **Send email**,
+   open the email connection, configure the SMTP server and sender address in **General**, enable
+   the connection and select **Ask** or **Allow** under **Tools**. Incoming IMAP alone cannot send.
+   The Outputs page also lets you choose Ask, Allow or Off for internal review tasks and
    summaries: Ask creates an exact request in Inbox → Approvals, Allow performs explicit calls
    immediately, Off hides the form and fails execution. Each connection has its own Tools tab
    with the same three modes for its agent tools (email.send, files.create, folders.create,
-   calendar.create): Ask waits in Inbox → Approvals, Allow runs the validated call straight away and Off
+   calendar.query, calendar.create): Ask waits in Inbox → Approvals, Allow runs the validated call straight away and Off
    removes the tool from the agent. Every privileged agent — Proposer, PA, scheduled runs and
    the Dreamer — obeys the same per-connection mode, so an Allow output can execute without a
    separate decision. The current-input watcher patch (`files.edit`) has only Ask and Off. One-time triggers such as backfilling history live under the
@@ -52,6 +55,22 @@ For public web searches, page reads and page-change triggers, see
    more than 25 changes at once is recorded as the baseline instead of queueing approvals. Calendar
    connections are either a CalDAV collection, polled with a REPORT and the only kind that creates
    items, or a read-only iCal feed link, polled with a GET and needing no account.
+
+### Live calendar briefings
+
+Open **Settings → Active tools → Calendar**, edit a connection and select **Tools → Query calendar**.
+The default is **Ask**. Choose **Allow** for unattended queries on each calendar you want to use.
+This applies to all eligible agents. Event creation and Inbox notifications have separate permissions.
+Use a regular model with a reader enabled and choose a schedule project that can access the calendar.
+
+Try “Query my work calendar for today in Europe/London. Include ongoing and all-day events,
+flag conflicts and send the briefing to my Inbox. Tell me if the calendar could not be checked.”
+
+Each query reads the live CalDAV collection or iCal feed, independently of polling and Read ahead.
+It covers up to 31 local days with an exclusive end date. The result in **Inputs** contains
+times, titles and locations when available. The agent uses the reader to ask about it, so
+reader permissions can limit the details in a briefing. Oversized or unsupported agendas can
+fail. A failed read leaves availability unknown.
 
 ## Working with files
 
@@ -92,6 +111,42 @@ when the reader flags a message as worth remembering, a note is proposed for app
 under `memory/<source folder>/<sender or connection>/<timestamp>.md`.
 
 ## PA conversations
+
+### Set up your PA and review its work
+
+Open **Memory → SOUL.md → Set up with PA** on desktop. Enable a regular model,
+review the opening message and send it when ready. The PA opens with
+“What would you like me to be for you?” Follow-up questions explore which
+responsibilities you want to hand over, when to take initiative and how to
+communicate. The draft asks the PA to summarise that role for your review and
+update SOUL.md when relevant.
+Your usual workspace edit and write permissions apply. You can repeat setup anytime.
+
+Open a chat and expand **Self Reflection** directly below the work timer.
+The reviewer compares the result with your current SOUL.md. It can finish
+without a tool call or use **edit** once. Expand the call to see the file,
+exact replacement and status. When approval is required, choose **Details** to
+inspect the diff, then approve or reject it. The SOUL.md editor also shows
+the latest 50 reviews.
+
+[Workspace Edit permissions](docs/references/approvals.md#workspace-tools) apply.
+**Ask for all** is the default. **Ask for outside** applies SOUL.md changes
+automatically and asks about prompt templates. **Allow** can change both
+automatically. **Deny** leaves reviews read-only. Restart Proposer to load
+changed prompt templates.
+
+- Each PA thread waits for an hour after its last completed model turn. A new
+  message in that thread supersedes the previous review. Other chats keep their
+  timers. Archived chats are skipped. Proposer and Dreamer model runs become
+  eligible immediately. Reviews run in the background while Proposer is running.
+- **Settings → Prompts → Reflect on completed work** is on by default. Each review
+  uses one extra request to the same regular model. It receives excerpts from
+  SOUL.md, the worker's instructions, requests, replies, tool names, reasons and
+  operation states. PA reviews include up to six turns in the same thread with
+  the same model and project. This is independent of Dreamer's access to chats.
+- Review text and edit history stay in the originating event's journal history.
+  Edit [reflect.md](prompts/reflect.md) in the [workspace prompts folder](#agent-prompt-files)
+  to change how reviews work. This is separate from Dreamer's scheduled reflection job.
 
 On desktop, return to the same chat within an hour of your last edit to resume an
 unsent message. Sending, clearing the text or closing the window removes the draft.
@@ -260,7 +315,10 @@ Memory notes always require approval. Each
 round allows one correction per invalid regular reader answer. Corrections are batched
 and do not use another round. Check **Inputs → Review disclosure** to
 [decide what to share](docs/references/approvals.md#share-a-summary-or-excerpt).
-A free-form task title requires a separate approval even under Allow.
+The model decides whether to call `create_task` and writes the title. Under
+**Settings → Proposer → Outputs → Create a review task**, Ask waits for approval,
+Allow can add the task immediately and Off disables the tool. See
+[task permissions](docs/references/approvals.md#task-permissions).
 
 ### Watched files
 
@@ -273,6 +331,13 @@ files. Past events without snapshots cannot supply historical text or a diff.
 For an update to the original, review **Edit original watched file** under the
 watcher's **Tools** tab. It defaults to **Ask** and works with Sandbox on. Check the
 [proposed patch](docs/references/approvals.md#view-proposer-chat) before approving.
+When the rules are clear, Proposer, PA, scheduled jobs and Dreamer can ask the
+Reader to prepare the entire edit privately. For example, ask “Sort my shopping
+list in store order, remove checked items and keep quantities.” The Reader sends
+the draft straight to the approval preview. Review the whole change once. The
+requesting agent receives status only. See [watched edits](docs/references/approvals.md#view-proposer-chat)
+for limits and the difference between approving a write and sharing the source.
+
 For a recurring formatting preference, keep one note under
 `@memory/filetool/<folder>/<hash>.md` using the file identifier shown to Proposer.
 When Memory is in scope and workspace Read is Allow, the review includes the first
@@ -294,6 +359,11 @@ same file keep the same event, the connection status counts the wait down and a
 newer change restarts the countdown. Set the wait under **Settings → File / Folder
 Watcher**; it defaults to 120 seconds and 0 processes changes as soon as they are
 detected.
+
+If you edit the same file after the countdown ends, the watcher cancels unfinished
+reviews and outstanding approvals for that file as soon as it detects the change.
+This also works with a zero-second wait. You can still inspect the earlier review
+in **Inputs**. Actions already carried out stay in place.
 
 ## Scheduled and Dreamer
 
@@ -322,9 +392,14 @@ permission. With a regular model enabled, choose one output in the job instructi
 
 - **notify.user** posts to **Inbox**. Try “Summarise open tasks due today and send the
   briefing to my Inbox.” The badge counts pending decisions and unread messages.
-  **Mark as read** keeps the message. **Dismiss** removes a read or unread notification
-  from Inbox across devices. The run remains in Inputs until the event expires.
+  **Dismiss** marks the notification as read and removes it from Inbox across devices.
+  The run remains in Inputs until the event expires.
   **View source chat** opens the run.
+- **ask_user** lets Proposer ask one question in **Inbox** notifications under
+  the **notify.user** permission. Choose **Allow** for immediate delivery or
+  **Ask** to review before publication. **Answer in chat** marks it read and opens
+  the source conversation. Type a free-text reply there. Answering does not
+  approve any action. **Ignore** dismisses the notification without sending a reply.
 - **notify.draw** replaces this schedule’s **Overview** tile. Try “Every morning, show
   a 2 × 1 briefing on Overview until noon London time today. Add Today and Tomorrow
   tabs with the tasks due on each day.” Each new tile requires a future expiry and a
@@ -388,7 +463,10 @@ Each job yields before the next runs. Proposals awaiting approval stay separate.
 the four shared files in full, even when your own edits exceed its limits. The USER.md
 limit defaults to 1,375 characters. The MEMORY.md limit defaults to 2,200 characters
 per file for MEMORY.md, AGENT.md and SOUL.md. Dreamer must fit the entire result within
-the limit, including unchanged text. Oversized writes are rejected without clipping.
+the limit, including unchanged text. Unused space cannot transfer between files.
+Dreamer is instructed to use the `ls` tool for file sizes and directory listings.
+It reports bytes, which may exceed the character count. The host checks the final
+text and rejects oversized writes without clipping.
 
 **Maintain memory** defaults to Allow for MEMORY.md and USER.md only, including model
 edits and condensed drafts. Choose Ask to review each change or Off to stop maintenance.
@@ -409,12 +487,12 @@ An existing Dreamer setting seeds this file on upgrade.
 Open **Settings → Prompts → Show prompts in Finder**. Each workspace has a `prompts/`
 folder beside `memory/`. Edit the Markdown there and restart Proposer to load changes.
 Startup creates missing folders and files from the [bundled defaults](prompts/) and preserves
-existing files. To restore one default, move that file out of the folder and restart.
+custom edits. The two original advisory-only reflect.md defaults upgrade automatically with a journal version. To restore one default, move that file out of the folder and restart.
 
 - [Proposer](prompts/proposer_agent.md) and [PA](prompts/pa_agent.md) include
   [shared instructions](prompts/shared_rules.md) at `{{shared_rules}}`. Keep this marker once in each.
 - The reader uses separate prompts for [topic hints](prompts/hint_word_agent.md),
-  [structured answers](prompts/reader_agent.md) and [plain text](prompts/reader_text.md).
+  [structured answers](prompts/reader_agent.md) [plain text](prompts/reader_text.md) and [private edits](prompts/reader_transform.md).
 - [Dreamer](prompts/dreamer/) has a persona, rules and one file per job, including
   [assimilation](prompts/dreamer/assimilation.md). Keep `{{cap}}` in `condense.md`.
 

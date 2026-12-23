@@ -19,7 +19,7 @@ const schemas = {
   ...Object.fromEntries(
     Object.entries(pluginTools).map(([name, t]) => [name, t.hint || Object.keys(t.fields).join(',')])
   ),
-  'files.edit': 'before,after',
+  'files.edit': 'transform[,inputId] or before,after',
   'files.create': 'name,body',
   'folders.create': 'name'
 }
@@ -233,6 +233,7 @@ export async function assistantTurn(live, event) {
     worker: true,
     prompts: app.files.prompts,
     system: app.files.prompts.chatSystem,
+    templates: ['pa_agent','shared_rules'],
     source: event.topic,
     description: request,
     meta: { ...meta, worker: event.topic, name: meta.thread },

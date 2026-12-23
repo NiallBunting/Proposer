@@ -133,6 +133,14 @@ export class Desktop {
       })
     return {
       ...displays(bus),
+      reflectionEdits: Object.fromEntries(
+        bus.all("SELECT event,state FROM operations WHERE actor='reflection'").map((r) => [r.event, r.state])
+      ),
+      reflections: bus
+        .all(
+          "SELECT event,detail FROM trace WHERE json_extract(detail,'$.actor')='reflection' AND json_extract(detail,'$.reflection') IS NOT NULL ORDER BY rowid DESC LIMIT 50"
+        )
+        .map((row) => ({ ...JSON.parse(row.detail), id: row.event })),
       threads: bus.all('SELECT * FROM threads ORDER BY rowid DESC'),
       jobs: taskJobs(files),
       jobBase: files.read('jobs.json', '@config'),
@@ -188,9 +196,6 @@ export class Desktop {
         break
       }
       case 'snapshot':
-        break
-      case 'refreshProposal':
-        result = a.refreshProposal(data.token)
         break
       case 'disclosureRequests':
         return disclosureRequests(b)

@@ -1,9 +1,12 @@
 import { chatTurns, workFor, waitingSteers } from './chat-work.js'
 import { phoneApprovals, phoneDecision, phoneSummary } from './phone-approvals.js'
 import { toolLabel } from './tool-catalog.js'
-import { phoneHistory, phoneOriginal } from './phone-history.js'
+import { phoneHistory, phoneOriginal, sourceThread } from './phone-history.js'
 import { acknowledgeDisplay, displays } from './displays.js'
-import { createHash } from 'node:crypto'
+import { alertAction } from './approval-labels.js'
+import { digest } from './policy.js'
+
+const inboxKey = (key) => digest(key).slice(0, 16)
 
 // A reconnect compares the last observed snapshot without sending chat or task text.
 export function phoneUpdates({ bus, files }, expanded = true) {
@@ -13,7 +16,7 @@ export function phoneUpdates({ bus, files }, expanded = true) {
     WHERE e.topic='chat.received' AND c.archived=0
     AND json_extract(t.detail,'$.actor')='pa' AND json_type(t.detail,'$.reply')='text'
     ORDER BY t.rowid DESC LIMIT 1`)
-  const tasks = createHash('sha256').update(JSON.stringify(files.tasks())).digest('hex')
+  const tasks = digest(JSON.stringify(files.tasks()))
   const update = { tasks, reply: latest?.reply ?? 0, thread: latest?.thread ?? '' }
   if (expanded) {
     // Compare membership, not just counts: a new ask can replace an old one.
@@ -26,7 +29,7 @@ export function phoneUpdates({ bus, files }, expanded = true) {
         AND NOT EXISTS(SELECT 1 FROM trace t WHERE t.event=o.event AND json_extract(t.detail,'$.actor')='owner'
           AND (json_extract(t.detail,'$.inboxRead')=1 OR json_extract(t.detail,'$.inboxDismissed')=1))
       ORDER BY key`)
-    update.inbox = keys.map(({ key }) => createHash('sha256').update(key).digest('hex').slice(0, 16))
+    update.inbox = keys.map(({ key }) => inboxKey(key))
   }
   return update
 }
@@ -36,7 +39,57 @@ function tasks(files) {
 }
 
 // Keep the owner snapshot (credentials, approval tokens and raw traces) off the wire.
-function workspace(app, reviewer) {
+function inputRows(bus, topic = '', before = Number.MAX_SAFE_INTEGER) {
+  if (typeof topic !== 'string' || topic.length > 100 || !Number.isSafeInteger(before) || before < 1)
+    throw Error('Invalid input page')
+  // Limit first, then check command outcomes. Never include trace text, chat text or captured paths.
+  return bus.all(
+    `WITH recent AS (
+    SELECT id,topic,created,state,metadata FROM events
+    WHERE parent IS NULL AND topic!='expired' AND id<? AND (?='' OR topic=?)
+    ORDER BY id DESC LIMIT 101
+  )
+  SELECT e.id,e.topic,e.created,e.state,o.state AS action,
+    CASE WHEN e.topic IN ('email.received','calendar.changed','plugin.input','file.changed')
+      THEN substr(json_extract(e.metadata,'$.name'),1,100)
+      WHEN e.topic='task.due' THEN substr(json_extract(e.metadata,'$.job.title'),1,100)
+      WHEN e.topic='dream.run' THEN substr(json_extract(e.metadata,'$.name'),1,100) END AS sourceName,
+    CASE WHEN e.topic='plugin.input' AND json_extract(e.metadata,'$.change')='result' THEN 1 END AS result,
+    CASE WHEN e.state='failed' OR o.state='failed' OR EXISTS
+      (SELECT 1 FROM events c WHERE c.parent=e.id AND c.topic='proposer.command' AND c.state='failed') THEN 'failed'
+      WHEN e.state='disclosure' OR EXISTS
+      (SELECT 1 FROM events c WHERE c.parent=e.id AND c.topic='proposer.command' AND c.state='disclosure') THEN 'disclosure'
+      WHEN e.state IN ('waiting','no_action_needed') THEN e.state
+      WHEN o.state IS NOT NULL THEN o.state
+      WHEN EXISTS (SELECT 1 FROM trace t WHERE t.event=e.id AND json_extract(t.detail,'$.reply') IS NOT NULL) THEN 'answered'
+      ELSE e.state END AS outcome
+  FROM recent e LEFT JOIN operations o ON e.id=o.event ORDER BY e.id DESC`,
+    before,
+    topic,
+    topic
+  )
+}
+
+// The watch is shared across peers. Resolve its opaque IDs separately for each
+// phone, without sending workspace contents or putting private titles in alerts.
+function alertCards(app, reviewer) {
+  const alerts = {}
+  for (const { event, ref, op, contact, item } of phoneApprovals(app)) {
+    const key = op ? 'a' + op.token : contact ? 's' + event : `d${event}/${item.round}/${item.index}`
+    const title = contact
+      ? 'Share sender information'
+      : item
+        ? 'Share held text · question ' + (item.index + 1)
+        : alertAction(op.call.tool)
+    alerts[inboxKey(key)] = {
+      title: title + ' · #' + event,
+      ...(reviewer && { ref, scopeRequired: !!contact })
+    }
+  }
+  return { alerts }
+}
+
+function workspace(app, reviewer, request = {}) {
   const { files, bus } = app
   const approvals = phoneApprovals(app).map((row) => {
     if (reviewer) return phoneSummary(app, row)
@@ -53,6 +106,9 @@ function workspace(app, reviewer) {
     }
   })
 
+  const inputs = inputRows(bus)
+  const page =
+    request.topic || request.before !== undefined ? inputRows(bus, request.topic, request.before) : inputs
   const { messages, tiles } = displays(bus)
   const output = ({ id, title, project, at, message, bars, read, views, columns, rows, expiresAt }) => ({
     id,
@@ -81,9 +137,16 @@ function workspace(app, reviewer) {
     approvals,
     tiles: tiles.map(output),
     inbox: messages.map(output).sort((a, b) => Number(a.read) - Number(b.read)),
-    inputs: bus.all(`SELECT e.id,e.topic,e.created,e.state,o.state AS action FROM events e
-      LEFT JOIN operations o ON e.id=o.event WHERE e.parent IS NULL AND e.topic!='expired'
-      ORDER BY e.id DESC LIMIT 100`)
+    inputs: inputs.slice(0, 100),
+    inputPage: {
+      topic: request.topic ?? '',
+      before: request.before,
+      more: page.length > 100,
+      rows: page === inputs ? undefined : page.slice(0, 100),
+      sources: bus
+        .all("SELECT DISTINCT topic FROM events WHERE parent IS NULL AND topic!='expired' ORDER BY topic")
+        .map((row) => row.topic)
+    }
   }
 }
 
@@ -106,14 +169,73 @@ function activity(step) {
   if (step.toolCall?.name) return { role: 'Tool', text: step.toolCall.name, detail: step.reason }
 }
 
+function sourceConversation(live, { thread, op, text, inlineReviews }) {
+  const { app } = live
+  const { bus } = app
+  const id = Number(thread.slice(7))
+  if (!Number.isSafeInteger(id) || id < 1 || sourceThread(bus, id) !== thread) throw Error('Chat unavailable')
+  if (op === 'send') {
+    const busy = bus.one(
+      `SELECT id FROM events WHERE (id=? OR (parent=? AND topic='proposer.command'))
+      AND state IN ('agent','after_yield')`,
+      id,
+      id
+    )
+    live.command(id, text, !!busy)
+    live.evaluate().catch(() => live.notify?.())
+  }
+  // Project only owner messages and published responses, never the raw trace or interview.
+  const turns = bus
+    .all(
+      `SELECT id,state,topic,metadata FROM events
+    WHERE id=? OR (parent=? AND topic='proposer.command') ORDER BY id DESC LIMIT 60`,
+      id,
+      id
+    )
+    .reverse()
+  const messages = []
+  const pending = inlineReviews === true ? phoneApprovals(app) : []
+  let active = false
+  for (const turn of turns) {
+    const { steps, children } = bus.trace(turn.id)
+    if (turn.topic === 'proposer.command')
+      messages.push({ role: 'You', text: JSON.parse(turn.metadata).ownerCommand })
+    for (const step of steps)
+      if (step.actor === 'owner' && step.steer) messages.push({ role: 'You', text: step.steer })
+    const reply =
+      steps.find((s) => s.actor === 'proposer' && s.reply)?.reply ??
+      steps.findLast((s) => s.decision === 'no_action_needed')?.reason
+    if (typeof reply === 'string') messages.push({ role: 'Proposer', text: reply })
+    if (['agent', 'after_yield'].includes(turn.state)) {
+      active = true
+      messages.push({
+        role: 'Action',
+        text: turn.state === 'agent' ? 'Working…' : 'Waiting for the current turn…'
+      })
+    }
+    for (const row of pending) {
+      if (
+        row.event !== turn.id &&
+        !children.some((c) => c.topic === 'proposal.requested' && c.id === row.event)
+      )
+        continue
+      const preview = phoneSummary(app, row, true)
+      messages.push({ role: 'Action', text: 'Review · ' + preview.title, preview })
+    }
+  }
+  return { thread, title: 'Input #' + id + ' · Chat', messages, active, source: id }
+}
+
 // Only the authenticated phone pipe can call this. Never forward arbitrary owner IPC.
 export async function phoneRequest(live, request, expanded = true, reviewer = false, originals = false) {
   const { app } = live
   const { bus, files } = app
   let { op, thread, text } = request
-  if (expanded && reviewer && ['preview', 'decide'].includes(op)) return phoneDecision(live, request)
+  if (expanded && reviewer && ['preview', 'decide'].includes(op)) return phoneDecision(live, request, originals)
   if (op === 'tasks') return { tasks: tasks(files) }
-  if (op === 'workspace') return expanded ? workspace(app, reviewer) : { limited: true, tasks: tasks(files) }
+  if (expanded && op === 'workspace' && request.alertsOnly === true) return alertCards(app, reviewer)
+  if (op === 'workspace')
+    return expanded ? workspace(app, reviewer, request) : { limited: true, tasks: tasks(files) }
   if (expanded && ['history', 'original', 'readMessage', 'dismissMessage', 'dismissTile'].includes(op)) {
     const { id } = request
     if (!Number.isSafeInteger(id) || id < 1) throw Error('Invalid event')
@@ -123,7 +245,9 @@ export async function phoneRequest(live, request, expanded = true, reviewer = fa
     }
     if (op === 'history') {
       const result = phoneHistory(bus, id, originals)
+      if (!reviewer && sourceThread(bus, id)) result.history.chatRestricted = true
       if (reviewer && result.history.steps) {
+        result.history.chat = sourceThread(bus, id)
         const children = result.history.children.filter((c) => c.topic === 'proposal.requested')
         result.history.reviews = phoneApprovals(app)
           .filter((row) => row.event === id || children.some((c) => c.id === row.event))
@@ -138,6 +262,14 @@ export async function phoneRequest(live, request, expanded = true, reviewer = fa
     return workspace(app, reviewer)
   }
   if (op === 'documents' && expanded) return documents(files, request)
+  if (
+    expanded &&
+    reviewer &&
+    ['read', 'send'].includes(op) &&
+    typeof thread === 'string' &&
+    thread.startsWith('source/')
+  )
+    return sourceConversation(live, request)
   if (op === 'threads')
     return { threads: bus.all('SELECT id,title FROM threads WHERE archived=0 ORDER BY rowid DESC') }
   const progress = expanded && request.progress === true

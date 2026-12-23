@@ -17,7 +17,7 @@ Use the [isolated CLI exercise](testing.md#isolated-cli-exercise) to trace
    `memory/<source folder>/<sender or connection>/` once the owner approves it.
    An abstention can stop the flow before a project is chosen. Policy checks each question
    before dispatch. [The guard](../../src/guard.js) validates the encoded answer against
-   the original domain. The final reader choice refers to a fixed host proposal.
+   the original domain. The offline reader chooses between skipping and a host-built `Review <topic> <kind>` task.
    Only the host has the concrete call. A remote reviewer receives the candidate
    and permitted labels after a fresh scope check. Only exact `review` or `skip` is
    accepted. Permissions are checked again when the answer returns.
@@ -105,6 +105,13 @@ in **Inputs** waiting rows and arms a timer; a newer fingerprint restarts the wa
 and the interval poll re-arms a timer lost with a restart. Pausing, removing or retargeting a watcher clears the
 wait. Bursts beyond the limit and the first baseline bypass it.
 
+On detection, the watcher matches earlier captures by connection and quarantined
+path hash. In the same transaction it cancels active descendants, including
+follow-ups and runs linked by `changedInputId`, clears held disclosures and marks
+outstanding operations `superseded`. The review checks cancellation after model
+calls so late replies cannot stage new approvals. Already dispatched operations
+keep their delivery state. The existing quiet period still merges waiting edits.
+
 ## Polling intervals
 
 Email, File / Folder Watcher and Calendar each have a shared policy value in seconds
@@ -157,7 +164,12 @@ Plain assistant content cannot dispatch an action. Each reader round uses one me
 For model-driven input triage, the host passes `proposalLimit` in context and enables
 parallel function calls above one. A response may combine any offered
 proposal tools, including repeated tools for distinct work, up to `proposalLimit`.
-The prompt describes the owner's goals. Host code checks tool availability,
+Proposer chooses how much evidence to gather. The initial hint is a hypothesis.
+A review can finish immediately, combine Jev and SafeTypes in one turn, or
+delegate a watched-file change through [a private reader edit](invariants.md#private-watched-edits)
+without requesting the text. Tool descriptions carry the call details so the
+shared prompt need not prescribe an investigation sequence.
+Host code checks tool availability,
 arguments and policy. An oversized batch, duplicate action or invalid call fails
 the batch. Independent inspections and reader calls can share a turn. Replies and abstention must stand alone.
 
@@ -220,6 +232,9 @@ after the first is approved. See [proposal limits](../references/approvals.md#pr
 Either tool can be used directly. Both require owner approval to release text.
 The reader determines whether a requested excerpt covers the whole source.
 For example, a seven-line list may be just one section of an email.
+The opening prompt identifies the current input by number. Its hint belongs to
+that input. Reader tool replies pair the source `inputId` with the checked
+`answers`, including after an approval resumes the review.
 Omit `inputId` for the current input. For a search match, both tools require an ID
 returned by an earlier search. Workers without a current input must search first.
 
@@ -265,8 +280,10 @@ Pending text stays outside the transcript, ordinary trace and snapshot. Generate
 allow 4,000 characters. Approved answers up to 500 characters automatically become reusable summaries, excluding replies containing the sender alias. Full disclosures use the captured
 source length. The owner trace fetches them separately. Decisions bind the event, model
 configuration, round, question, position and exact answer. Approval adds only that text
-to unverified history. Declining removes it. Free-form tasks still require separate
-approval. Event expiry removes interviews with their source. Pending decisions prevent
+to unverified history. Declining removes it. The model chooses whether to call `create_task` without a
+title list or a second model review. The host validates the project and a single line
+of up to 200 characters, then applies [task permissions](../references/approvals.md#task-permissions).
+Each allowed append in a batch uses the preceding append for that project as its base. Event expiry removes interviews with their source. Pending decisions prevent
 expiry.
 
 The [shared timeline](../../src/timeline.js) groups older and current records by

@@ -905,6 +905,7 @@ test('tool continuations keep the exact prefix and append only newly checked res
       calls: [],
       markdown: {},
       input: 'Review',
+      ...(!worker && { currentInputId: 42 }),
       workspaceResults: [],
       inputSearch: [],
       turnsUsed: 0,
@@ -943,7 +944,14 @@ test('tool continuations keep the exact prefix and append only newly checked res
     state.quarantineBody = 'never-send'
     const third = await turn()
     assert.deepEqual(third.slice(0, second.length), second)
-    assert.equal(third.at(-2).content, '[5]')
+    assert.deepEqual(JSON.parse(third.at(-2).content), worker ? [5] : { inputId: 42, answers: [5] })
+    state.history.push([{ inputId: 41, answer: 'approved' }])
+    state.calls.push({ name: 'disclosure', args: { inputId: 41 } })
+    const replay = (await turn()).filter((m) => m.role === 'tool' && m.tool_call_id.startsWith('round_'))
+    assert.deepEqual(
+      replay.map((m) => JSON.parse(m.content)),
+      [worker ? [5] : { inputId: 42, answers: [5] }, { inputId: 41, answers: ['approved'] }]
+    )
     assert.deepEqual(JSON.parse(third.at(-1).content).current, {
       turnsUsed: 2,
       turnsRemaining: 2,

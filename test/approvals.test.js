@@ -105,7 +105,7 @@ test('the model sees the same approvals the host gate counts', async (t) => {
     }
   })
   await live.evaluate()
-  // Turn two is sent while the task waits on the review model under Ask policy.
+  // Turn two sees the draft waiting for owner approval.
   assert.ok(turns[1].approvalPending?.some((x) => x.tool === 'projects.create_task'))
   assert.equal(pendingApproval(live.b, id), true)
   const [op] = desk.app.pending()
@@ -113,23 +113,23 @@ test('the model sees the same approvals the host gate counts', async (t) => {
 })
 
 test('a reviewed task cannot become a second approval after a permission change', async (t) => {
-  const turns = []
-  const { live, desk, id, brain } = agentSetup(t, {
-    complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : 'review'),
-    proposerTurn: async (c, k, system, state) => {
-      turns.push(structuredClone(state))
-      if (turns.length === 1)
-        return [
-          proposeInvoice,
-          {
-            name: 'capture_observation',
-            args: { body: 'Order 42 expected Tuesday.', reason: 'Track delivery.' }
-          }
-        ]
-      return finish()
-    }
-  })
+  const { live, desk, add } = fixture(t, { jevChoice: async () => 'review' })
+  const brain = add({ type: 'model', provider: 'jev', model: 'review', url: 'https://example.test/v1' })
   desk.dispatch('settings', { key: 'projects.create_task', value: 'allow', base: desk.snapshot().config })
+  const id = desk.app.receive({ id: 'review', from: 'test@example.test', body: 'Invoice due' })
+  desk.app.drain()
+  const event = live.b.one('SELECT * FROM events WHERE id=?', id)
+  live.execution.stageProposals(event, [
+    {
+      call: {
+        tool: 'memory.note',
+        project: '@memory',
+        path: 'emailtool/test/order.md',
+        body: 'Order 42 expected Tuesday.'
+      },
+      step: { actor: 'proposer', decision: 'propose', tool: 'memory.note', outcome: 'Propose a memory note' }
+    }
+  ])
   // The review model is busy: the task stays evaluating across the first pass.
   live.busy.add(brain)
   await live.evaluate()
@@ -147,7 +147,10 @@ test('a reviewed task cannot become a second approval after a permission change'
   assert.equal(ops[0].call.tool, 'memory.note')
   const rows = timeline(desk.dispatch('trace', { id }))
   assert.deepEqual(rows.find((r) => r.data?.child === ops[0].event).call, ops[0].call)
-  assert.equal(rows.find((r) => r.data?.tool === 'projects.create_task').call.tool, 'projects.create_task')
+  assert.equal(
+    rows.find((r) => r.data?.selected?.tool === 'projects.create_task').call.tool,
+    'projects.create_task'
+  )
   assert.ok(
     live.b.trace(id).steps.some((s) => /Approval already pending for this input/.test(s.outcome ?? ''))
   )
@@ -241,4 +244,104 @@ test('a turn budget stops the review', async (t) => {
   assert.equal(turns.length, 3)
   assert.ok(live.b.trace(id).steps.some((step) => /turn budget of 3 reached/.test(step.outcome ?? '')))
   assert.deepEqual(desk.app.pending(), [])
+})
+
+test('dropping a PA draft closes its card without writing', async (t) => {
+  let connection, first
+  const { live, desk, add, watch, folder } = fixture(t, {
+    proposerTurn: async (c, k, system, state, tools) => {
+      if (!first)
+        return {
+          name: 'files_create',
+          args: { connection, name: 'draft.txt', body: 'Draft', reason: 'Draft.' }
+        }
+      const props = tools.find((t) => t.function.name === 'reply').function.parameters.properties
+      assert.deepEqual(props.withdrawApproval.enum, [first])
+      return {
+        name: 'reply',
+        args: { message: 'Dropped.', reason: 'Owner cancelled.', withdrawApproval: first }
+      }
+    }
+  })
+  connection = add({ ...watch })
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1' })
+  first = await live.chat('Draft a file')
+  const [old] = desk.app.pending()
+  await live.chat('Drop that draft')
+  assert.deepEqual(desk.app.pending(), [])
+  await assert.rejects(live.review(old.token, true), /Invalid approval/)
+  assert.equal(existsSync(join(folder, 'draft.txt')), false)
+})
+
+test('no_action_needed can explicitly withdraw an obsolete proposal', async (t) => {
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) =>
+      state.takenActions
+        ? { name: 'no_action_needed', args: { reason: 'Duplicate.', withdrawApproval: id } }
+        : { name: 'capture_observation', args: { body: 'Draft', reason: 'Initial fact.' } }
+  })
+  await live.evaluate()
+  assert.deepEqual(desk.app.pending(), [])
+  assert.ok(timeline(live.b.trace(id)).some((x) => x.label === 'Withdrawn without execution'))
+})
+
+test('a late withdrawal cannot overwrite an owner decision', async (t) => {
+  let old
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      if (!state.takenActions)
+        return { name: 'capture_observation', args: { body: 'Draft', reason: 'Initial fact.' } }
+      if (old) return finish()
+      old = desk.app.pending()[0]
+      desk.app.review(old.token, false)
+      return { name: 'no_action_needed', args: { reason: 'Duplicate.', withdrawApproval: id } }
+    }
+  })
+  await live.evaluate()
+  assert.equal(live.b.one('SELECT state FROM operations WHERE token=?', old.token).state, 'rejected')
+  assert.ok(!live.b.trace(id).steps.some((step) => step.outcome === 'Withdrawn without execution'))
+})
+
+test('a changed file closes the PA card once and a retry needs a fresh approval', async (t) => {
+  const turns = []
+  const { desk, live, add } = fixture(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      return { name: 'create_task', args: { project: 'other', title: 'Review the draft', reason: 'Requested' } }
+    }
+  })
+  desk.dispatch('create', { title: 'Other' })
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1', workspace: true })
+  await live.chat('Create a task about the draft')
+  const [old] = desk.app.pending()
+  desk.app.save('other', old.file, desk.app.files.read(old.file, 'other'), 'Owner edit')
+  assert.deepEqual(desk.snapshot().pending, [])
+  assert.equal(await live.desktopDecision(old.token, true), 'closed')
+  await live.evaluate()
+  await live.evaluate()
+  assert.equal(turns.length, 2)
+  assert.match(turns[1].previousActivity.at(-1).result, /file changed/i)
+  const [next] = desk.app.pending()
+  assert.notEqual(next.token, old.token)
+  assert.equal(desk.app.files.read(old.file, 'other'), 'Owner edit')
+  assert.match(next.after, /Owner edit/)
+})
+
+test('input review receives conflict feedback without the changed contents', async (t) => {
+  const turns = []
+  const { live, desk } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(structuredClone(state))
+      if (turns.length > 1) return finish()
+      return { name: 'capture_observation', args: { reason: 'Remember.', body: 'Cabin code 4417' } }
+    }
+  })
+  await live.evaluate()
+  const [old] = desk.app.pending()
+  const { project } = old.call
+  desk.app.save(project, old.file, desk.app.files.read(old.file, project), 'Private edit')
+  await live.evaluate()
+  assert.deepEqual(desk.app.pending(), [])
+  assert.match(turns.at(-1).executionFeedback.join(' '), /file changed/i)
+  assert.doesNotMatch(JSON.stringify(turns.at(-1).executionFeedback), /Private edit/)
 })

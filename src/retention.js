@@ -6,8 +6,10 @@ export function expire(bus, { eventDays, conversationDays }, now) {
   return bus.transaction(() => {
     bus.db.exec(`CREATE TEMP TABLE IF NOT EXISTS expired_ids(id INTEGER PRIMARY KEY);
       DELETE FROM expired_ids;`)
-    const settled = `e.state IN ('done','failed','no_action_needed') AND (o.state IS NULL OR o.state IN
-      ('executed','rejected','blocked','failed','conflict','skipped'))`
+    const settled = `NOT EXISTS (SELECT 1 FROM events review JOIN operations edit ON edit.event=review.id
+      WHERE review.parent=e.id AND review.topic='reflection.edit' AND edit.state IN ('pending','authorised','writing'))
+      AND e.state IN ('done','failed','no_action_needed','cancelled') AND (o.state IS NULL OR o.state IN
+      ('executed','rejected','blocked','failed','conflict','skipped','superseded'))`
     if (eventDays)
       bus.run(
         `INSERT INTO expired_ids SELECT e.id FROM events e LEFT JOIN operations o ON e.id=o.event
@@ -35,6 +37,7 @@ export function expire(bus, { eventDays, conversationDays }, now) {
       (SELECT id FROM expired_ids UNION ALL SELECT events.id FROM events JOIN tree ON events.parent=tree.id)
       SELECT id FROM tree;
       DELETE FROM review_failures WHERE event IN expired_ids;
+      DELETE FROM reflections WHERE event IN expired_ids;
       DELETE FROM trace WHERE event IN expired_ids;
       DELETE FROM shared_summaries WHERE event IN expired_ids OR input IN expired_ids;
       DELETE FROM interviews WHERE event IN expired_ids;

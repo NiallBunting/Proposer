@@ -1,4 +1,4 @@
-import { CallFields } from './approval.jsx'
+import { CallFields, ScheduleChange } from './approval.jsx'
 import { toolIcons } from './tool-icons.js'
 import { activeModels } from '../src/models.js'
 import React, { useEffect, useState, useRef, useMemo, useSyncExternalStore } from 'react'
@@ -94,6 +94,40 @@ function Work({ turn, open, thinking, extra, children }) {
   )
 }
 
+export function Reflection({ report, app }) {
+  const { reflection, promptFiles, suggestion, edit, target, issue } = report
+  const pending = target && app.pending.find((op) => op.event === target)
+  const status = app.reflectionEdits[target]
+  return (
+    <div className="workLog">
+      <div className="workPoint">{reflection}</div>
+      {edit && (
+        <ToolRow
+          tool="edit"
+          reason={edit.project + ' / ' + edit.path}
+          input={JSON.stringify(edit, null, 2)}
+          result={
+            issue ||
+            (status === 'executed' && edit.project === '@prompts'
+              ? 'Applied · Restart Proposer to load this prompt.'
+              : status)
+          }
+        />
+      )}
+      {pending && <Decision op={pending} app={app} />}
+      {suggestion && (
+        <ToolRow
+          tool={suggestion.name}
+          reason={suggestion.file}
+          input={suggestion.instruction}
+          result="Suggested only · No file changed"
+        />
+      )}
+      <small>Reviewed {promptFiles.join(', ')} against SOUL.md using prompts/reflect.md</small>
+    </div>
+  )
+}
+
 export function Decision({ op, app }) {
   const [busy, set] = useState(false)
   async function decide(approve) {
@@ -104,14 +138,21 @@ export function Decision({ op, app }) {
     })
     set(false)
   }
+  const schedule = op.call.tool === 'schedules.create'
   const watched = op.call.tool === 'files.edit'
   return (
     <section className="decision">
       <h2>
         <ShieldCheck />
-        {watched ? `Edit original watched file · Input #${op.input}` : op.call.tool}
+        {watched
+          ? `Edit original watched file · Input #${op.input}`
+          : schedule
+            ? 'Create schedule'
+            : op.call.tool}
       </h2>
-      {watched ? (
+      {schedule ? (
+        <ScheduleChange op={op} name={app.name} />
+      ) : watched ? (
         <>
           <p>Watcher · {op.destination}</p>
           {op.reason && <p>{op.reason}</p>}
@@ -135,12 +176,8 @@ export function Decision({ op, app }) {
         <button className="secondary" disabled={busy} onClick={() => decide(false)}>
           Reject
         </button>
-        {op.stale && op.call.job ? (
-          <p>Reject this outdated plan and run the job again.</p>
-        ) : op.stale ? (
-          <button className="primary" onClick={() => app.run('refreshProposal', { token: op.token })}>
-            Refresh changed file
-          </button>
+        {op.stale ? (
+          <p>This request is no longer available for approval.</p>
         ) : (
           <button className="primary" disabled={busy} onClick={() => decide(true)}>
             <Check />
@@ -299,6 +336,18 @@ const draftKey = (storage, thread) => JSON.stringify([storage, thread])
 
 export function hasDraft(storage, thread) {
   return drafts.has(draftKey(storage, thread))
+}
+
+export function setupDraft(storage, thread) {
+  draftStore(draftKey(storage, thread)).fill(
+    `Help set me up! I want to figure out what kind of assistant I want you to be for me.
+
+Your entire first message should be “What would you like me to be for you?” Then wait for my answer. Don't suggest roles, list projects from memory or ask me to pick a priority.
+
+Build on my answers, one question at a time. Find out what I'd like you to take off my plate, when to take initiative, when to check with me and how to talk to me. Ask for an example of a time you'd have made my day easier.
+
+Once you understand the role, sum it up in my words and draft concise instructions for SOUL.md for me to review. Update SOUL.md when you think it's relevant.`
+  )
 }
 
 function draftStore(key) {
@@ -598,6 +647,16 @@ export default function Chat({ app, opening }) {
                       </div>
                     )}
                   </Work>
+                  {turn.events.flatMap((event) =>
+                    event.steps
+                      .filter((s) => s.actor === 'reflection')
+                      .map((report) => (
+                        <details key={event.id} className="chatWork selfReflection">
+                          <summary>Self Reflection</summary>
+                          <Reflection report={report} app={app} />
+                        </details>
+                      ))
+                  )}
                   {e.trace && <ReviewStatus trace={e.trace} />}
                   {e.trace?.disclosures.map((item) => (
                     <Disclosure

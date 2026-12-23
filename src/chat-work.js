@@ -61,7 +61,9 @@ export function workFor(bus, id, steps, privateDetails = true) {
     if (search) item.result = s.outcome
     items.push(item)
   }
-  const ms = Date.parse(steps.at(-1)?.at + 'Z') - Date.parse(steps[0]?.at + 'Z')
+  // Delayed reviews are separate from the original turn's elapsed time.
+  const last = steps.findLast((s) => s.actor !== 'reflection')
+  const ms = Date.parse(last?.at + 'Z') - Date.parse(steps[0]?.at + 'Z')
   return {
     items,
     steerable: !!bus.steerable?.has(id),

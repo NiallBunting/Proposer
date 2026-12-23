@@ -1,4 +1,4 @@
-import Connection, { blank, types } from './settings/connection.jsx'
+import Connection, { blank, connectionAccess, types } from './settings/connection.jsx'
 import Contacts from './settings/contacts.jsx'
 import DeviceSettings from './settings/devices.jsx'
 import { Switch, Row, Tabs, Policy, NumberSetting, outputAccess } from './settings/controls.jsx'
@@ -496,6 +496,11 @@ export default function Settings({ app }) {
                     Show prompts in Finder <FolderOpen />
                   </button>
                 </Row>
+                {toggle(
+                  'reflections',
+                  'Reflect on completed work',
+                  'Review Proposer and Dreamer runs and each PA chat after an hour of silence. Workspace Edit permissions apply to SOUL.md and the prompts used. Open Self Reflection below the chat timer.'
+                )}
                 <p>
                   The proposer gets USER.md, SOUL.md, AGENT.md and MEMORY.md, plus PROJECT.md and TASKS.md for
                   eligible projects. The reader gets the original in a separate chat. Only checked answers and
@@ -640,9 +645,31 @@ export default function Settings({ app }) {
                     <>
                       <p>
                         Access includes follow-ups. Readers cannot call outputs. Project restrictions and
-                        approval checks still apply. PA requests for these outputs and free-form task and
-                        memory additions require approval.
+                        approval checks still apply. Allow lets agents create review tasks with their own
+                        wording. Saving a source memory note still requires approval.
                       </p>
+                      <h3>Connected tools</h3>
+                      {!connections.some((c) => c.type === 'mail') && (
+                        <Row title="Send email" desc="email.send · Add an email connection with SMTP">
+                          <button onClick={() => choose('+mail')}>Add email</button>
+                        </Row>
+                      )}
+                      {connections.flatMap((c) =>
+                        Object.entries(types[c.type].outputs)
+                          .filter(([key]) => key !== 'calendar.create' || c.kind !== 'ical')
+                          .map(([key, label]) => (
+                            <Row
+                              key={c.id + key}
+                              title={label + ' · ' + c.name}
+                              desc={key + ' · ' + connectionAccess(o, c, key)}
+                            >
+                              <button onClick={() => choose(c.id)}>
+                                {c[key] || 'ask'} <ChevronRight />
+                              </button>
+                            </Row>
+                          ))
+                      )}
+                      <h3>Internal tools</h3>
                       {[
                         ['projects.add_task', 'Add a task'],
                         ['schedules.create', 'Create a schedule'],

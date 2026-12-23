@@ -4,7 +4,7 @@ import { disclosures } from './agents.js'
 export function approvalView(app, op, preview = true) {
   const { bus, files } = app
   const event = bus.one('SELECT topic,parent FROM events WHERE id=?', op.event)
-  const child = event.topic === 'proposal.requested'
+  const child = event.topic === 'proposal.requested' || event.topic === 'reflection.edit'
   const turn = child ? event.parent : op.event
   const { steps, event: origin } = bus.trace(turn)
   const input = origin.parent || turn
@@ -13,6 +13,8 @@ export function approvalView(app, op, preview = true) {
     (s) => s.tool === op.call.tool && s.child === (child ? op.event : undefined) && s.reason
   )
   const view = { ...op, input, reason: op.call.reason || proposal?.reason, stale: false }
+  if (op.actor === 'reflection')
+    view.reason = JSON.parse(bus.one('SELECT metadata FROM events WHERE id=?', op.event).metadata).reason
   if (op.external || op.inspection || isDisplay(op.call.tool)) return view
   if (op.sandbox === false) {
     if (app.options().sandbox) return { ...view, stale: true }
@@ -43,13 +45,15 @@ export function disclosureRequests(b) {
         "SELECT json_extract(raw,'$.path') AS path FROM quarantine WHERE event=?",
         origin
       )?.path
-      return disclosures(b, id).map(({ token, round, field, type, prompt, inputId }) => {
+      return disclosures(b, id).map(({ token, round, index, field, type, prompt, inputId }) => {
         const ask = steps.findLast((s) => s.decision === 'ask' && s.round === round)
         return {
           id,
           origin,
           file,
           token,
+          round,
+          index,
           field,
           type,
           prompt,

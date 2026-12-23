@@ -1,11 +1,12 @@
 import { DisclosurePreview } from './disclosure.jsx'
+import { activeModels } from '../src/models.js'
 import { mailParts } from '../src/mail-parts.js'
 import { plugins, searchTools } from '../src/plugins.js'
-import { CallFields, FileChanges } from './approval.jsx'
+import { CallFields, Changes, FileChanges, ScheduleChange } from './approval.jsx'
 import { describeApproval, describeDisclosure } from '../src/approval-labels.js'
 import { isReviewFailure } from './timeline.js'
 import Timeline, { ReviewFailure } from './timeline.jsx'
-import Chat, { ChatNav, hasDraft, selectedChat } from './chat.jsx'
+import Chat, { Reflection, ChatNav, hasDraft, selectedChat, setupDraft } from './chat.jsx'
 import Scheduled from './scheduled.jsx'
 import Settings, { Waiting } from './settings.jsx'
 import React, { useEffect, useState, useRef, useContext, createContext } from 'react'
@@ -241,7 +242,7 @@ function Root() {
     )
   const name = (id) =>
     projects.find((p) => p.id === id)?.name ||
-    { '@memory': 'Personal memory', '@config': 'Settings' }[id] ||
+    { '@memory': 'Personal memory', '@config': 'Settings', '@prompts': 'Prompts' }[id] ||
     id
   const all = projects.flatMap(tasks)
   const items = all.filter((t) => !t.done)
@@ -536,16 +537,17 @@ function DisplayItem({ item }) {
         <DisplayBody item={item} />
       </div>
       <div className="displayActions">
-        {!tile && !read && (
-          <button className="secondary" onClick={() => run('readMessage', { id })}>
-            Mark as read
-          </button>
-        )}
         <button className="quiet" onClick={() => run(tile ? 'dismissTile' : 'dismissMessage', { id })}>
-          Dismiss
+          {item.ownerQuestion ? 'Ignore' : 'Dismiss'}
         </button>
-        <button className="quiet" onClick={viewSource}>
-          View source chat <ArrowRight size={14} />
+        <button
+          className={item.ownerQuestion ? 'secondary' : 'quiet'}
+          onClick={() => {
+            if (item.ownerQuestion && !read) run('readMessage', { id })
+            viewSource()
+          }}
+        >
+          {item.ownerQuestion ? 'Answer in chat' : 'View source chat'} <ArrowRight size={14} />
         </button>
       </div>
     </div>
@@ -1193,12 +1195,20 @@ function Review({ op: selected }) {
         </div>
       ) : op.external || op.inspection ? (
         <CallFields call={op.call} />
+      ) : op.call.tool === 'schedules.create' ? (
+        <ScheduleChange op={op} name={app.name} />
       ) : (
         <FileChanges op={op} />
       )}
       <details>
         <summary>Exact parameters and approval ID</summary>
-        <pre>{JSON.stringify(op, null, 2)}</pre>
+        <pre>
+          {JSON.stringify(
+            op.call.tool === 'schedules.create' ? { call: op.call, token: op.token } : op,
+            null,
+            2
+          )}
+        </pre>
       </details>
       <footer>
         <code>{op.call.tool}</code>
@@ -1206,17 +1216,8 @@ function Review({ op: selected }) {
         <button className="secondary" onClick={() => decide(false)}>
           Reject
         </button>
-        {op.stale && op.call.job ? (
-          <p>Reject this outdated plan and run the job again.</p>
-        ) : op.stale ? (
-          <button
-            className="primary"
-            onClick={() =>
-              run('refreshProposal', { token: op.token }, (next) => open({ type: 'review', op: next }))
-            }
-          >
-            Refresh changed file
-          </button>
+        {op.stale ? (
+          <p>This request is no longer available for approval.</p>
         ) : (
           <button className="primary" onClick={() => decide(true)}>
             <Check />
@@ -1404,7 +1405,10 @@ function Trace({ id }) {
               <details>
                 <summary>See more · File diff</summary>
                 {file.diff ? (
-                  <pre>{file.diff}</pre>
+                  <Changes
+                    diff={file.diff}
+                    content={file.change === 'removed' ? undefined : file.content}
+                  />
                 ) : (
                   <p>{file.diffUnavailable || 'No snapshot was recorded for this input.'}</p>
                 )}
@@ -1773,6 +1777,44 @@ function fileHint(id, file) {
   }
 }
 
+function SoulSetup({ dirty }) {
+  const app = useApp()
+  const { run, go, storage, reflections: reviews, options, connections } = app
+  const setup = () =>
+    run('thread', { title: 'New chat' }, (id) => {
+      setupDraft(storage, id)
+      sessionStorage.setItem(storage, id)
+      go('Chat', id)
+    })
+  return (
+    <div>
+      <button disabled={dirty || !options.chat} onClick={setup}>
+        Set up with PA
+      </button>
+      {dirty
+        ? ' Save or discard your edits first.'
+        : !options.chat
+          ? ' Enable PA chat first.'
+          : !activeModels(connections).chat
+            ? ' Enable a regular chat model in Settings before sending the draft.'
+            : ' Explore your goals and how your PA can help.'}
+      {reviews.length > 0 && (
+        <details style={{ maxHeight: '30vh', overflow: 'auto', overflowWrap: 'anywhere' }}>
+          <summary>Reflections ({reviews.length})</summary>
+          {reviews.map((r) => (
+            <div key={r.id}>
+              <strong>
+                {r.role} · #{r.id}
+              </strong>
+              <Reflection report={r} app={app} />
+            </div>
+          ))}
+        </details>
+      )}
+    </div>
+  )
+}
+
 function Editor({ item, onSave }) {
   const { run, notify } = useApp()
   const [file] = useState(Object.keys(item.docs)[0]),
@@ -1811,6 +1853,7 @@ function Editor({ item, onSave }) {
           Save changes
         </button>
       </div>
+      {item.id === '@memory' && file === 'SOUL.md' && <SoulSetup dirty={!!draft} />}
       {hint && <small className="muted">{hint}</small>}
       <div className="editorBody">
         {mode === 'read' ? (

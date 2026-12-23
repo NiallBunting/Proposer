@@ -1,6 +1,5 @@
 import { createHmac } from 'node:crypto'
 export { reader } from './reader.js'
-import { flightConfirmationTask } from './policy.js'
 import { vocabulary } from './guard.js'
 
 export function metadata(key, { id, from, body }) {
@@ -68,7 +67,6 @@ export function propose(meta, context, ask) {
   )
     return
   const kinds = ['confirmation', 'cancellation', 'request', 'update']
-  if (hint === 'flight') kinds.push('confirm booking')
   const kind = ask({
     id: 'kind',
     type: 'enum',
@@ -80,7 +78,7 @@ export function propose(meta, context, ask) {
   const review = {
     tool: 'projects.create_task',
     project,
-    title: kind === 'confirm booking' ? flightConfirmationTask : 'Review ' + hint + ' ' + kind
+    title: 'Review ' + hint + ' ' + kind
   }
   const selection = ask({
     id: 'select',

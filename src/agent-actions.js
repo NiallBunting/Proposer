@@ -1,4 +1,5 @@
 import { checkInspection, inspectWorkspace } from './workspace-tools.js'
+import { watchedBinding, watchedSource } from './watched-edit.js'
 import { bindFile } from './jobs.js'
 
 // The host supplies the actor and bound event. Each caller keeps its own
@@ -10,6 +11,35 @@ export function agentActions(live, actor, event, projects, extras) {
     checkInspection: (name, args) => checkInspection(app, live.home, scope, name, args),
     inspect: (name, args, approved) => inspectWorkspace(app, live.home, scope, name, args, approved),
     bindFile: (id, target) => bindFile(app, id, target),
+    async prepareReaderEdit(connection, { inputId, transform }, model) {
+      const c = live.find(connection)
+      if (execution.outputPolicy(connection, { tool: 'files.edit' }) !== 'ask')
+        throw Error('Edit unavailable')
+      const binding = watchedBinding(app.bus, event, c, inputId)
+      const {
+        raw: { content }
+      } = watchedSource(app.bus, event, c, live.home, binding)
+      if (!content || content.length > 65536) throw Error('Unsupported file')
+      const wire = await live.api.complete(
+        model,
+        live.vault.read(model),
+        app.files.prompts.transformSystem,
+        JSON.stringify({ transform, content })
+      )
+      const draft = JSON.parse(wire)
+      // The only reader-controlled value is the replacement. Bind both sides
+      // of the approval to the same snapshot, including after a restart.
+      if (
+        typeof draft?.after !== 'string' ||
+        Object.keys(draft).length !== 1 ||
+        !draft.after.isWellFormed() ||
+        draft.after.includes('\0') ||
+        draft.after.length > 65536
+      )
+        throw Error('Invalid draft')
+      if (draft.after === content) return null
+      return { readerBinding: binding, call: { tool: 'files.edit', before: content, after: draft.after } }
+    },
     // Batch preflight shares staging's argument validation, so a malformed
     // output is rejected before any consequential call. Staging and delivery
     // revalidate independently.

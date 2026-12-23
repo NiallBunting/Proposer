@@ -134,7 +134,9 @@ export function timeline(trace, { chat = false } = {}) {
       const questions =
         s.questions ?? steps.filter((x) => x.question && x.round === s.round).map((x) => x.question)
       const backend = s.backend ?? steps[i + 1]?.backend
-      add('Proposer', questions.length ? method(backend, questions) : s.outcome, s, {
+      const label = questions.length ? method(backend, questions) : s.outcome
+      const match = s.toolCall?.args?.inputId
+      add('Proposer', match ? label + ' · Input #' + match : label, s, {
         questions,
         round: s.round,
         reason: s.reason
@@ -272,7 +274,8 @@ export function timeline(trace, { chat = false } = {}) {
     }
     if (s.actor === 'owner' && s.round) {
       const item = trace.interview?.[s.round - 1]?.[s.index]
-      add('Approval', s.outcome, s, { round: s.round, note: item?.question.prompt, answer: item?.answer })
+      const label = item?.inputId ? s.outcome + ' · Input #' + item.inputId : s.outcome
+      add('Approval', label, s, { round: s.round, note: item?.question.prompt, answer: item?.answer })
       continue
     }
     const role =

@@ -10,7 +10,7 @@ import {
 } from 'node:fs'
 import { basename, join, dirname, relative, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { digest, editable, isDreamerFile, project, tools, validProject } from './policy.js'
+import { digest, editable, isDreamerFile, project, tools, validProject, reflectionPrompt } from './policy.js'
 
 const safeName = (name) => !!name && name.length <= 180 && !/^[. ]|[. ]$|[\\:\x00-\x1f\x7f]/.test(name)
 export { editable }
@@ -105,6 +105,15 @@ export class Workspace {
       }
       // Intermediate folders may not exist yet: approved memory notes create their own.
       return join(join(this.root, 'memory', ...parts), file)
+    } else if (id === '@prompts' && reflectionPrompt(file)) {
+      dir = join(this.root, 'prompts')
+      if (!check(dir, true)) throw Error('Missing prompt directory')
+      if (file.startsWith('dreamer/')) {
+        dir = join(dir, 'dreamer')
+        file = basename(file)
+      }
+    } else if (id === '@config' && file === 'reflect.md') {
+      dir = join(this.root, 'prompts')
     } else if (id === '@config' && file === 'dreamer_agent.md') {
       if (!check(join(this.root, 'prompts'), true)) throw Error('Missing prompt directory')
       dir = join(this.root, 'prompts', 'dreamer')
@@ -293,14 +302,16 @@ export class Workspace {
     if (call.tool === 'workspace.rm')
       isolation.removal = this.removal(sandbox ? this.path(file, call.project) : file)
     const before = this.readPlan({ file, call, ...isolation })
-    return {
-      event,
-      call,
-      file,
-      ...isolation,
-      base: digest(before),
-      after: tool.render(call, before, event)
-    }
+    const after = tool.render(call, before, event)
+    if (
+      call.project === '@prompts' &&
+      (!after.trim() ||
+        (['proposer_agent.md', 'pa_agent.md'].includes(file) &&
+          after.split('{{shared_rules}}').length !== 2) ||
+        (file === 'dreamer/dreamer_agent.md' && after.length > 65536))
+    )
+      throw Error('Invalid prompt template')
+    return { event, call, file, ...isolation, base: digest(before), after }
   }
 
   removalCurrent(plan) {

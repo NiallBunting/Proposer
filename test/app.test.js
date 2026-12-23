@@ -48,17 +48,17 @@ test('durable input, approval, deduplication, trace, file version', (t) => {
   assert.equal(app.bus.one('SELECT after FROM versions').after, app.files.read('TASKS.md'))
 })
 
-test('flight confirmation requests create an actionable task only after approval', (t) => {
+test('offline review distinguishes requests from notices without special task titles', (t) => {
   const app = setup(t)
   app.receive({ ...mail, body: 'Please confirm your flight booking.' })
   app.drain()
   const [op] = app.pending()
-  assert.equal(op.call.title, 'Confirm the flight booking if possible')
+  assert.equal(op.call.title, 'Review flight request')
   assert.deepEqual(app.files.tasks(), [])
   assert.equal(app.review(op.token, true), 'executed')
   assert.equal(
     app.files.tasks()[0].text,
-    'Confirm the flight booking if possible <!-- unverified input 1 -->'
+    'Review flight request <!-- unverified input 1 -->'
   )
   app.receive({ ...mail, id: 'two', body: 'Your flight is confirmed.' })
   app.drain()

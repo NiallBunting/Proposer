@@ -1,3 +1,4 @@
+import { Changes } from './approval.jsx'
 import React from 'react'
 
 // Only reformat complete fileContext snapshots. Never hide extra fields or duplicate keys.
@@ -18,22 +19,6 @@ function snapshot(item) {
     JSON.stringify(data, null, 2) === item.excerpt
   )
     return data
-}
-
-function Changes({ diff }) {
-  if (!diff.startsWith('===') || !diff.includes('\n@@ ')) return <pre>{diff}</pre>
-  return (
-    <pre className="approvalDiff">
-      {diff
-        .split('\n')
-        .slice(3)
-        .map((line, i) => (
-          <span key={i} className={{ '+': 'addition', '-': 'removal', '@': 'range' }[line[0]]}>
-            {line}
-          </span>
-        ))}
-    </pre>
-  )
 }
 
 export function DisclosurePreview({ item, className }) {
@@ -57,7 +42,7 @@ export function DisclosurePreview({ item, className }) {
       {data.diff !== undefined && (
         <>
           <h4>Changes</h4>
-          <Changes diff={data.diff} />
+          <Changes diff={data.diff} content={data.file} />
         </>
       )}
       <h4>{data.change === 'removed' ? 'Previous file contents' : 'File contents'}</h4>

@@ -306,7 +306,6 @@ const promptFields = new Set([
   'file',
   'fileInputId',
   'changedInputId',
-  'titles',
   'fields',
   'openTasks',
   'recentDecisions',
@@ -320,7 +319,7 @@ const additions = ['inputSearch', 'takenActions']
 
 // Recreate this input's conversation from the journal. Provider-specific call
 // identifiers, commentary and rejected answers are never replayed.
-export async function proposerTurn(c, key, system, state, tools, stats, conversation = {}) {
+export async function proposerTurn(c, key, system, state, tools, stats, conversation = {}, optional = false) {
   const started = Date.now()
   if ((c.provider ?? 'regular') !== 'regular') throw Error('Expected a regular proposer')
   const {
@@ -374,13 +373,12 @@ export async function proposerTurn(c, key, system, state, tools, stats, conversa
   }
   for (let i = start('history'); i < history.length; i++) {
     const batch = history[i]
-    if (calls[i])
-      appendTool(
-        'round_' + (i + 1),
-        calls[i],
-        batch.map(({ answer }) => answer)
-      )
-    else {
+    if (calls[i]) {
+      // Keep the source attached to answers even when approval rebuilds the conversation.
+      const inputId = batch[0]?.inputId ?? state.currentInputId
+      const answers = batch.map(({ answer }) => answer)
+      appendTool('round_' + (i + 1), calls[i], inputId ? { inputId, answers } : answers)
+    } else {
       // Interviews started before tool calling still have checked answers.
       messages.push({ role: 'user', content: JSON.stringify({ previousAnswers: batch }) })
     }
@@ -424,10 +422,11 @@ export async function proposerTurn(c, key, system, state, tools, stats, conversa
     {
       model: c.model,
       messages,
-      tools,
-      tool_choice: 'required',
-      // Independent calls may be batched regardless of the proposal limit.
-      parallel_tool_calls: true,
+      ...(tools.length && {
+        tools,
+        tool_choice: optional ? 'auto' : 'required',
+        parallel_tool_calls: !optional
+      }),
       stream: streaming,
       ...(streaming && { stream_options: { include_usage: true } })
     },
@@ -438,6 +437,25 @@ export async function proposerTurn(c, key, system, state, tools, stats, conversa
   if (stats) Object.assign(stats, { ms: Date.now() - started, usage: response?.usage })
   const list = message?.tool_calls
   if (choice?.finish_reason === 'length') throw new ToolFeedback(truncated)
+  // A reflection may finish silently or with ordinary text. Never persist
+  // provider reasoning fields or tagged thinking as the review.
+  if (
+    optional &&
+    response?.choices?.length === 1 &&
+    message &&
+    !message.refusal &&
+    !message.function_call &&
+    choice.finish_reason === 'stop' &&
+    (list == null || (Array.isArray(list) && !list.length))
+  ) {
+    const content = typeof message.content === 'string' ? message.content : ''
+    return {
+      text: content
+        .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '')
+        .trim()
+        .slice(0, 2000)
+    }
+  }
   if (
     response?.choices?.length !== 1 ||
     !['tool_calls', 'stop', undefined].includes(choice?.finish_reason) ||

@@ -26,10 +26,17 @@ export function toolLabel(name) {
 // live requests, including tools that have no eligible connection right now.
 export function toolCatalog({ options, projects, connections, extras = [], bash, jev }) {
   const schemas = [
-    ...proposerTools({ projects, jev: true, memory: true, task: true }),
+    ...proposerTools({
+      projects,
+      jev: true,
+      memory: true,
+      task: true,
+      taskMode: options['projects.create_task']
+    }),
     ...actionTools({
       projects,
       options: { workspaceTools: true, sandbox: options.sandbox, widgetScript: options.widgetScript },
+      catalogOptions: options,
       connections: [],
       extras,
       bash: true

@@ -74,3 +74,7 @@ and any relevant checks left unverified.
 - Update the coverage review when a requirement changes status. Record consequential
   decisions and trade-offs in the architecture notes. Keep each fact in one place and
   link to it. Verify links, examples and commands against the checkout.
+
+## Adding Tools
+
+If you want to add a tool ALWAYS check with the user.

@@ -85,9 +85,19 @@ test('policy defaults, disabled outputs, scopes and exact arguments', () => {
   const config = { [call.tool]: 'allow' }
   assert.equal(decide({}, 'proposer', call), 'ask')
   assert.equal(decide(config, 'proposer', call), 'allow')
+  assert.equal(decide(config, 'proposer', { ...call, title: 'Book the courier' }), 'allow')
+  assert.equal(decide(config, 'proposer', { ...call, draft: true }), 'ask')
   assert.equal(decide({ [call.tool]: 'off' }, 'proposer', call), 'off')
   for (const actor of ['reader', 'dream', '__proto__']) assert.equal(decide(config, actor, call), 'off')
-  for (const delta of [{ project: '../pa' }, { tool: 'other' }, { title: 'custom' }, { extra: true }])
+  for (const delta of [
+    { project: '../pa' },
+    { tool: 'other' },
+    { title: ' ' },
+    { title: 'one\n- [ ] two' },
+    { title: '<!-- forged -->' },
+    { title: 'x'.repeat(201) },
+    { extra: true }
+  ])
     assert.equal(decide(config, 'proposer', { ...call, ...delta }), 'off')
   assert.throws(() => mode({ [call.tool]: 'yes' }, call.tool))
 })

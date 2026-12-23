@@ -63,6 +63,7 @@ test('one content change kicks off once regardless of inode or mtime jitter', as
   writeFileSync(join(folder, 'note.txt'), 'invoice for september')
   await live.sync(id)
   assert.ok(await until(() => desk.app.pending().length === 1))
+  const [original] = desk.app.pending()
   // Same content rewritten through a new inode: no second kickoff.
   unlinkSync(join(folder, 'note.txt'))
   writeFileSync(join(folder, 'note.txt'), 'invoice for september')
@@ -71,7 +72,8 @@ test('one content change kicks off once regardless of inode or mtime jitter', as
   assert.equal(desk.app.pending().length, 1)
   writeFileSync(join(folder, 'note.txt'), 'invoice changed again')
   await live.sync(id)
-  assert.ok(await until(() => desk.app.pending().length === 2))
+  assert.ok(await until(() => desk.app.pending().some((op) => op.token !== original.token)))
+  assert.equal(desk.app.pending().length, 1)
 })
 test('watcher bursts beyond the limit are baselined without approvals', async (t) => {
   const { folder, live, desk, add, watch } = fixture(t)
@@ -273,8 +275,10 @@ test('independent mailbox cursors and secret references, historical check always
   desk.dispatch('settings', { key: 'projects.create_task', value: 'allow', base: desk.snapshot().config })
   await live.sync(first, 'latest')
   await live.sync(first, 'latest')
-  await live.sync(second)
   assert.equal(desk.app.pending().length, 1)
+  await live.sync(second)
+  // The automatic write from the second mailbox invalidates the historical proposal.
+  assert.equal(desk.app.pending().length, 0)
   assert.equal(desk.app.files.tasks().length, 1)
   assert.equal(live.snapshot().status.length, 2)
   assert.doesNotMatch(

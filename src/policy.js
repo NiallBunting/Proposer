@@ -7,7 +7,6 @@ export const digest = (text) => createHash('sha256').update(text).digest('hex')
 // Memory is the default space: it is the inbox really.
 export const project = '@memory'
 export const validProject = (id) => typeof id === 'string' && /^[a-z0-9][a-z0-9-]{0,55}$/.test(id)
-export const flightConfirmationTask = 'Confirm the flight booking if possible'
 const append = (file) => ({
   file,
   valid: (c) =>
@@ -75,6 +74,7 @@ function validDisplay(c) {
     Object.keys(c).every(
       (key) =>
         ['tool', 'project', 'title', 'message'].includes(key) ||
+        (!draw && key === 'ownerQuestion' && c.ownerQuestion === true) ||
         (draw && ['columns', 'rows', 'expiresAt', 'bars', 'html', 'script', 'tabs'].includes(key))
     ) &&
     label(c.title, 120) &&
@@ -155,18 +155,12 @@ export const tools = Object.freeze({
   'projects.create_task': {
     file: 'TASKS.md',
     valid: (call) =>
-      (Object.keys(call).sort().join() === 'project,title,tool' &&
-        (call.title === flightConfirmationTask ||
-          vocabulary.some((hint) =>
-            ['confirmation', 'cancellation', 'request', 'update'].some(
-              (kind) => call.title === 'Review ' + hint + ' ' + kind
-            )
-          ))) ||
-      (Object.keys(call).sort().join() === 'draft,project,title,tool' &&
-        call.draft === true &&
-        typeof call.title === 'string' &&
-        /^[^<>\x00-\x1f\x7f\u2028\u2029]{1,200}$/.test(call.title) &&
-        !!call.title.trim()),
+      // Older pending drafts retain their original owner-approval requirement.
+      Object.keys(call).sort().join() ===
+        (call.draft === true ? 'draft,project,title,tool' : 'project,title,tool') &&
+      typeof call.title === 'string' &&
+      /^[^<>\x00-\x1f\x7f\u2028\u2029]{1,200}$/.test(call.title) &&
+      !!call.title.trim(),
     render: (call, before, event) =>
       before +
       (before && !before.endsWith('\n') ? '\n' : '') +
@@ -232,7 +226,29 @@ export function proposalError(call, config) {
   return 'Use only the required fields from the offered tool schema.'
 }
 
+// Only role templates can be edited by reflection. The host further narrows
+// this list to files actually used in the reviewed turn.
+export const reflectionPrompt = (file) =>
+  typeof file === 'string' &&
+  /^(?:pa_agent|proposer_agent|shared_rules|worker_rules|revision|watched_edit|dreamer\/(?:dreamer_agent|rules|assimilation|consolidation|reflection|anticipation|prioritisation))\.md$/.test(
+    file
+  )
+
 export function decide(config, actor, call, worker) {
+  if (actor === 'reflection') {
+    const prompt = call.project === '@prompts' && reflectionPrompt(call.path)
+    if (
+      !config.reflections ||
+      !config.workspaceTools ||
+      call.tool !== 'workspace.edit' ||
+      !(prompt || (call.project === '@memory' && call.path === 'SOUL.md')) ||
+      !tools[call.tool].valid(call, { sandbox: true })
+    )
+      return 'off'
+    const permission = mode(config, call.tool)
+    // Standing prompt templates live outside project and memory workspaces.
+    return prompt && permission === 'askOutside' ? 'ask' : permission
+  }
   if (
     call.project === '@memory' &&
     actor === 'proposer' &&
@@ -252,7 +268,7 @@ export function decide(config, actor, call, worker) {
   }
   if (isDisplay(call.tool)) {
     const permission =
-      (actor === 'proposer' || actor === 'pa') &&
+      (actor === 'proposer' || (actor === 'pa' && !call.ownerQuestion)) &&
       (validProject(call.project) || call.project === '@memory') &&
       validDisplay(call)
         ? mode(config, call.tool)
@@ -300,7 +316,7 @@ export function decide(config, actor, call, worker) {
 
 // The broker determines the domain before the adapter sees the question.
 // Unknown and Other are explicit abstentions, never accepted as arbitrary text.
-export function readerOptions(q, hint, config) {
+export function readerOptions(q, config) {
   const abstain = ['Unknown', 'Other']
   if (
     q.id === 'topic' &&
@@ -313,7 +329,6 @@ export function readerOptions(q, hint, config) {
   if (q.id === 'memorable' && q.type === 'boolean') return [true, false, ...abstain]
   if (q.id === 'kind' && q.type === 'enum') {
     const allowed = ['confirmation', 'cancellation', 'request', 'update']
-    if (hint === 'flight') allowed.push('confirm booking')
     if (q.options.every((x) => allowed.includes(x))) return [...q.options, ...abstain]
   }
   if (

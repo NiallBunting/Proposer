@@ -15,10 +15,10 @@ export function editableCapture(raw) {
   )
 }
 
-// The model supplies only a patch. Derive the destination from the triggering
-// input, including on follow-ups and secondary proposals.
-export function watchedBinding(bus, event, connection) {
-  let row = event
+// Direct patches follow the triggering input. A reader draft can also use
+// a host-checked search match. Neither route accepts a path from the model.
+export function watchedBinding(bus, event, connection, readerInput) {
+  let row = readerInput === undefined ? event : bus.one('SELECT * FROM events WHERE id=?', readerInput)
   for (const topic of ['proposal.requested', 'proposer.command']) {
     if (row?.topic === topic) row = bus.one('SELECT * FROM events WHERE id=?', row.parent)
   }
@@ -32,12 +32,12 @@ export function watchedBinding(bus, event, connection) {
     !editableCapture(JSON.parse(saved.raw))
   )
     throw Error('Watched input unavailable or changed.')
-  return { input: row.id, snapshot: digest(saved.raw) }
+  return { input: row.id, snapshot: digest(saved.raw), ...(readerInput !== undefined && { readerInput }) }
 }
 
-export function prepareWatchedEdit(bus, event, connection, home, plan) {
-  const binding = watchedBinding(bus, event, connection)
-  if (binding.input !== plan.watched.input || binding.snapshot !== plan.watched.snapshot)
+export function watchedSource(bus, event, connection, home, watched) {
+  const binding = watchedBinding(bus, event, connection, watched.readerInput)
+  if (binding.input !== watched.input || binding.snapshot !== watched.snapshot)
     throw Error('Watched input changed.')
   const raw = JSON.parse(bus.one('SELECT raw FROM quarantine WHERE event=?', binding.input).raw)
   const { path, folder } = watchPath(connection, home)
@@ -51,6 +51,11 @@ export function prepareWatchedEdit(bus, event, connection, home, plan) {
   const stat = lstatSync(target, { bigint: true })
   const current = capture(target, raw.body, stat)
   if (current.content !== raw.content || current.modified !== raw.modified) throw Error('File changed.')
+  return { target, stat, raw }
+}
+
+export function prepareWatchedEdit(bus, event, connection, home, plan) {
+  const { target, stat, raw } = watchedSource(bus, event, connection, home, plan.watched)
   const content = tools['workspace.edit'].render(plan.call, raw.content)
   if (Buffer.byteLength(content) > 262144) throw Error('Edit exceeds watcher limit.')
   return { target, content, stat }

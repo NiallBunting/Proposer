@@ -230,6 +230,30 @@ function mobileFixture(t) {
   return { app, live, rpc, bus: app.bus }
 }
 
+test('grouped alerts match watch IDs and expose review shortcuts only to trusted phones', async (t) => {
+  const { app, live, rpc } = mobileFixture(t)
+  const request = { op: 'workspace', alertsOnly: true, reviewer: true }
+  const read = () => phoneRequest(live, request, true, true)
+  assert.equal((await phoneRequest(live, request, false, true)).alerts, undefined)
+  const before = phoneUpdates(app).inbox
+  const id = await live.chat('task Private ticket description')
+  const { alerts } = await read()
+  const keys = phoneUpdates(app).inbox
+  assert.ok(Object.keys(alerts).every((k) => keys.includes(k)))
+  const key = keys.find((k) => !before.includes(k))
+  const { ref } = (await rpc('workspace')).approvals.find((a) => a.event === id)
+  assert.equal(alerts[key].ref, ref)
+  assert.equal(alerts[key].title, 'Create task · #' + id)
+  assert.ok(Object.values(alerts).some((card) => card.scopeRequired))
+  assert.doesNotMatch(JSON.stringify(alerts), /Private ticket|@example|flight|token/)
+  const basic = await phoneRequest(live, request)
+  assert.deepEqual(basic.alerts[key], { title: alerts[key].title })
+  assert.doesNotMatch(JSON.stringify(basic), /"ref"|scopeRequired/)
+  assert.deepEqual(await rpc('decide', ref, 'reject'), { decision: 'rejected' })
+  assert.equal((await read()).alerts[key], undefined)
+  assert.ok(!phoneUpdates(app).inbox.includes(key))
+})
+
 test('phone approval is scoped to the granted device and exact current plan', async (t) => {
   const { app, live, rpc } = mobileFixture(t)
   const initial = phoneUpdates(app)
@@ -263,7 +287,10 @@ test('phone approval is scoped to the granted device and exact current plan', as
   assert.deepEqual(await inline(true), [])
   assert.deepEqual(await rpc('decide', ref, 'approve'), { closed: true })
   assert.equal(app.files.tasks().filter((x) => x.text.includes('Review the ticket')).length, 1)
-  assert.deepEqual(phoneUpdates(app).inbox, initial.inbox)
+  // The other approval for this task file closed when the file changed.
+  const remaining = phoneUpdates(app).inbox
+  assert.equal(remaining.length, initial.inbox.length - 1)
+  assert.ok(remaining.every((key) => initial.inbox.includes(key)))
   const next = await live.chat('task Another request')
   const other = (await rpc('workspace')).approvals.find((a) => a.event === next)
   assert.notDeepEqual(phoneUpdates(app).inbox, changed.inbox)
@@ -281,8 +308,8 @@ test('phone refuses stale or expired approvals and cannot grant arbitrary sender
   const [first, second] = app.pending()
   const find = (p) => approvals.find((a) => a.event === p.event && a.title.includes('create task')).ref
   app.save(first.call.project, first.file, app.files.read(first.file, first.call.project), 'Changed')
-  assert.equal((await rpc('preview', find(first))).preview.stale, true)
-  assert.deepEqual(await rpc('decide', find(first), 'approve'), { decision: 'stale' })
+  assert.deepEqual(await rpc('preview', find(first)), { closed: true })
+  assert.deepEqual(await rpc('decide', find(first), 'approve'), { closed: true })
   assert.equal(app.files.read(first.file, first.call.project), 'Changed')
   bus.run('UPDATE approval_deadlines SET expires=1 WHERE event=?', second.event)
   assert.deepEqual(await rpc('decide', find(second), 'approve'), { closed: true })
@@ -312,7 +339,9 @@ test('mobile disclosure keeps held content out of the list and checks the specif
   bus.run("UPDATE events SET state='disclosure' WHERE id=?", id)
   const requests = (await rpc('workspace')).approvals
   const { ref } = requests.find((x) => x.event === id)
-  assert.doesNotMatch(JSON.stringify([requests, phoneUpdates(app)]), /Private answer/)
+  const { alerts } = await phoneRequest(live, { op: 'workspace', alertsOnly: true }, true, true)
+  assert.ok(phoneUpdates(app).inbox.some((key) => alerts[key]?.ref === ref))
+  assert.doesNotMatch(JSON.stringify([requests, phoneUpdates(app), alerts]), /Private answer/)
   assert.equal((await rpc('preview', ref)).preview.content, item.excerpt)
   let resumed = 0
   live.evaluate = async () => {
@@ -360,6 +389,11 @@ test('originals require a separate peer grant and return only captured display f
     (await original()).original.map((f) => f.text),
     ['/fixture', '-old', 'snapshot']
   )
+  const diff = '===\n--- before\n+++ after\n@@ -2,1 +2,1 @@\n-tag: old\n+tag: new\n'
+  capture('file.changed', { diff, content: 'first\ntag: new\nlast' })
+  const field = (await original()).original.find((f) => f.label === 'File diff')
+  assert.deepEqual(field.highlights.map(([start, end]) => diff.slice(start, end)), ['old', 'new'])
+  assert.deepEqual(field.gaps.map((gap) => gap.text), ['first', 'last'])
   for (const topic of ['calendar.changed', 'plugin.input']) {
     capture(topic, { body: '<script>example</script>' })
     assert.deepEqual((await original()).original, [
@@ -401,4 +435,70 @@ test('phone timeline groups checked answers and explains rejected and missing re
     ['false', 'Rejected']
   )
   assert.equal(rows[3].title, '1 passed format checks · 1 rejected')
+})
+
+import { agentSetup, finish } from '../test-support/live.js'
+
+test('reviewer phones can continue a desktop input chat without exposing the capture', async (t) => {
+  const { live, id } = agentSetup(t, { proposerTurn: async () => finish() })
+  await live.evaluate()
+  const child = live.command(id, 'Desktop context')
+  await live.evaluate()
+  const history = { op: 'history', id }
+  assert.equal((await phoneRequest(live, history)).history.chat, undefined)
+  const reviewer = (request) => phoneRequest(live, request, true, true)
+  const { chat: thread } = (await reviewer(history)).history
+  assert.equal(thread, 'source/' + id)
+  assert.equal((await reviewer({ ...history, id: child })).history.chat, thread)
+  const read = { op: 'read', thread }
+  const send = { op: 'send', thread, text: 'Phone context' }
+  for (const request of [read, send]) {
+    await assert.rejects(phoneRequest(live, request, true, false, true))
+    await assert.rejects(phoneRequest(live, request, false, true))
+    await assert.rejects(reviewer({ ...request, thread: 'source/' + child }))
+  }
+  const before = await reviewer(read)
+  assert.ok(before.messages.some((m) => m.text === 'Desktop context'))
+  assert.ok(before.messages.some((m) => m.text === 'Nothing actionable.'))
+  assert.doesNotMatch(JSON.stringify(before), /SECRET|private@example/)
+  await reviewer(send)
+  while (live.evaluating) await new Promise((resolve) => setImmediate(resolve))
+  await reviewer(read)
+  const after = await reviewer(read)
+  assert.deepEqual(
+    after.messages.filter((m) => m.role === 'You').map((m) => m.text),
+    ['Desktop context', 'Phone context']
+  )
+  assert.equal(live.b.trace(id).children.filter((c) => c.topic === 'proposer.command').length, 2)
+})
+
+test('phone input pages filter before limiting and keep private fields out of list rows', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'phone-pages-'))
+  const desk = new Desktop(root, true)
+  const { bus } = desk.app
+  t.after(() => {
+    bus.db.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const topic = 'calendar.changed'
+  const page = (args = {}) => phoneRequest(desk, { op: 'workspace', topic, ...args })
+  const oldest = bus.publish(topic, 'older-calendar', { name: 'Work', text: 'PRIVATE' })
+  const command = bus.publish('proposer.command', 'failed-child', { ownerCommand: 'PRIVATE' }, oldest)
+  bus.run("UPDATE events SET state='failed' WHERE id=?", command.id)
+  for (let i = 0; i < 100; i++) bus.publish(topic, 'meeting-' + i, { name: 'Work' })
+  const latest = bus.publish('chat.received', 'recent-chat', { text: 'PRIVATE', name: 'PRIVATE' })
+  bus.log(latest.id, { actor: 'pa', reply: 'PRIVATE' })
+  const first = await page()
+  assert.equal(first.inputs[0].outcome, 'answered')
+  assert.equal(first.inputPage.rows.length, 100)
+  assert.equal(first.inputPage.more, true)
+  assert.ok(first.inputPage.sources.includes(topic))
+  assert.ok(first.inputPage.rows.every((row) => row.topic === topic))
+  const next = await page({ before: first.inputPage.rows.at(-1).id })
+  assert.equal(next.inputPage.rows[0].id, oldest.id)
+  assert.equal(next.inputPage.rows[0].outcome, 'failed')
+  assert.equal(next.inputPage.rows[0].sourceName, 'Work')
+  assert.doesNotMatch(JSON.stringify([first, next]), /PRIVATE/)
+  await assert.rejects(page({ before: -1 }))
+  await assert.rejects(page({ topic: ['chat.received'] }))
 })

@@ -1,0 +1,23 @@
+<!-- Lucide Bot, see assets/LUCIDE-LICENSE.txt -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="17dp" android:height="17dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeWidth="2" android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M12 8V4H8" />
+    <path android:strokeWidth="2" android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M6 8h12q2 0 2 2v8q0 2-2 2H6q-2 0-2-2v-8q0-2 2-2Z" />
+    <path android:strokeWidth="2" android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M2 14h2" />
+    <path android:strokeWidth="2" android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M20 14h2" />
+    <path android:strokeWidth="2" android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M15 13v2" />
+    <path android:strokeWidth="2" android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M9 13v2" />
+</vector>

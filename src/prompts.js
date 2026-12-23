@@ -24,10 +24,12 @@ export function loadPrompts(source) {
   const condensation = read('dreamer/condense')
   if (!condensation.includes('{{cap}}')) throw Error('dreamer/condense.md needs a {{cap}} marker')
   return {
+    reflect: read('reflect'),
     hintSystem,
     triageSystem,
     safeSystem,
     textSystem,
+    transformSystem: read('reader_transform'),
     chatSystem: agent('pa_agent'),
     preview: { triage: triageSystem, hint: hintSystem, safe: safeSystem, text: textSystem },
     revisionInstructions: read('revision'),

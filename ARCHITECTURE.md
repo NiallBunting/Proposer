@@ -97,9 +97,31 @@ Reviewed the local checkout at commit `028a9d8a`. Paths refer to that checkout. 
 | [Typed questions](../pine/src/ask.ts), [decision adapter](../pine/src/decisions.ts), [router check](../pine/src/router.ts#L338) | Reuse the adapter/validator separation. Change the accepted wire types, strip confidence and keep rejected data out of ordinary logs. |
 | [Permissions](../pine/src/permissions.ts), [agent gate](../pine/src/agents.ts), [sandbox helpers](../pine/src/security.ts) | Pine uses ordered global and agent rules with target globs and last-match precedence. Replace this with a closed output registry, role checks and exact approvals. Evaluate OS helpers independently before reuse. A writable agent working directory cannot be the authoritative store. |
 
+## Reviewing worker instructions
+
+[Self reflection](README.md#set-up-your-pa-and-review-its-work) adapts Pine's
+[file-based agent context](../pine/src/agents.ts) and the
+[agent-tuning](https://github.com/adam-s/agent-tuning) idea of evaluating a run
+against explicit goals. The host records template names during prompt assembly
+so a later review can use the logged instructions even after a restart or edit.
+The review uses the current SOUL.md as the standard. It receives excerpts from
+the worker trace, excluding raw captures and inspection payloads.
+
+The [review queue](src/reflection.js) uses one slot per PA thread and one per
+completed Proposer or Dreamer event. A background tick claims one due row before
+sending, preferring a missed review on crash to replaying private context.
+Only reflection permits an optional tool call in the regular worker adapter.
+A no-op needs no reply tool. The sole offered action is the ordinary exact-match
+edit, scoped to SOUL.md and the reviewed worker's templates. A child event
+binds the model and template list and uses the normal versioned executor.
+The host always resolves these targets inside the workspace, even with Sandbox
+off. Templates count as outside for Ask for outside. Other roles gain no
+access to the prompt namespace. The review remains a tainted trace entry,
+separate from the worker's reply and elapsed time.
+
 ## Smallest useful slice
 
-A synthetic request to confirm a flight produces the task “Confirm the flight booking if possible”. An already-confirmed flight remains a review item. The rules can also handle a cancelled booking. The owner can inspect, deny or approve the change, then see the same task in Markdown and the CLI. A later daily review counts open tasks without promoting their claims. This exercises the authority boundary before introducing model variability. The count is a minimal maintenance example, not semantic consolidation.
+The offline fixture produces “Review flight request” using the same template as any other topic. A regular model decides whether to call `create_task` and supplies the title directly. Matching a template conveys no authority. Allow now covers arbitrary validated titles, so each task retains its unverified input reference. Existing pending drafts keep their approval requirement. The separate review-or-skip decision applies only to fallback candidates. The owner can inspect, deny or approve the change, then see the same task in Markdown and the CLI. A later daily review counts open tasks without promoting their claims. This exercises the authority boundary before introducing model variability. The count is a minimal maintenance example, not semantic consolidation.
 
 | Contract | Current implementation |
 | --- | --- |
@@ -141,7 +163,7 @@ questions can build on earlier answers. Independent calls can share a turn, so t
 bounds adaptive depth while allowing more reader requests and greater disclosure
 through validated answers. Jev uses a single structured System One request per batch.
 The owner can release an exact field, passage or generated answer to the proposer.
-The host wraps proposed memory text with provenance and chooses the destination. These and free-form task drafts bypass
+The host wraps proposed memory text with provenance and chooses the destination. Memory notes bypass
 model review and require owner approval. Private file baselines let the reader and owner
 see the same historical change after restart without reopening a possibly different file.
 
@@ -171,7 +193,7 @@ Browser automation, payments, purchasing and broad multi-agent coordination rema
 
 ## Policy boundaries and workspace lifetime
 
-The proposer chooses the question and candidate. The host narrows the response domain before dispatch and checks the original options on return. The reader gets no executable call. The optional reviewer can select a label. A workspace PA has a different contract because task titles and document text can be open-ended. The host lists allowed tools, connections, targets and readable files before the request, validates the returned schema and rechecks permissions. Free-form writes require an exact owner decision even under Allow. See [input flow](docs/dev/input-flow.md).
+The proposer chooses the question and candidate. The host narrows the response domain before dispatch and checks the original options on return. The reader gets no executable call. The optional fallback reviewer can select a label. Proposer and PA can supply open-ended task titles and document text. The host lists allowed tools, connections, targets and readable files before the request, validates the returned schema and rechecks permissions. Each tool has its own [approval rules](docs/references/approvals.md#task-permissions). See [input flow](docs/dev/input-flow.md).
 
 Custom schedules use versioned JSON. As in Pine's timers, the clock publishes work. The desktop controls map to calendar fields and Intl time zones without a cron parser. A per-job local date key deduplicates repeated hours. Each model-backed run uses Proposer’s action loop with zero reader rounds. The host binds pending actions to the saved schedule digest. The project is routing context. The model has the same workspace visibility as an unpinned Proposer. One operation per event keeps approval and recovery unambiguous, so a Dreamer tool proposal takes precedence over local maintenance. The fixed project-summary worker is retired. File edits in Finder bypass the broker. Cleanup preserves event identities for cursor safety and separates file history from chat and input payloads. See [storage and testing](README.md#events-storage-and-testing).
 
@@ -352,6 +374,12 @@ grant allows a one-time read per request of a retained source capture. The host
 selects display fields by event topic and never reopens watched paths. Android
 renders plain text in a dialog outside the refresh and navigation cache.
 
+[Input conversations](docs/references/android.md#add-context-to-an-input) share the
+approval grant because follow-ups can reveal private owner instructions and
+proposed changes. The Mac resolves the root again on each request and routes
+messages through the desktop command validator. Android scopes the conversation
+to one run so the destination of a follow-up stays explicit.
+
 The encrypted device record grants approval access separately per peer, defaulting
 to none. Changing a grant restarts the listener. A trusted phone can request one
 preview including the held text or tool arguments. A digest of the specific request
@@ -362,7 +390,12 @@ supply an edited plan or a new contact. An interrupted decision is never retried
 The Android messaging service holds a renewable Iroh subscription alongside ordinary
 requests. A separate Rust watch channel delivers task fingerprints, opaque Inbox item identifiers for workspace phones and the latest
 active PA reply reference even when chat is busy. Android remembers the most recent
-summary per Mac. This avoids a cloud notification provider and batches changes at
+summary per Mac. As in Pine’s desktop notifications, stable IDs group and
+retire individual cards. A separate workspace read for new IDs returns action
+labels and, only for a reviewer, exact preview references. This costs one extra
+round trip per batch and keeps per-device grants out of the shared watch.
+Android shortcuts open a fresh review for confirmation because the launcher
+activity accepts external intents. The subscription avoids a cloud notification provider and batches changes at
 the cost of an ongoing Android service, possible delivery delays during sleep and
 no per-event replay. See [notification settings](docs/references/android.md#automatic-refresh-and-notifications).
 
@@ -412,7 +445,26 @@ Keep the original under the input retention policy to avoid
 copying private file contents into ordinary workspace history. See
 [file snapshots](docs/dev/input-flow.md#file-snapshots).
 
+A reader transform uses the existing watched edit permission and approval
+executor. A host-bound capture replaces the need to disclose the source to
+the proposing agent. A regular Reader can express a complete reordering that
+a constrained Jev choice cannot. Only a single replacement string can enter
+the owner plan. This duplicates the source in the local operation journal
+and reveals a bounded preparation status. We accept those costs to preserve
+an exact preview across restart. A general reference to arbitrary reader text
+would let other tools send or persist unreviewed content. Keep this route
+specific to the same watched file. See [private watched edits](docs/dev/invariants.md#private-watched-edits).
+
 The existing Anticipation run can investigate one open task within its normal
 budget. Prior decisions are scoped counts, so a declined proposal can influence
 planning without replaying private arguments or training a permission rule.
 Use the [outcome report](docs/dev/testing.md) alongside individual reviews.
+
+### Live calendar reads for briefings
+
+Pine's calendar source tracks revisions and leaves recurrences unexpanded. Keep that lifecycle
+for polling. For [calendar queries](docs/dev/plugins.md#calendar-queries), reuse the existing
+authenticated REPORT and feed GET and expand occurrences locally with ical.js. This costs a
+full collection read but works consistently across both transports and avoids exposing the
+requested date range to the provider. The existing plugin result and reader boundary keeps
+appointment text out of privileged model requests.

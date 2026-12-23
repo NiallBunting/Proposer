@@ -30,6 +30,7 @@ export function settings(config, projects, connections = []) {
     conversationDays: 0,
     email: true,
     chat: true,
+    reflections: true,
     fallback: project,
     dreamChats: false,
     dreamMemoryLimit: memoryCaps['MEMORY.md'],

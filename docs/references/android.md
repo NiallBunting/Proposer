@@ -34,16 +34,34 @@ paired to that workspace. [Enable approvals](#approve-from-android) separately f
    destination and proposal. **View input** opens the processing history. PA requests
    also link to the conversation when available.
 3. Check the red removals and green additions for a file, or the exact request for a tool.
+   Stronger shading marks changes within a line. Tap **Show more above** or **Show more below**
+   to expand the surrounding text when available. The phone receives this context with the preview.
    For reader sharing, check the text, model and reuse notice. For sender sharing, choose
    the address and domain, domain alone for a role, or every address at that domain.
    Sender choices apply across mailboxes.
 4. Tap **Approve** or **Reject** once. A decision applies immediately on the Mac.
    If the connection drops, refresh Inbox and check the destination before trying again.
-   Refresh a changed file on the Mac. Replaced and expired requests cannot be approved.
+   Changed workspace files close their pending requests. Old cards cannot approve a retry.
 
 **Disable approvals** revokes decision and preview access for that phone. **Remove**
 disconnects it entirely. Previously viewed data and completed actions cannot be recalled.
 The [desktop review guide](approvals.md) explains disclosure and permission scope.
+
+## Add context to an input
+
+On a phone with [approval access](#approve-from-android), tap **View chat** in
+a review or open **More → Inputs**, select a captured input, scheduled run or
+Dreamer run and tap **View Proposer chat**, **View Schedule chat** or **View
+Dreamer chat** near the top. If the link is missing after an update, restart
+Proposer on the Mac and refresh the phone. The chat shows up to 60 events for
+that input or individual run, including follow-ups from your Mac. Tap **View
+input** to return to its processing history.
+
+Type in **Add context…** and tap **↑**. A regular model must be enabled on
+the Mac. If Proposer is busy, your message waits until the current turn ends.
+Sending context leaves approval decisions separate. Tools set to Allow can
+run immediately. The conversation can include sensitive replies and owner
+messages. Opening the original capture requires separate permission.
 
 ## View original inputs
 
@@ -56,6 +74,8 @@ On Android, refresh and tap **More → Inputs**. Open an input and tap **View
 original input**. You can read captured email headers and messages, watched
 file paths, diffs and text when available, calendar changes and tool inputs.
 Treat the text as untrusted. **Close** returns to the same place in the history.
+A Reader-prepared watched edit includes the complete original in the preview.
+You need both original input access and approval access to review it on the phone.
 Opening the original neither shares it with an agent nor approves a request.
 
 Choose **Disable originals** on the Mac to prevent further reads. This cannot
@@ -90,17 +110,18 @@ a lost device. Stop the daemon before changing workspace.
 **Overview** shows widgets and bar charts, approvals, open tasks, projects and
 recent inputs. Tap a heading for the full list or an item for its details.
 
-- In **More → Inputs**, filter the latest 100 events by source. Tap a row to see
-  the decision and processing history. Follow each round of questions, unverified
+- In **More → Inputs**, choose **All sources** to filter Event history by source.
+  The list shows local times and status badges. **Older inputs** loads the next
+  100 matching events and **Latest inputs** returns to the newest page.
+  Tap a row to [open its chat](#add-context-to-an-input) or inspect the decision
+  and processing history. Follow each round of questions, unverified
   answers and format checks. Missing or rejected replies are flagged. Expand
   **More details** for tools and permission checks. Follow links to related
   events or review pending requests on phones with approval access. **Back**
   returns to the previous view.
 - In **Inbox**, [review a request](#approve-from-android) or open its history.
-  Open a notification and tap
-  **Mark as read** to keep it in Inbox, or **Dismiss notification** and confirm
-  to remove it from Inbox on your Mac and paired phones. You can dismiss read
-  and unread notifications. The run stays in Inputs until the event expires.
+  Open a notification and tap **Dismiss** once to mark it as read and remove it
+  from Inbox on your Mac and paired phones. The run stays in Inputs until the event expires.
 - [Overview widgets](../../README.md#scheduled-and-dreamer) stack on narrow screens.
   Wider screens can pair two one-column tiles. Rows set a minimum height so large text
   stays readable. Tap a view label to switch tabs. Views render locally without
@@ -151,14 +172,25 @@ Automatic refresh leaves the message box alone. It never resends a message.
 
 Allow notifications when prompted after connecting. Use **⋮** and the Inbox, task and PA notifications option
 to stop or resume background listening. If you denied the prompt, also enable notifications in Android settings. Android shows a quiet
-ongoing notification while the service runs. Tap **New Inbox item to review**
-to open Inbox for a pending decision or unread message. These alerts require workspace
-access and work even if you keep decisions on the Mac. Tap a task alert to see open
-tasks or a reply alert to open that conversation. Alerts omit private text and paths.
+ongoing notification while the service runs.
+
+Update both apps, then expand the **Proposer** notification group to see new Inbox
+items separately. Each request shows its action and event number, for example
+**Create task · #42**. Alerts omit private text and paths.
+
+- With [approval access](#approve-from-android), tap a request to review it, or expand
+  its card and tap **Approve** or **Deny**. Check the full request in Proposer and
+  tap **Confirm approval** or **Confirm denial**. To leave it pending, go back to Inbox.
+  Sender requests offer **Choose scope** so you can select what to share.
+- With workspace access alone, tap an alert to open Inbox. Unread messages and
+  alerts without request details also open Inbox.
+- Swiping away a card leaves the request pending. Resolved cards disappear on the
+  next update. Tap a task alert to see open tasks or a PA alert to open that conversation.
+
 Use the Android **Inbox and approvals** notification channel to mute only Inbox alerts.
 
 The Mac checks every 10 seconds and sends changes over Iroh. The first connection
-sets a silent baseline. Multiple updates can combine into one alert per category,
+sets a silent baseline. Task and reply updates can combine into one alert per category,
 with the most recent reply linked. An offline phone retries automatically. Battery
 restrictions and lost connectivity can delay delivery. Reopen Proposer after a
 reboot or force stop to resume listening.

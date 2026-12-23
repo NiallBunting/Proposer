@@ -4,6 +4,14 @@ import { plugins, available, hasTrigger } from '../../src/plugins.js'
 import { toolIcons } from '../tool-icons.js'
 import { Switch, Row, Tabs, Waiting, outputAccess } from './controls.jsx'
 
+export function connectionAccess(options, draft, tool) {
+  if (!draft.enabled) return 'Connection disabled'
+  if (draft[tool] === 'off') return 'Off'
+  if (tool === 'email.send' && !draft.smtp) return 'Set SMTP server and sender address in General'
+  if (!available(draft, tool)) return 'Requires saved API key'
+  return outputAccess(options, tool)
+}
+
 export const types = {
   mail: {
     name: 'Email',
@@ -135,7 +143,7 @@ export default function Connection({ original, app, choose }) {
           pages={[
             'General',
             ...(!plugins[type] || spec.trigger ? ['Triggers'] : []),
-            ...(!feed && Object.keys(spec.outputs).length ? ['Tools'] : [])
+            ...(Object.keys(spec.outputs).length ? ['Tools'] : [])
           ]}
         />
       )}
@@ -351,33 +359,26 @@ export default function Connection({ original, app, choose }) {
           )}
         </section>
       )}
-      {tab === 'Tools' && !feed && (
+      {tab === 'Tools' && (
         <section className="panel">
           <p>
             Readers have no output access. Access includes follow-ups. Ask creates an approval request, Allow
             runs the call straight away and Off removes the tool from the agent.
           </p>
           <div className="stack toolform">
-            {Object.entries(spec.outputs).map(([tool, label]) => (
-              <label key={tool}>
-                {label} {!available(draft, tool) && ' · requires saved API key'}
-                <small>
-                  {outputAccess(
-                    app.options,
-                    tool,
-                    available(draft, tool) &&
-                      draft.enabled &&
-                      draft[tool] !== 'off' &&
-                      (type !== 'mail' || !!draft.smtp)
-                  )}
-                </small>
+            {Object.entries(spec.outputs)
+              .filter(([tool]) => !feed || tool !== 'calendar.create')
+              .map(([tool, label]) => (
+                <label key={tool}>
+                  {label}
+                <small>{connectionAccess(app.options, draft, tool)}</small>
                 <select value={draft[tool] || 'ask'} onChange={(e) => update(tool, e.target.value)}>
-                  <option value="ask">Ask</option>
-                  {tool !== 'files.edit' && <option value="allow">Allow</option>}
-                  <option value="off">Off</option>
-                </select>
-              </label>
-            ))}
+                    <option value="ask">Ask</option>
+                    {tool !== 'files.edit' && <option value="allow">Allow</option>}
+                    <option value="off">Off</option>
+                  </select>
+                </label>
+              ))}
           </div>
         </section>
       )}

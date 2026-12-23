@@ -1,4 +1,5 @@
-import { structuredPatch } from 'diff'
+import { sourceThread } from './phone-history.js'
+import { editDiff, diffHighlights } from './diff-highlight.js'
 import { disclosureRequests, approvalView } from './approval-view.js'
 import { describeApproval, describeDisclosure } from './approval-labels.js'
 import { isRoleAddress, updateContact } from './contacts.js'
@@ -42,6 +43,7 @@ export function phoneSummary(app, row, detail = false) {
       ref,
       title: 'Share sender information with Proposer',
       input: event,
+      chat: sourceThread(bus, event),
       trigger: 'Incoming email · #' + event,
       reason: 'The sender is masked until you grant access.',
       ...(detail && {
@@ -67,7 +69,7 @@ export function phoneSummary(app, row, detail = false) {
       trigger: info.trigger,
       reason: info.reason,
       input: item.inputId || item.origin,
-      chat: info.source.topic === 'chat.received' ? info.thread?.id : undefined
+      chat: info.source.topic === 'chat.received' ? info.thread?.id : sourceThread(bus, item.origin)
     }
     if (!detail) return summary
     const answer = disclosures(bus, event).find((d) => d.token === item.token)
@@ -90,7 +92,7 @@ export function phoneSummary(app, row, detail = false) {
     trigger: info.trigger,
     reason: info.reason,
     input: plan.input,
-    chat: info.source.topic === 'chat.received' ? info.thread?.id : undefined
+    chat: info.source.topic === 'chat.received' ? info.thread?.id : sourceThread(bus, plan.input)
   }
   if (!detail) return summary
   const result = { ...summary, title: info.title, destination: info.destination, stale: plan.stale }
@@ -109,29 +111,17 @@ export function phoneSummary(app, row, detail = false) {
       content: JSON.stringify(plan.call, null, 2),
       explanation: plan.inspection ? 'The model will receive the result of this tool call.' : 'Exact request'
     }
-  const patch = structuredPatch('', '', before, after, '', '', { context: 3, timeout: 100 })
-  if (!patch) return { ...result, before, after }
-  return {
-    ...result,
-    diff:
-      patch.hunks
-        .map((h) => {
-          const lines = h.lines.join('\n')
-          if (!excerpt) return '@@ -' + h.oldStart + ' +' + h.newStart + ' @@\n' + lines
-          return lines.replace(
-            /^\\ No newline at end of file\n?/gm,
-            before.endsWith('\n') === after.endsWith('\n') ? '' : 'No trailing newline in excerpt\n'
-          )
-        })
-        .join('\n') || 'No text changes.'
-  }
+  const preview = editDiff(before, after, { excerpt, phone: true })
+  if (!preview) return { ...result, before, after }
+  return { ...result, ...preview, highlights: diffHighlights(preview.diff) }
 }
 
-export async function phoneDecision(live, request) {
+export async function phoneDecision(live, request, originals) {
   const { app } = live
   const { ref, action } = request
   const row = phoneApprovals(app).find((r) => r.ref === ref)
   if (!row) return { closed: true }
+  if (row.op?.watched?.readerInput && !originals) throw Error('Original input access required for this edit')
   if (request.op === 'preview') return { preview: phoneSummary(app, row, true) }
   const approve = action === 'approve'
   if (row.contact) {

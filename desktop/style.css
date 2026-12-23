@@ -2380,3 +2380,23 @@ pre.approvalDiff {
   color: var(--dim);
   font-size: 13px;
 }
+
+.approvalDiff .addition mark {
+  background: #236846;
+  color: #e2ffed;
+}
+.approvalDiff .removal mark {
+  background: #833844;
+  color: #fff0f1;
+}
+.approvalDiff button {
+  display: block;
+  width: 100%;
+  padding: 5px 12px;
+  background: #242535;
+  color: #cacaef;
+  font-size: 12px;
+}
+.approvalDiff button:hover {
+  background: #373950;
+}

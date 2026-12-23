@@ -117,6 +117,48 @@ export class SourceMonitor {
       this.waitTimers.delete(id)
     }
   }
+  // Run inside the detection transaction, before the next quiet period. Waiting
+  // rows have no capture yet, so repeated saves keep their existing countdown row.
+  cancelPrevious(source, records) {
+    if (!records.length) return
+    const active = this.b.all(
+      `WITH RECURSIVE inputs(id,key) AS (
+        SELECT e.id,json_extract(q.raw,'$.key') FROM events e JOIN quarantine q ON q.event=e.id
+        WHERE e.topic='file.changed' AND json_extract(e.metadata,'$.connection')=?
+          AND json_extract(q.raw,'$.key') IN (SELECT value FROM json_each(?))
+      ), chain(id,key) AS (
+        SELECT id,key FROM inputs
+        UNION SELECT e.id,i.key FROM events e JOIN inputs i ON json_extract(e.metadata,'$.changedInputId')=i.id
+          WHERE e.topic='task.due'
+        UNION SELECT e.id,chain.key FROM events e JOIN chain ON e.parent=chain.id
+      )
+      SELECT e.id,chain.key FROM chain JOIN events e ON e.id=chain.id
+      LEFT JOIN operations o ON o.event=e.id
+      WHERE e.state IN ('queued','agent','after_yield','disclosure')
+        OR o.state IN ('pending','evaluating','inspection_ready')`,
+      source,
+      JSON.stringify(records.map(({ key }) => key))
+    )
+    // A save that only changes inode or mtime will not publish a replacement.
+    const changed = new Set(active.map(({ key }) => key))
+    for (const { key, change, path, rel, stat } of records) {
+      if (!changed.has(key) || change !== 'changed' || !path) continue
+      const old = this.b.one('SELECT snapshot FROM file_baseline WHERE source=? AND key=?', source, key)
+      const before = old && JSON.parse(old.snapshot).content
+      if (typeof before === 'string' && capture(path, rel, stat).content === before) changed.delete(key)
+    }
+    for (const { id, key } of active) {
+      if (!changed.has(key)) continue
+      this.b.run(
+        "UPDATE operations SET state='superseded' WHERE event=? AND state IN ('pending','evaluating','inspection_ready')",
+        id
+      )
+      this.b.run("UPDATE interviews SET pending='[]' WHERE event=?", id)
+      this.b.run("UPDATE events SET state='cancelled' WHERE id=?", id)
+      this.b.log(id, { state: 'superseded', outcome: 'Cancelled because the watched file changed again' })
+    }
+  }
+
   // Watcher debounce: detected changes wait a configurable quiet period before
   // ingestion so write bursts settle into one batch. The deadline is stored in
   // source_waits and shown as a countdown in the source status; a newer change
@@ -134,6 +176,7 @@ export class SourceMonitor {
     }
     const note = `${response.records.length} input(s) detected`
     this.b.transaction(() => {
+      this.cancelPrevious(c.id, response.records)
       // Keep the path hash out of public metadata. Repeated writes retain the event ID.
       const waiting = this.waitingFiles(c.id)
       for (const record of response.records) {
@@ -254,6 +297,7 @@ export class SourceMonitor {
           this.b.transaction(() => {
             pulled = c.type === 'calendar' ? this.pullUpcoming(c, response.upcoming) : []
             const ingested = new Set(pulled.map((record) => record.key))
+            if (c.type === 'watcher') this.cancelPrevious(id, records)
             if (c.type === 'watcher' && response.updates) this.commitFiles(c, response.updates, !burst)
             else if (!burst)
               for (const record of records)

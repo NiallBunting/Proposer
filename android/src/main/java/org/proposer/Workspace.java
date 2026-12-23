@@ -117,28 +117,7 @@ final class Workspace {
         if (home || tab.equals("Inputs")) {
             JSONArray inputs = data.getJSONArray("inputs");
             if (home) section("Recent inputs", Math.min(inputs.length(), 4), "Inputs");
-            else {
-                java.util.Set<String> sources = new java.util.LinkedHashSet<>();
-                sources.add("");
-                for (int i = 0; i < inputs.length(); i++) sources.add(inputs.getJSONObject(i).getString("topic"));
-                if (!sources.contains(app.inputFilter)) app.inputFilter = "";
-                String[] types = sources.toArray(new String[0]);
-                String[] names = types.clone();
-                names[0] = "All sources";
-                link(list, "Latest 100 events  ·  " + (app.inputFilter.isEmpty() ? names[0] : app.inputFilter),
-                    () -> new android.app.AlertDialog.Builder(app).setTitle("Filter inputs")
-                        .setItems(names, (dialog, i) -> app.filterInputs(types[i])).show());
-            }
-            if (inputs.length() == 0) note("No recent inputs.");
-            for (int i = 0; i < (home ? Math.min(4, inputs.length()) : inputs.length()); i++) {
-                JSONObject e = inputs.getJSONObject(i);
-                if (!home && !app.inputFilter.isEmpty() && !app.inputFilter.equals(e.getString("topic"))) continue;
-                LinearLayout box = panel();
-                String state = e.isNull("action") ? e.getString("state") : e.getString("action");
-                app.label(box, "#" + e.getInt("id") + "   " + e.getString("topic").replace('.', ' ') + "   ›", 15, true);
-                app.label(box, state.replace('_',' ') + "  ·  " + e.getString("created") + " UTC", 13, false).setTextColor(DIM);
-                box.setOnClickListener(v -> app.inspect(e.optLong("id")));
-            }
+            new InputViews(app,list).events(data,home);
         }
     }
 
@@ -238,12 +217,86 @@ final class Workspace {
         app.label(box, "Why  " + item.getString("reason"), 14, false);
     }
 
+    private TextView diffText(LinearLayout parent, CharSequence text) {
+        TextView view = app.label(parent, "", 14, false);
+        view.setTypeface(android.graphics.Typeface.MONOSPACE);
+        view.setText(text);
+        view.setTextIsSelectable(true);
+        return view;
+    }
+
+    private void showDiff(LinearLayout parent, String diff, JSONObject item) throws JSONException {
+        android.text.SpannableString text = new android.text.SpannableString(diff);
+        JSONArray marks = item.optJSONArray("highlights");
+        JSONArray gaps = item.optJSONArray("gaps");
+        boolean captured = diff.startsWith("===");
+        int mark = 0, gap = 0, block = 0, line = 0;
+        for (int i = 0; i <= diff.length(); line++) {
+            if (gaps != null && gap < gaps.length() && gaps.getJSONObject(gap).getInt("at") == line) {
+                if (i > block) diffText(parent, text.subSequence(block, i - 1));
+                context(parent, gaps.getJSONObject(gap++).getString("text"), line == (captured ? 3 : 0), false);
+                block = i;
+            }
+            if (i == diff.length()) break;
+            int end = diff.indexOf('\n', i);
+            if (end < 0) end = diff.length();
+            char sign = diff.charAt(i);
+            if ((sign == '+' || sign == '-') && !(line < 3 && captured)) {
+                boolean add = sign == '+';
+                text.setSpan(new android.text.style.BackgroundColorSpan(add ? 0xff17543b : 0xff713440),
+                    i, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                while (marks != null && mark < marks.length() && marks.getJSONArray(mark).getInt(0) < end) {
+                    JSONArray range = marks.getJSONArray(mark++);
+                    int start = range.getInt(0), stop = range.getInt(1);
+                    if (start > i && start < stop && stop <= end)
+                        text.setSpan(new android.text.style.BackgroundColorSpan(add ? 0xff24734d : 0xffa34151),
+                            start, stop, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+            }
+            i = end + 1;
+        }
+        if (block < diff.length()) diffText(parent, text.subSequence(block, diff.length()));
+        if (gaps != null && gap < gaps.length())
+            context(parent, gaps.getJSONObject(gap).getString("text"), false, true);
+    }
+
+    private void context(LinearLayout parent, String text, boolean first, boolean last) {
+        String[] lines = text.split("\n", -1);
+        TextView top = diffText(parent, "");
+        TextView below = app.label(parent, "Show more below", 14, true);
+        TextView above = app.label(parent, "Show more above", 14, true);
+        TextView bottom = diffText(parent, "");
+        for (TextView button : new TextView[]{below, above}) {
+            button.setTextColor(ACCENT);
+            button.setMinHeight(app.dp(48));
+            button.setGravity(Gravity.CENTER);
+        }
+        class Context {
+            int start = 0, end = lines.length;
+            void render() {
+                top.setVisibility(start == 0 ? View.GONE : View.VISIBLE);
+                bottom.setVisibility(end == lines.length ? View.GONE : View.VISIBLE);
+                below.setVisibility(first || start == end ? View.GONE : View.VISIBLE);
+                above.setVisibility(last || start == end ? View.GONE : View.VISIBLE);
+                if (start > 0) top.setText(" " + String.join("\n ", java.util.Arrays.copyOfRange(lines, 0, start)));
+                if (end < lines.length) bottom.setText(" " + String.join("\n ", java.util.Arrays.copyOfRange(lines, end, lines.length)));
+            }
+        }
+        Context state = new Context();
+        below.setOnClickListener(v -> { state.start = Math.min(state.end, state.start + 10); state.render(); });
+        above.setOnClickListener(v -> { state.end = Math.max(state.start, state.end - 10); state.render(); });
+        state.render();
+    }
+
     void review(JSONObject item, boolean inline) throws JSONException {
         String ref = item.getString("ref");
         java.util.function.Consumer<String> decide = action -> {
             if (inline) app.decideInChat(list, ref, action);
             else app.decide(ref, action);
         };
+        String choiceHint = inline ? "" : app.shortcutFor(ref);
+        boolean deny = "reject".equals(choiceHint);
+        boolean approve = "approve".equals(choiceHint) && !item.has("choices") && !item.optBoolean("stale");
         if (!inline) link(list, "Back to Inbox", () -> app.open("Inbox"));
         LinearLayout box = panel();
         if (!inline) app.label(box, item.getString("title"), 18, true);
@@ -252,27 +305,13 @@ final class Workspace {
         link(box, "View input #" + item.getLong("input"), () -> app.inspect(item.optLong("input")));
         if (!inline && item.has("chat")) link(box, "View chat", () -> app.openThread(item.optString("chat")));
         if (item.optBoolean("stale")) {
-            note("File changed. Refresh this proposal on your Mac before approving.");
+            note("This request is no longer available for approval.");
         } else {
             if (item.has("explanation")) note(item.getString("explanation"));
             boolean excerpt = item.optBoolean("excerpt");
             if (item.has("diff")) {
                 note(excerpt ? "Requested edit · − remove / + add" : "Proposed changes");
-                String diff = item.getString("diff");
-                android.text.SpannableString text = new android.text.SpannableString(diff);
-                for (int i=0; i<diff.length();) {
-                    int end = diff.indexOf('\n',i);
-                    if (end < 0) end = diff.length();
-                    char sign = diff.charAt(i);
-                    if (sign=='+' || sign=='-')
-                        text.setSpan(new android.text.style.BackgroundColorSpan(sign=='+' ? 0xff17543b : 0xff713440),
-                            i,end,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                    i = end+1;
-                }
-                TextView view = app.label(panel(), "", 14, false);
-                view.setTypeface(android.graphics.Typeface.MONOSPACE);
-                view.setText(text);
-                view.setTextIsSelectable(true);
+                showDiff(panel(), item.getString("diff"), item);
             } else if (item.has("before")) {
                 note(excerpt ? "Matched text" : "Current file");
                 app.label(panel(),item.getString("before"),14,false);
@@ -282,6 +321,14 @@ final class Workspace {
             if (excerpt) {
                 LinearLayout args = app.fold(list, "edit-" + ref, "Exact arguments", false);
                 app.label(args, item.getString("content"), 14, false).setTextIsSelectable(true);
+            }
+            if (deny) {
+                app.button(list,"Confirm denial",() -> decide.accept("reject"));
+                return;
+            }
+            if (approve) {
+                app.button(list,"Confirm approval",() -> decide.accept("approve"));
+                return;
             }
             if (item.has("choices")) {
                 JSONArray choices = item.getJSONArray("choices");
@@ -307,9 +354,12 @@ final class Workspace {
             JSONObject field = fields.getJSONObject(i);
             String name = field.getString("label");
             app.label(content, name, 14, true).setTextColor(ACCENT);
+            if (name.equals("File diff")) {
+                showDiff(content, field.getString("text"), field);
+                continue;
+            }
             TextView value = app.label(content, field.getString("text"), 16, false);
             value.setTextIsSelectable(true);
-            if (name.equals("File diff")) value.setTypeface(android.graphics.Typeface.MONOSPACE);
         }
         new android.app.AlertDialog.Builder(app).setTitle("Untrusted original")
             .setView(scroll).setPositiveButton("Close", null).show();
@@ -320,10 +370,23 @@ final class Workspace {
         back.setTextColor(ACCENT);
         back.setMinHeight(app.dp(44));
         back.setOnClickListener(v -> app.leaveHistory());
+        String topic = event.getString("topic");
+        app.label(list, InputViews.name(topic) + "  ·  " + InputViews.date(event.getString("created"), false), 17, true);
+        if (event.has("chat")) {
+            String agent = topic.equals("task.due") ? "Schedule" : topic.equals("dream.run") ? "Dreamer"
+                : topic.equals("chat.received") ? "PA" : "Proposer";
+            TextView chat = app.button(list, "View " + agent + " chat", () -> app.openThread(event.optString("chat")));
+            app.card(chat, PANEL);
+            chat.setTextColor(ACCENT);
+            android.graphics.drawable.Drawable icon = app.getDrawable(R.drawable.nav_chat).mutate();
+            icon.setTint(ACCENT);
+            chat.setCompoundDrawablesWithIntrinsicBounds(icon, null, null, null);
+        } else if (event.has("canViewOriginal") || topic.equals("task.due") || topic.equals("dream.run")) {
+            note(event.optBoolean("chatRestricted") ? "Chat requires approval access for this phone in Settings → Devices on the Mac."
+                : "Chat unavailable. Check that the Mac app is updated and restarted.");
+        }
         LinearLayout summary = panel();
-        app.label(summary, event.getString("topic").replace('.', ' ') + "  ·  " + event.getString("created") + " UTC", 13, false).setTextColor(DIM);
-        app.label(summary, event.getString("status"), 18, true);
-        if (event.has("progress")) app.label(summary, event.getString("progress"), 14, false);
+        app.label(summary, event.getString("status"), 16, true);
         if (event.optBoolean("canViewOriginal"))
             link(summary, "View original input", () -> app.original(event.optLong("id")));
         else if (event.has("canViewOriginal"))
@@ -347,27 +410,34 @@ final class Workspace {
         if (event.has("control") || event.optBoolean("canDismissMessage")) {
             long id = event.getLong("id");
             String command = event.optString("control");
-            if (command.equals("readMessage")) link(summary, "Mark as read", () -> app.acknowledge(command, id));
-            boolean message = event.optBoolean("canDismissMessage");
-            if (message || command.equals("dismissTile")) link(summary, message ? "Dismiss notification" : "Dismiss widget", () ->
-                new android.app.AlertDialog.Builder(app).setTitle(message ? "Dismiss this notification?" : "Dismiss this widget?")
-                    .setMessage("This removes it from " + (message ? "Inbox" : "Overview") +
-                        " on your Mac and paired phones. The run stays in Inputs.")
-                    .setNegativeButton("Cancel", null)
-                    .setPositiveButton("Dismiss", (dialog, which) -> app.acknowledge(message ? "dismissMessage" : command, id)).show());
+            if (event.optBoolean("canDismissMessage")) {
+                link(summary, "Dismiss", () -> app.acknowledge("dismissMessage", id));
+            } else if (command.equals("dismissTile")) {
+                link(summary, "Dismiss widget", () ->
+                    new android.app.AlertDialog.Builder(app).setTitle("Dismiss this widget?")
+                        .setMessage("This removes it from Overview on your Mac and paired phones. The run stays in Inputs.")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Dismiss", (dialog, which) -> app.acknowledge(command, id)).show());
+            }
         }
-        if (event.has("chat")) link(summary, "Open conversation", () -> app.openThread(event.optString("chat")));
-        if (!event.isNull("parent")) link(list, "Source event #" + event.getLong("parent"),
+        if (!event.isNull("parent")) link(list, "View input #" + event.getLong("parent"),
             () -> app.inspect(event.optLong("parent")));
+        LinearLayout start = app.fold(list, "start/" + event.getLong("id"), "Start details", false);
+        app.label(start, InputViews.name(topic) + " · #" + event.getLong("id") + "\n" + event.getString("created") + " UTC", 14, false);
+        if (event.has("steps")) timeline(event);
         JSONArray children = event.getJSONArray("children");
         for (int i = 0; i < children.length(); i++) {
             JSONObject child = children.getJSONObject(i);
-            link(list, "#" + child.getLong("id") + "   " + child.getString("topic") + "  ·  " + child.getString("status"),
+            link(list, "#" + child.getLong("id") + "   " + InputViews.name(child.getString("topic")) + "  ·  " + child.getString("status"),
                 () -> app.inspect(child.optLong("id")));
         }
+    }
+
+    private void timeline(JSONObject event) throws JSONException {
+        InputViews views = new InputViews(app,list);
         JSONArray steps = event.optJSONArray("steps");
-        if (steps == null) return;
-        section("Processing history", steps.length(), null);
+        app.label(list, "Processing history", 18, true);
+        if (event.has("progress")) app.label(list, event.getString("progress"), 14, false);
         if (steps.length() == 0) note("No processing steps available on this device.");
         boolean reader = false;
         for (int i = 0; i < steps.length(); i++)
@@ -375,24 +445,29 @@ final class Workspace {
         if (reader) note("Reader answers are unverified. Policy checks their format and controls what can be shared.");
         for (int i = 0; i < steps.length(); i++) {
             JSONObject step = steps.getJSONObject(i);
-            LinearLayout box = panel();
-            String heading = step.getString("role");
+            String role = step.getString("role");
+            LinearLayout box = views.step(role, step.optBoolean("warning"), i == steps.length()-1);
+            String heading = role;
             if (step.has("round")) heading += "  ·  Round " + step.getInt("round");
             String at = step.optString("at");
-            if (!at.isEmpty()) heading += "  ·  " + (at.length() == 19 ? at.substring(11) : at) + " UTC";
-            app.label(box, heading, 13, true).setTextColor(ACCENT);
-            TextView title = app.label(box, step.getString("title"), 16, true);
+            if (!at.isEmpty()) heading += "  ·  " + InputViews.date(at, true);
+            app.label(box, heading, 14, true).setTextColor(InputViews.tone(role));
+            TextView title = app.label(box, (role.equals("Proposer") ? "Decision · " : "") + step.getString("title"), 15, false);
             if (step.optBoolean("warning")) title.setTextColor(0xffffb18a);
             if (!step.isNull("note")) app.label(box, step.getString("note"), 14, false);
             JSONArray items = step.optJSONArray("items");
             if (items != null) {
                 for (int j = 0; j < items.length(); j++) {
                     JSONObject item = items.getJSONObject(j);
-                    app.label(box, "Q" + item.getInt("number") + "   " + item.getString("prompt"), 15, false);
-                    if (item.has("options")) app.label(box, item.getString("options"), 14, false).setTextColor(DIM);
+                    LinearLayout question = new LinearLayout(app);
+                    question.setOrientation(LinearLayout.VERTICAL);
+                    box.addView(question);
+                    app.card(question, PANEL);
+                    app.label(question, "Q" + item.getInt("number") + "   " + item.getString("prompt"), 15, false);
+                    if (item.has("options")) app.label(question, item.getString("options"), 14, false).setTextColor(DIM);
                     if (item.has("answer")) {
-                        TextView answer = app.label(box, item.getString("answer"), 15, true);
-                        app.card(answer, PAPER);
+                        TextView answer = app.label(question, item.getString("answer"), 15, true);
+                        answer.setTextColor(InputViews.tone(role));
                         if (item.optBoolean("rejected")) answer.setTextColor(0xffffb18a);
                     }
                 }

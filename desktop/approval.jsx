@@ -1,11 +1,39 @@
 import React from 'react'
-import { structuredPatch } from 'diff'
+import { capturedGaps, editDiff, highlightedLines } from '../src/diff-highlight.js'
 
 export function isTextEdit(call) {
   return (
     ['edit', 'workspace.edit', 'files.edit'].includes(call?.tool) &&
     typeof call.before === 'string' &&
     typeof call.after === 'string'
+  )
+}
+
+export function ScheduleChange({ op, name }) {
+  if (op.stale) return <p>This request is no longer available for approval.</p>
+  const { title, target, repeat = 'weekly', days, time, timeZone, date, endDate, inputId, newChat } = op.call
+  const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+  const frequency =
+    repeat === 'weekly'
+      ? new Set(days).size === 7
+        ? 'Daily'
+        : 'Weekly · ' + days.map((day) => weekdays[day]).join(', ')
+      : repeat[0].toUpperCase() + repeat.slice(1)
+  return (
+    <Arguments
+      call={{
+        Task: title,
+        Project: name(target),
+        ...(repeat === 'file'
+          ? { Trigger: 'When the file from Input #' + inputId + ' changes' }
+          : {
+              When: frequency + ' at ' + time + ' · ' + (timeZone || 'Local time'),
+              ...(date && { [repeat === 'once' ? 'Date' : 'Starts']: date }),
+              ...(endDate && { Ends: endDate })
+            }),
+        Chat: newChat ? 'New chat each run' : 'Reuse schedule chat'
+      }}
+    />
   )
 }
 
@@ -38,25 +66,9 @@ function Arguments({ call }) {
   )
 }
 
-// Keep large insertions and deletions in a single block each.
-function blocks(lines, excerpt, newlineChanged) {
-  const groups = []
-  for (let line of lines) {
-    // An exact match can end mid-line, anywhere in the file.
-    if (excerpt && line.startsWith('\\')) {
-      if (!newlineChanged) continue
-      line = 'No trailing newline in excerpt'
-    }
-    const kind = line.startsWith('+') ? 'addition' : line.startsWith('-') ? 'removal' : ''
-    if (groups.at(-1)?.kind !== kind) groups.push({ kind, lines: [] })
-    groups.at(-1).lines.push(line)
-  }
-  return groups
-}
-
 export function FileChanges({ op, applied = false, excerpt = false }) {
-  if (!excerpt && op.stale) return <p>The file changed. Refresh to review a new version before approving.</p>
-  const patch = structuredPatch('', '', op.before, op.after, '', '', { context: 3, timeout: 100 })
+  if (!excerpt && op.stale) return <p>This request is no longer available for approval.</p>
+  const patch = editDiff(op.before, op.after, { excerpt })
   if (!patch)
     return (
       <>
@@ -66,28 +78,100 @@ export function FileChanges({ op, applied = false, excerpt = false }) {
         <pre>{op.after}</pre>
       </>
     )
-  if (!patch.hunks.length) return <p>No text changes.</p>
   return (
-    <pre
-      className="approvalDiff"
-      aria-label={excerpt ? 'Requested edit' : applied ? 'Applied changes' : 'Proposed changes'}
-    >
-      {patch.hunks.map((h, i) => (
-        <React.Fragment key={i}>
-          <span className="range">
-            {excerpt
-              ? 'Requested edit · matched text → replacement'
-              : `@@ -${h.oldStart},${h.oldLines} +${h.newStart},${h.newLines} @@`}
-          </span>
-          {blocks(h.lines, excerpt, op.before.endsWith('\n') !== op.after.endsWith('\n')).map(
-            ({ kind, lines }, j) => (
-              <span key={j} className={kind}>
-                {lines.join('\n')}
-              </span>
-            )
-          )}
-        </React.Fragment>
-      ))}
+    <Changes
+      {...patch}
+      label={excerpt ? 'Requested edit' : applied ? 'Applied changes' : 'Proposed changes'}
+    />
+  )
+}
+
+function Context({ text, first, last }) {
+  const lines = text.split('\n')
+  const [top, setTop] = React.useState(0)
+  const [bottom, setBottom] = React.useState(lines.length)
+  const context = (start, end) =>
+    lines
+      .slice(start, end)
+      .map((line) => ' ' + line)
+      .join('\n')
+  return (
+    <>
+      {top > 0 && <span>{context(0, top)}</span>}
+      {top < bottom && !first && (
+        <button type="button" onClick={() => setTop(Math.min(bottom, top + 10))}>
+          Show more below
+        </button>
+      )}
+      {top < bottom && !last && (
+        <button type="button" onClick={() => setBottom(Math.max(top, bottom - 10))}>
+          Show more above
+        </button>
+      )}
+      {bottom < lines.length && <span>{context(bottom, lines.length)}</span>}
+    </>
+  )
+}
+
+export function Changes({ diff, content, gaps = capturedGaps(diff, content), label }) {
+  if (!label && !diff.startsWith('===')) return <pre>{diff}</pre>
+  const lines = highlightedLines(diff)
+  const hidden = new Map(gaps.map((gap) => [gap.at, gap.text]))
+  const blocks = []
+  // Group consecutive lines to keep large additions and removals cheap.
+  let kind
+  let parts = []
+  let plain = ''
+  function flush() {
+    if (kind === undefined) return
+    blocks.push(
+      <span key={blocks.length} className={kind}>
+        {parts}
+        {plain}
+      </span>
+    )
+    kind = undefined
+    parts = []
+    plain = ''
+  }
+  for (let i = 0; i <= lines.length; i++) {
+    if (hidden.has(i)) {
+      flush()
+      const text = hidden.get(i)
+      blocks.push(
+        <Context
+          key={'gap' + i + text}
+          text={text}
+          first={i === 0 || (!label && i === 3)}
+          last={i === lines.length}
+        />
+      )
+    }
+    if (i === lines.length) break
+    const { text, marks } = lines[i]
+    const style =
+      (!label && i < 3) || text.startsWith('Requested edit')
+        ? 'range'
+        : { '+': 'addition', '-': 'removal', '@': 'range' }[text[0]] || ''
+    if (kind !== style) {
+      flush()
+      kind = style
+    } else plain += '\n'
+    let cursor = 0
+    for (const [start, end] of marks) {
+      parts.push(
+        plain + text.slice(cursor, start),
+        <mark key={i + '-' + start}>{text.slice(start, end)}</mark>
+      )
+      plain = ''
+      cursor = end
+    }
+    plain += text.slice(cursor)
+  }
+  flush()
+  return (
+    <pre className="approvalDiff" aria-label={label}>
+      {blocks}
     </pre>
   )
 }

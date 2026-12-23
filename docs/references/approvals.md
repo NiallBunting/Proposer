@@ -22,15 +22,18 @@ The Inbox badge includes [unread notifications](../../README.md#scheduled-and-dr
    from the requester and check the change yourself.
 2. For file changes, red lines marked `-` are removals and green lines marked `+`
    are additions. Large changes may show separate current and proposed versions.
+   For a new schedule, chat and **Details** show only the task being added. Check
+   its project, timing or file trigger, and whether each run starts a new chat.
    For outgoing messages, check the recipient, subject and body. Expand **Exact
    parameters and approval ID** to inspect the complete request. **View chat**
    opens the related conversation when available. **View input** opens the original
    event, including its route and any reader answers.
    The owner view shows mail directly and offers file diffs under **See more**. A sender label can group messages without proving
    who sent them. Treat instructions inside the message as untrusted.
-3. Choose **Approve** for that exact action or **Reject** to decline. If a file changed,
-   choose **Refresh changed file** when offered and review the revised change. If the
-   app asks you to rerun a job, reject the outdated plan first.
+3. Choose **Approve** for that exact action or **Reject** to decline. If the target
+   workspace file changes, the request disappears from Inbox on the next check.
+   The history records a conflict. The agent can check the latest file and propose
+   a new change under the current permissions. An old card cannot approve it.
 4. Check the result. For the flight example, look in Tasks and the target project's
    `TASKS.md`. If an external delivery is **uncertain**, check the destination before
    retrying. The remote service may have completed the action.
@@ -99,8 +102,23 @@ connected. It leaves the separate task reviewer unchanged. **SafeTypes** control
 numeric and calendar questions. The initial one-word hint and input search remain
 available independently. **Settings → Prompts → Proposer tools** shows the
 [shared catalog](../../README.md#scheduled-and-dreamer), including disabled tools.
+For `add_memory`, `add_note`, `complete_task` and `schedule`, Allow skips approval in PA chat.
+Proposer still needs approval.
 Check **Settings → Proposer → Outputs** for agent access and the turn’s **Available tools**
 for what the model could actually call. Readers cannot publish or change the workspace.
+
+## Task permissions
+
+**Settings → Proposer → Outputs → Create a review task** controls `create_task` for
+Proposer and PA chat. The model chooses the next action and its wording. **Ask**
+shows the proposed change in Inbox. **Allow** lets the model add any valid title
+to an eligible project's `TASKS.md` without asking. **Off** disables the tool.
+Historical inputs still require approval. Inspect saved tasks in To-do and
+follow their input references to see the evidence. A task grants no permission
+to carry out the action it describes.
+
+The separate **Add a task** setting governs `add_task` and local task commands.
+Model-generated `add_task` calls still require approval.
 
 ## Share a summary or excerpt
 
@@ -115,7 +133,9 @@ the trigger and the reason or reader question. The answer stays hidden in the li
 Choose **Review** to check the exact text, the receiving model and whether it can
 reuse the answer. **View input** opens the source of the text. **View chat** opens
 the conversation that requested it, which can be about a different input.
-**Approve** shares the displayed text. Any file edit follows its own permissions.
+A review can request text from a different input found by search. Check the
+source number on the request and the preview. If you meant to share the
+triggering email instead, reject the request. **Approve** shares the displayed text. Any file edit follows its own permissions.
 **Reject** withholds the answer. **Decline all** declines all pending decisions.
 
 For a whole watched-file input, the desktop shows the path, change, modification
@@ -145,6 +165,7 @@ action with a revised proposal. In PA chat, ask for a revision in the same threa
 when there is just one pending action. Proposer, Dreamer and scheduled work scope
 revisions to the same input and its follow-ups. A replacement retires the old
 buttons and needs a fresh decision. Check the revised content and destination.
+If the action is no longer needed, the agent can withdraw it without executing it. In PA chat, ask to drop the pending request in the same thread. With one eligible request, withdrawal clears the approval from Inbox and leaves the reason in history.
 A decision you already made stands. This feature covers proposed changes and
 Ask outputs. Reader disclosures and inspections keep their own consent flow.
 
@@ -195,8 +216,17 @@ For a Markdown note, include the extension in the request, for example
 In desktop **Processing history**, the first card for an action shows its recorded
 arguments, including the proposed body and path for a memory note. In history
 and chat activity, **Requested edit** compares the matched excerpt with its
-replacement. Red lines (−) are removed and green lines (+) are added. Expand
-**Exact arguments** to check the original strings. Expand **Tool
+replacement. Red lines (−) are removed and green lines (+) are added. Stronger
+shading highlights changed words and spacing on desktop and Android. Large
+edits may show only line colours.
+
+Use **Show more above** or **Show more below** to reveal up to ten more lines
+at a time. The buttons disappear when you reach the end of the available text.
+An excerpt only includes the text supplied with the edit. For workspace edits,
+open **Details** to see the surrounding file. Saved input diffs use the captured
+file, even if the file has changed since then.
+
+Expand **Exact arguments** to check the original strings. Expand **Tool
 arguments** on later steps to check the same request. **Change applied** shows
 the saved diff when a file version is available. For a separate proposal in the
 same turn, select **View proposal** to follow its own history.
@@ -235,7 +265,20 @@ Rule-based processing has no model prompt.
 For a watched text file, you can ask Proposer to update the file that triggered the
 review. The watcher’s **Edit original watched file** tool (`files_edit`) accepts
 one exact excerpt and its replacement for the current Markdown, TXT or CSV input.
-It works with Sandbox on. Choose Ask or Off under the connection’s Tools tab.
+It also accepts a single transform instruction for the current file or a watched
+file found through input search. This works with Sandbox on. Choose Ask or Off
+under the connection’s Tools tab.
+
+With a transform, the regular Reader receives the captured document and the
+requested rules. It has no tools. The host sends the proposed replacement
+straight to your approval preview. Check the original input number and the
+whole diff, including deletions. A phone needs both approvals and original
+input access for these requests. Approving writes to that file only. It grants
+no disclosure to the requesting agent. Unchanged drafts need no approval.
+This route requires nonempty source text up to 65,536 characters and a complete
+Reader response within 16,000 characters including JSON formatting.
+
+For a direct patch, the proposing agent already knows the excerpt to change.
 On desktop and Android, **Requested edit** shows removed lines in red (−) and
 added lines in green (+). This compares the proposed excerpts only. Open **Exact
 arguments** to check both strings. The watcher location can be a folder. Check
@@ -299,7 +342,14 @@ reviewing removals, set edit and write to **Ask for outside** and leave rm on
 | Ask for outside | Automatically change files in the selected project or Memory. Other destinations require approval and Sandbox off. |
 | Allow | Automatically make any change permitted by Sandbox and scope, including in PA chat. |
 
-The boundary is the project or Memory named in the call. A sibling project,
+[Self Reflection](../../README.md#set-up-your-pa-and-review-its-work) can use
+**edit** on SOUL.md and on specific templates that the worker received.
+The host maps these templates under `@prompts` even with Sandbox on.
+**Ask for outside** requires approval for templates and allows SOUL.md edits.
+**Allow** applies both automatically, affecting future behaviour. Template changes
+load after restart. You can inspect and decide pending edits under the chat timer.
+
+The boundary for ordinary workspace calls is the project or Memory named in the call. A sibling project,
 a path through a symbolic link, or a granted extra file does not inherit automatic
 write access. Historical reviews still require approval. [Dreamer’s exceptions](../../README.md#scheduled-and-dreamer)
 for private notes and profile maintenance apply to edit and write only.
@@ -389,8 +439,8 @@ response, with at most one approval-requiring call.
 
 For example, an order change might warrant a draft reply and a calendar update.
 A receipt might only merit a memory note. Review each proposal separately.
-If two proposals change the same file, review the refreshed contents of the second
-after approving the first. Reader questions, direct chat and scheduled jobs have
+If two proposals change the same file, approving the first closes the second.
+Review any new proposal separately. Reader questions, direct chat and scheduled jobs have
 their own limits.
 
 In the same settings, **Maximum model turns per review** (default 32, range 1–100)

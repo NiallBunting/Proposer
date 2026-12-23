@@ -116,3 +116,49 @@ test('widget corrections name the failing rule without echoing script or markup'
     assert.doesNotMatch(message, /PRIVATE/)
   }
 })
+
+test('task and memory descriptions follow the current actor and output setting', () => {
+  for (const [name, tool] of [
+    ['add_task', 'projects.add_task'],
+    ['add_memory', 'memory.add']
+  ]) {
+    const options = {}
+    const params = { projects: ['@memory'], options, connections: [] }
+    const description = (actor) =>
+      actionTools({ ...params, actor }).find((t) => t.function.name === name)?.function.description
+    const reference = () => toolCatalog(params).find((t) => t.fn.name === name).fn.description
+    assert.match(description('pa'), /Requires owner approval/)
+    options[tool] = 'allow'
+    for (const actor of ['pa', 'proposer']) {
+      const mode = decide(options, actor, {
+        tool,
+        project: '@memory',
+        title: 'Sample',
+        ...(name === 'add_task' && { draft: true })
+      })
+      assert.notEqual(mode, 'off')
+      assert.match(
+        description(actor),
+        mode === 'allow' ? /No owner approval required/ : /Requires owner approval/
+      )
+    }
+    if (name === 'add_task') assert.match(reference(), /Requires owner approval/)
+    else assert.match(reference(), /PA chat.*without approval.*Proposer requires owner approval/)
+    options[tool] = 'off'
+    assert.equal(description('pa'), undefined)
+    assert.match(reference(), /Disabled/)
+  }
+})
+
+test('only Proposer can ask the owner and Inbox policy still applies', () => {
+  const call = { tool: 'notify.user', project: '@memory', title: 'Trip', message: 'When?', ownerQuestion: true }
+  for (const mode of ['off', 'ask', 'allow']) {
+    const options = { 'notify.user': mode }
+    for (const actor of ['pa', 'proposer']) {
+      const tools = actionTools({ actor, options, projects: ['@memory'], connections: [] })
+      assert.equal(tools.some((t) => t.function.name === 'ask_user'), actor === 'proposer' && mode !== 'off')
+      assert.equal(decide(options, actor, call), actor === 'proposer' ? mode : 'off')
+    }
+    assert.equal(decide(options, 'reader', call), 'off')
+  }
+})

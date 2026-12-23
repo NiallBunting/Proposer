@@ -4,7 +4,16 @@ import { inputSearch } from '../src/input-search.js'
 import { settings } from '../src/settings.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { realpathSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, rmSync, existsSync, unlinkSync } from 'node:fs'
+import {
+  realpathSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+  symlinkSync,
+  rmSync,
+  existsSync,
+  unlinkSync
+} from 'node:fs'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
 import { complete, mailboxIdle, proposerTurn } from '../src/connectors.js'
@@ -93,6 +102,9 @@ test('dreamer turns post a tainted model reply and keep the local proposal path'
     complete: async (c, key, system) => {
       assert.ok(system.startsWith('# Dreamer'))
       assert.ok(system.includes('Operational rules'))
+      assert.match(system, /USER\.md and MEMORY\.md have independent limits/)
+      assert.match(system, /call the ls tool directly/)
+      assert.match(system, /Never run wc or ls through Bash/)
       return { name: 'reply', args: { reason: 'Reviewed', message: 'Dreamer note: profile looks tidy.' } }
     }
   })
@@ -126,28 +138,49 @@ test('over-cap memory updates error visibly and force a read-and-condense turn',
   assert.equal(desk.app.pending().length, 0)
   assert.equal(live.app.files.read('MEMORY.md', '@memory'), 'condensed facts')
 })
-function syntheticReview(system) {
-  if (system.includes('dictionary word')) return 'invoice'
-  if (system === triageSystem) return proposeInvoice
-  if (system.includes('one JSON array')) return '[true,"request"]'
-}
+test('the model chooses task wording without candidates or special approval titles', async (t) => {
+  for (const [hint, title] of [
+    ['flight', 'Confirm the flight booking if possible'],
+    ['invoice', 'Review invoice request'],
+    ['message', 'Review the message'],
+    ['delivery', 'Ask the warehouse to hold the parcel until Friday']
+  ]) {
+    const turns = []
+    const { live, desk, add } = fixture(t, {
+      complete: async () => hint,
+      proposerTurn: async (c, key, system, state) => {
+        turns.push(state)
+        return turns.length === 1
+          ? { name: 'create_task', args: { project: '@memory', title, reason: 'Follow up.' } }
+          : finish()
+      }
+    })
+    add({ type: 'model', model: 'test', url: 'https://example.test/v1' })
+    desk.dispatch('settings', { key: 'projects.create_task', value: 'allow', base: desk.snapshot().config })
+    desk.dispatch('email', { body: 'Please follow up.', from: 'mail@example.test' })
+    await live.evaluate()
+    assert.equal(turns[0].hint, hint)
+    assert.equal(Object.hasOwn(turns[0], 'titles'), false)
+    assert.deepEqual(desk.app.pending(), [])
+    assert.equal(desk.app.files.tasks().length, 1)
+    assert.ok(desk.app.files.tasks()[0].text.startsWith(title))
+  }
+})
+
 test('model sees bounded context only, invalid decisions cannot execute', async (t) => {
   let response = 'review',
     prompt
   const { live, add, desk, folder, watch } = fixture(t, {
-    complete: async (c, key, system, text) => {
-      if (system === triageSystem) return JSON.parse(text).takenActions?.length ? finish() : proposeInvoice
-      const reply = syntheticReview(system)
-      if (reply) return reply
-      prompt = text
+    jevChoice: async (c, key, state) => {
+      prompt = JSON.stringify(state)
       return response
     }
   })
-  add({ type: 'model', url: 'https://example.test/v1', model: 'example' })
+  add({ type: 'model', provider: 'jev', url: 'https://example.test/v1', model: 'example' })
   const id = add(watch)
   await live.sync(id)
   for (const file of ['secret-invoice.txt', 'secret-order.txt']) {
-    writeFileSync(join(folder, file), 'untrusted')
+    writeFileSync(join(folder, file), 'untrusted invoice due')
     await live.sync(id)
     await live.evaluate()
     assert.doesNotMatch(prompt, /secret|untrusted/)
@@ -165,15 +198,13 @@ test('multiple proposals require fresh hashes after owner changes, Allow execute
   a.drain()
   const [one, two] = a.pending()
   a.review(one.token, true)
-  assert.ok(desk.snapshot().pending[0].stale)
-  const next = a.refreshProposal(two.token)
-  assert.notEqual(two.token, next.token)
+  assert.deepEqual(desk.snapshot().pending, [])
+  assert.equal(a.bus.one('SELECT state FROM operations WHERE token=?', two.token).state, 'conflict')
   assert.throws(() => a.review(two.token, true))
-  a.review(next.token, true)
   desk.dispatch('settings', { key: 'projects.create_task', value: 'allow', base: desk.snapshot().config })
   for (const id of ['3', '4']) a.receive({ id, from: 'a@example.test', body: 'Delivery confirmed' })
   a.drain()
-  assert.equal(a.files.tasks().length, 4)
+  assert.equal(a.files.tasks().length, 3)
 })
 test('migration preserves originals and never overwrites the new workspace', (t) => {
   const { base } = fixture(t)
@@ -363,17 +394,14 @@ test('review model only sees permitted options and cannot inject JSON or bypass 
   let calls = 0,
     wire = 'review'
   const { desk, live, add } = fixture(t, {
-    complete: async (c, k, system, prompt) => {
-      if (system === triageSystem) return JSON.parse(prompt).takenActions?.length ? finish() : proposeInvoice
-      const reply = syntheticReview(system)
-      if (reply) return reply
+    jevChoice: async (c, k, state) => {
       calls++
-      assert.deepEqual(JSON.parse(prompt).options, ['review', 'skip'])
+      assert.deepEqual(state.options, ['review', 'skip'])
       if (wire === 'review') set('off')
       return wire
     }
   })
-  add({ type: 'model', model: 'test', url: 'https://example.test/v1' })
+  add({ type: 'model', provider: 'jev', model: 'test', url: 'https://example.test/v1' })
   const set = (value) =>
     desk.dispatch('settings', { key: 'projects.create_task', value, base: desk.snapshot().config })
   const receive = () => desk.dispatch('email', { body: 'flight confirmed', from: 'mail@example.test' }).result
@@ -381,7 +409,7 @@ test('review model only sees permitted options and cannot inject JSON or bypass 
   set('off')
   await live.evaluate()
   assert.equal(calls, 0)
-  assert.equal(desk.app.bus.one('SELECT state FROM operations WHERE event=?', first), undefined)
+  assert.equal(desk.app.bus.one('SELECT state FROM operations WHERE event=?', first).state, 'blocked')
   set('allow')
   for (wire of ['{"choice":"review","call":{}}', 'review ', 'review']) {
     const id = receive()
@@ -393,12 +421,13 @@ test('review model only sees permitted options and cannot inject JSON or bypass 
   }
   assert.equal(desk.app.files.tasks().length, 0)
 })
-test('PA requires a fresh tool offer after enabling a task and still asks for model drafts', async (t) => {
+test('PA requires a fresh tool offer and honours Allow for create_task', async (t) => {
   const offers = []
   const { desk, live, add } = fixture(t, {
     proposerTurn: async (model, key, system, state, tools) => {
       offers.push(tools.some((tool) => tool.function.name === 'create_task'))
       if (offers.length === 1) set('allow')
+      if (offers.length > 2) return { name: 'reply', args: { message: 'Done.', reason: 'Added.' } }
       return { name: 'create_task', args: { reason: 'Draft', title: 'Check terms', project: '@memory' } }
     }
   })
@@ -407,9 +436,9 @@ test('PA requires a fresh tool offer after enabling a task and still asks for mo
   add({ type: 'model', model: 'test', url: 'https://example.test/v1', workspace: true })
   set('off')
   await live.chat('Add a task to check terms')
-  assert.deepEqual(offers, [false, true])
-  assert.equal(desk.app.pending().length, 1)
-  assert.equal(desk.app.files.tasks().length, 0)
+  assert.deepEqual(offers.slice(0, 2), [false, true])
+  assert.equal(desk.app.pending().length, 0)
+  assert.equal(desk.app.files.tasks().length, 1)
 })
 
 test('a model can only draft an external output; Ask stages it for review', async (t) => {
@@ -440,10 +469,7 @@ test('regular PA and Jev review keep prompts, roles and credentials separate', a
   const calls = []
   let choice = 'review'
   const { live, add, desk, watch, folder } = fixture(t, {
-    complete: async (c, key, system) => syntheticReview(system),
     proposerTurn: async (c, key, system, state, tools) => {
-      if (state.worker !== 'chat.received')
-        return state.takenActions?.length ? finish() : syntheticReview(system)
       assert.ok(tools.some((t) => t.function.name === 'reply'))
       calls.push([c.model, key, state.input])
       return { name: 'reply', args: { message: 'Hello back', reason: 'Greeting' } }
@@ -456,18 +482,19 @@ test('regular PA and Jev review keep prompts, roles and credentials separate', a
   const regular = { type: 'model', url: 'https://example.test/v1', model: 'ordinary' }
   const jev = { ...regular, provider: 'jev', model: 'decision' }
   assert.throws(() => add({ ...jev, workspace: true }), /review only/)
-  add(regular, 'chat-key')
+  const chat = add(regular, 'chat-key')
   add(jev, 'choice-key')
   assert.throws(() => add(regular), /Pause the other/)
   const event = await live.chat('private greeting')
   assert.equal(live.b.trace(event).steps.at(-1).reply, 'Hello back')
   await live.chat('tasks')
   assert.deepEqual(calls, [['ordinary', 'chat-key', 'private greeting']])
+  add({ ...live.find(chat), enabled: false })
   const id = add(watch)
   await live.sync(id)
   for (const [i, result] of ['review', 'skip', 'review OTHER', { choice: 'review' }].entries()) {
     choice = result
-    writeFileSync(join(folder, 'private-invoice-' + i + '.txt'), 'secret')
+    writeFileSync(join(folder, 'private-invoice-' + i + '.txt'), 'secret invoice due')
     await live.sync(id)
     await live.evaluate()
     const [model, key, state] = calls[i + 1]
@@ -727,13 +754,9 @@ test('one regular model uses isolated chats, batches questions and waits for a f
     assert.equal(proposer.length, approve ? 3 : 2)
     assert.doesNotMatch(JSON.stringify(proposer), /Inbox.md|PRIVATE-HEADER|new private line/)
     assert.equal(proposer[1].history[0][0].answer, approve ? summary : 'Unknown')
-    assert.equal(desk.app.files.tasks().length, 0)
-    assert.equal(desk.app.pending().length, Number(approve))
-    if (approve) {
-      const [task] = desk.app.pending()
-      assert.equal(task.call.title, 'Compare renewal prices by Friday')
-      assert.equal(desk.app.review(task.token, true), 'executed')
-    }
+    assert.equal(desk.app.files.tasks().length, Number(approve))
+    assert.deepEqual(desk.app.pending(), [])
+    if (approve) assert.match(desk.app.files.tasks()[0].text, /^Compare renewal prices by Friday/)
     assert.doesNotMatch(
       live.b.one('SELECT cursor FROM sources WHERE id=?', source).cursor,
       /Inbox.md|PRIVATE/
@@ -1163,6 +1186,7 @@ test('proposer sees workspace and a hidden email, and may finish immediately', a
     'no_action_needed',
     'reply',
     'notify_user',
+    'ask_user',
     'notify_draw',
     'read',
     'ls',
@@ -1194,7 +1218,10 @@ test('proposer sees workspace and a hidden email, and may finish immediately', a
     timeline(trace, { chat: true }).some((r) => r.data?.proposerRequest),
     true
   )
-  assert.match(turns[0].state.input, /email with privacy-masked sender "[a-f0-9]{32}@[a-f0-9]{32}".*UTC.*invoice/)
+  assert.match(
+    turns[0].state.input,
+    /email with privacy-masked sender "[a-f0-9]{32}@[a-f0-9]{32}".*UTC.*invoice/
+  )
   assert.match(turns[0].state.markdown['USER.md'], /morning meetings/)
   assert.doesNotMatch(JSON.stringify(turns), /SECRET|private@example/)
   assert.equal(live.b.trace(id).event.state, 'no_action_needed')
@@ -1346,7 +1373,7 @@ test('a timed out proposer turn retries once with the approved answer and unchan
   const { live, desk, id } = agentSetup(t, {
     complete: async (c, k, system, prompt) => {
       if (c.provider === 'reader') return '4417'
-      if (system !== triageSystem) return 'review'
+      if (!system.startsWith(triageSystem)) return 'review'
       turns.push(JSON.parse(prompt))
       if (turns.length === 1) return askBatch([{ type: 'text', prompt: 'Reference?' }], 'text')
       if (turns.length === 2) throw new DOMException('private detail', 'TimeoutError')
@@ -1698,7 +1725,7 @@ test('shared polling uses the longest legacy interval until saved and applies to
   assert.equal(desk.app.options().mailInterval, 60)
 })
 
-test('iCal feed connections are read-only, credential-free and offer no outputs', async (t) => {
+test('iCal feed connections are read-only, credential-free and offer only queries', async (t) => {
   const kinds = []
   const { live, desk, add } = fixture(t, {
     poll: async (c) => {
@@ -1719,7 +1746,12 @@ test('iCal feed connections are read-only, credential-free and offer no outputs'
   assert.equal(c.user, '')
   assert.equal(c['calendar.create'], 'off')
   assert.equal(c.credential, undefined)
-  assert.ok(!capabilities(desk.app).some((tool) => tool.connection === id))
+  assert.deepEqual(
+    capabilities(desk.app)
+      .filter((t) => t.connection === id)
+      .map((t) => [t.tool, t.mode]),
+    [['calendar.query', 'ask']]
+  )
   await assert.rejects(
     live.proposeOutput(
       id,
@@ -2069,6 +2101,55 @@ test('Dreamer inspection resumes through approval, without an input reader', asy
   assert.equal(live.b.trace(id).event.state, 'done')
   assert.equal(desk.app.files.read('USER.md', '@memory'), 'Tea')
   assert.equal(desk.app.pending().length, 0)
+})
+
+test('email review keeps current and searched disclosures distinct across approval', async (t) => {
+  const turns = []
+  const { live, desk, add } = fixture(t, {
+    complete: async () => 'invoice',
+    proposerTurn: async (c, k, system, state, tools) => {
+      if (state.currentInputId === earlier) return finish()
+      turns.push(structuredClone({ state, tools }))
+      if (!state.inputSearch.length)
+        return { name: 'search_inputs', args: { query: 'invoice', reason: 'Find earlier mail' } }
+      if (state.history.length === 2) return finish()
+      const target = state.history.length ? {} : { inputId: earlier }
+      return { name: 'disclosure', args: { ...target, reason: 'Check invoice details' } }
+    }
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  add({ type: 'model', provider: 'reader', url: 'https://reader.test/v1', model: 'reader' })
+  const earlier = desk.app.receive({ id: 'old', from: 'a@example.test', body: 'invoice OLD' })
+  const id = desk.app.receive({ id: 'new', from: 'b@example.test', body: 'invoice NEW' })
+  desk.app.drain()
+  await live.evaluate()
+  assert.ok(turns[0].state.input.includes('Current Input #' + id))
+  const tool = turns.at(-1).tools.find((t) => t.function.name === 'disclosure')
+  const selector = tool.function.parameters.properties.inputId
+  assert.deepEqual(selector.enum, [earlier])
+  assert.ok(selector.description.includes('#' + id))
+  assert.doesNotMatch(JSON.stringify(turns), /invoice OLD|invoice NEW/)
+  const trace = () => desk.dispatch('trace', { id })
+  const [old] = trace().disclosures
+  assert.equal(old.inputId, earlier)
+  assert.equal(old.excerpt, 'From: a@example.test\n\ninvoice OLD')
+  desk.dispatch('disclose', { id, token: old.token, approve: true })
+  await live.evaluate()
+  const [current] = trace().disclosures
+  assert.equal(current.inputId, id)
+  assert.equal(current.excerpt, 'From: b@example.test\n\ninvoice NEW')
+  assert.doesNotMatch(JSON.stringify(turns), /invoice NEW/)
+  const approved = timeline(trace()).find((row) => row.answer === old.excerpt)
+  assert.ok(approved.label.includes('Input #' + earlier))
+  desk.dispatch('disclose', { id, token: current.token, approve: true })
+  await live.evaluate()
+  assert.deepEqual(
+    turns
+      .at(-1)
+      .state.history.flat()
+      .map((r) => r.answer),
+    [old.excerpt, current.excerpt]
+  )
 })
 
 test('PA input search returns IDs and checked flight times, never raw mail or guessed inputs', async (t) => {
@@ -2630,11 +2711,6 @@ test('watched HMAC edits use the current nested file and the ordinary approval p
   assert.equal(review.before, 'Tea and cake')
   assert.equal(review.input, op.event)
   assert.equal(op.before, undefined)
-  writeFileSync(file, 'Different contents')
-  const [stale] = desk.snapshot().pending
-  assert.equal(stale.stale, true)
-  assert.equal(stale.before, undefined)
-  writeFileSync(file, 'Tea and cake')
   assert.equal(readFileSync(file, 'utf8'), 'Tea and cake')
   assert.equal(await live.decision(op.token, true), 'executed')
   assert.equal(readFileSync(file, 'utf8'), 'Coffee and cake')
@@ -2645,7 +2721,9 @@ test('watched HMAC edits use the current nested file and the ordinary approval p
   desk.dispatch('settings', { key: 'watcherDelay', value: 0, base: desk.snapshot().config })
   writeFileSync(file, 'Milk and cake')
   await live.sync(id)
-  const inputs = live.b.all("SELECT raw FROM quarantine JOIN events ON event=id WHERE topic='file.changed' ORDER BY id")
+  const inputs = live.b.all(
+    "SELECT raw FROM quarantine JOIN events ON event=id WHERE topic='file.changed' ORDER BY id"
+  )
   assert.equal(inputs.length, 2)
   assert.match(JSON.parse(inputs[1].raw).diff, /-Coffee and cake/)
 })
@@ -2911,17 +2989,13 @@ test('proposal limit controls distinct calls without requiring memory or a parti
   for (const limit of [1, 2, 3, 10]) {
     let observed
     const { live, desk } = agentSetup(t, {
-      // The single regular model also reviews proposed tasks.
-      complete: async () => 'review',
       proposerTurn: async (c, k, system, state) => {
         observed = state.proposalLimit
         if (state.takenActions?.length) return finish()
-        return ['Review invoice request', 'Review invoice confirmation', 'Review invoice cancellation'].map(
-          (title) => ({
-            name: 'create_task',
-            args: { title, project: '@memory', reason: 'Separate work' }
-          })
-        )
+        return ['Check the bill', 'Find the receipt', 'Reconcile the ledger'].map((title) => ({
+          name: 'create_task',
+          args: { title, project: '@memory', reason: 'Separate work' }
+        }))
       }
     })
     const set = (value) =>
@@ -3284,10 +3358,14 @@ test('notify.draw and notify.user recheck separate modes and never promote ordin
   )
   assert.deepEqual(phoneUpdates(desk.app).inbox, [])
   assert.equal(desk.app.bus.trace(unread.id).steps.filter((s) => s.inboxDismissed).length, 1)
+  const reads = desk.app.bus.trace(unread.id).steps.filter((s) => s.inboxRead)
+  assert.equal(reads.length, 1)
+  assert.equal(reads[0].inboxDismissed, true)
   const { history } = await act('history', unread.id)
   assert.equal(history.control, undefined)
   assert.equal(history.canDismissMessage, undefined)
   await act('dismissMessage', message.id)
+  assert.equal(desk.app.bus.trace(message.id).steps.filter((s) => s.inboxRead).length, 1)
   const reopened = new Desktop(desk.app.files.root)
   try {
     assert.deepEqual(reopened.snapshot().messages, [])
@@ -4461,7 +4539,10 @@ test('only the corrected watched edit reaches approval after an extra trailing h
   await live.sync(connection)
   await live.evaluate()
   const requests = desk.app.pending()
-  assert.deepEqual(requests.map((op) => op.call.before), ['fish'])
+  assert.deepEqual(
+    requests.map((op) => op.call.before),
+    ['fish']
+  )
   assert.equal(readFileSync(file, 'utf8'), 'fish\n\n\n')
   assert.equal(await live.decision(requests[0].token, true), 'executed')
   assert.equal(readFileSync(file, 'utf8'), 'tea\n\n\n')
@@ -4558,4 +4639,170 @@ test('PA sees the browser correction on its next turn without provider data', as
   await live.chat('Search news')
   await live.chat('What happened to the search?')
   assert.match(turns[1].previousActivity.at(-1).result, /HTTP 429.*Wait before retrying/)
+})
+
+test('ask_user publishes an optional Inbox question and preserves context for a separate owner command', async (t) => {
+  const message = 'Which project should cover this invoice?'
+  const turns = []
+  const { live, desk, id } = agentSetup(t, {
+    proposerTurn: async (c, k, system, state, tools) => {
+      turns.push(state)
+      assert.ok(tools.some((tool) => tool.function.name === 'ask_user'))
+      if (state.ownerCommand) return finish()
+      return { name: 'ask_user', args: { title: 'Invoice', message, reason: 'Missing project' } }
+    }
+  })
+  await live.evaluate()
+  assert.equal(turns.length, 1)
+  assert.deepEqual(desk.snapshot().messages, [])
+  const [op] = desk.snapshot().pending
+  assert.equal(op.call.ownerQuestion, true)
+  assert.equal(await live.decision(op.token, true), 'executed')
+  const [item] = desk.snapshot().messages
+  assert.equal(item.sourceId, id)
+  assert.equal(item.ownerQuestion, true)
+  assert.equal(item.message, message)
+  desk.dispatch('dismissMessage', { id: item.id })
+  assert.deepEqual(desk.snapshot().messages, [])
+  assert.equal(turns.length, 1)
+  live.command(id, 'Travel')
+  await live.evaluate()
+  assert.equal(turns.at(-1).ownerCommand, 'Travel')
+  assert.equal(turns.at(-1).previousActivity.at(-1).reply, message)
+})
+
+test('another save cancels only the previous file review before the next countdown ends', async (t) => {
+  const { desk, live, folder, watch, add } = fixture(t)
+  const id = add(watch)
+  await live.sync(id)
+  desk.dispatch('settings', { key: 'watcherDelay', value: 60, base: desk.snapshot().config })
+  const file = join(folder, 'a.md')
+  writeFileSync(file, 'Invoice due tomorrow')
+  writeFileSync(join(folder, 'b.md'), 'Invoice due tomorrow')
+  await live.sync(id)
+  live.b.run('UPDATE source_waits SET deadline=0')
+  await live.sync(id)
+  const [first, other] = desk.app.pending()
+  assert.ok(first && other)
+  writeFileSync(file, 'Invoice due next week instead')
+  await live.sync(id)
+  assert.deepEqual(
+    desk.app.pending().map((op) => op.token),
+    [other.token]
+  )
+  assert.equal(await live.desktopDecision(first.token, true), 'closed')
+  assert.equal(live.b.trace(first.event).event.state, 'cancelled')
+  assert.equal(live.b.one('SELECT count(*) AS n FROM waiting_files').n, 1)
+  live.b.run('UPDATE source_waits SET deadline=0')
+  await live.sync(id)
+  assert.equal(desk.app.pending().length, 2)
+})
+
+test('a late proposer response cannot revive a watched input after another save', async (t) => {
+  const { live, desk, folder, watch, add } = fixture(t, {
+    complete: async () => 'invoice',
+    proposerTurn: async () => {
+      writeFileSync(file, 'Second invoice revision')
+      await live.sync(id)
+      return proposeInvoice
+    }
+  })
+  add({ type: 'model', url: 'https://example.test/v1', model: 'example' })
+  const id = add(watch)
+  const file = join(folder, 'invoice.md')
+  await live.sync(id)
+  writeFileSync(file, 'First invoice')
+  await live.sync(id)
+  const first = live.b.one("SELECT id FROM events WHERE topic='file.changed'")
+  const followUp = live.command(first.id, 'Review this again', true)
+  await live.agents()
+  assert.equal(live.b.trace(followUp).event.state, 'cancelled')
+  assert.equal(live.b.trace(first.id).event.state, 'cancelled')
+  assert.equal(desk.app.pending().length, 0)
+  assert.ok(live.b.one("SELECT id FROM events WHERE topic='file.changed' AND state='agent'"))
+})
+
+test('scheduled briefing resolves its own live calendar query through the reader', async (t) => {
+  const turns = [],
+    reads = []
+  let connection
+  const { desk, live, add } = fixture(t, {
+    deliver: async () => 'PRIVATE_APPOINTMENT',
+    jevBatch: async (c, k, data) => {
+      reads.push(data.untrusted)
+      return { q0: { choice: 'Busy' } }
+    },
+    proposerTurn: async (c, k, system, state, tools) => {
+      turns.push(state)
+      if (turns.length === 1) {
+        assert.ok(tools.some((t) => t.function.name === 'calendar_query'))
+        return {
+          name: 'calendar_query',
+          args: { connection, start: '2027-01-01', end: '2027-01-02', timeZone: 'UTC', reason: 'Check today' }
+        }
+      }
+      if (turns.length === 2)
+        return {
+          name: 'search_inputs',
+          args: { query: state.takenActions.at(-1).outcome.match(/#\d+/)[0], reason: 'Find agenda' }
+        }
+      if (turns.length === 3)
+        return {
+          name: 'systemone',
+          args: {
+            inputId: state.inputSearch[0].matches[0].id,
+            state: 'Agenda',
+            reason: 'Check availability',
+            questions: [{ type: 'choice', prompt: 'Any meetings?', options: ['Busy', 'Free'] }]
+          }
+        }
+      return {
+        name: 'notify_user',
+        args: { title: 'Agenda', message: 'Busy today', reason: 'Morning briefing' }
+      }
+    }
+  })
+  connection = add({
+    type: 'calendar',
+    kind: 'ical',
+    url: 'https://example.test/feed.ics',
+    'calendar.query': 'allow'
+  })
+  add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
+  add({ type: 'model', provider: 'reader-jev', url: 'https://reader.test/v1', model: 'reader' })
+  desk.dispatch('job', {
+    title: 'Check agenda',
+    time: '09:00',
+    date: '2027-01-01',
+    repeat: 'daily',
+    timeZone: 'UTC',
+    enabled: true,
+    target: '@memory',
+    base: desk.snapshot().jobBase
+  })
+  desk.schedule(new Date('2027-01-01T09:00:00Z'))
+  await live.evaluate()
+  assert.equal(desk.snapshot().pending[0].call.tool, 'notify.user')
+  assert.deepEqual(reads, ['PRIVATE_APPOINTMENT'])
+  assert.doesNotMatch(JSON.stringify(turns), /PRIVATE_APPOINTMENT/)
+  assert.equal(live.b.one("SELECT state FROM events WHERE topic='plugin.input'").state, 'done')
+})
+
+test('calendar reads respect Off and fail without exposing provider details or saving an empty agenda', async (t) => {
+  let calls = 0
+  const { live, add } = fixture(t, {
+    deliver: async () => {
+      calls++
+      throw Error('PRIVATE_CALENDAR_ERROR')
+    }
+  })
+  const id = add({ type: 'calendar', url: 'https://example.test/work/', 'calendar.query': 'off' })
+  const call = { tool: 'calendar.query', start: '2027-01-01', end: '2027-01-02', timeZone: 'UTC' }
+  await assert.rejects(live.proposeOutput(id, call), /off/)
+  assert.equal(calls, 0)
+  add({ ...live.find(id), 'calendar.query': 'allow' })
+  assert.equal(await live.proposeOutput(id, call), 'failed')
+  assert.equal(calls, 1)
+  assert.equal(live.b.one("SELECT count(*) AS n FROM events WHERE topic='plugin.input'").n, 0)
+  assert.doesNotMatch(JSON.stringify(live.b.all('SELECT detail FROM trace')), /PRIVATE_CALENDAR_ERROR/)
 })

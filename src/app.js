@@ -21,15 +21,17 @@ import { settings, attached } from './settings.js'
 import { join } from 'node:path'
 import { Bus, pendingApproval } from './bus.js'
 import { defaultFiles } from './defaults.js'
-import { loadPrompts } from './prompts.js'
+import { defaults, loadPrompts } from './prompts.js'
 import { Workspace } from './workspace.js'
 import { metadata, reader, propose, memoryNote } from './mail.js'
 import { interrogate } from './guard.js'
-import { decide, digest, isDisplay, isDreamerFile, mode, readerOptions } from './policy.js'
+import { decide, digest, isDisplay, isDreamerFile, mode, readerOptions, tools } from './policy.js'
 
 // PA and Proposer share workspace permissions. Historical inputs still require review.
 const demote = (policy, meta, actor, tool) =>
-  policy === 'allow' && (meta.historical || (actor === 'pa' && meta.model && !tool.startsWith('workspace.')))
+  policy === 'allow' &&
+  (meta.historical ||
+    (actor === 'pa' && meta.model && tool !== 'projects.create_task' && !tool.startsWith('workspace.')))
     ? 'ask'
     : policy
 
@@ -48,6 +50,18 @@ export class App {
     const policy = JSON.parse(base)
     this.files.prompts = loadPrompts(defaultFiles(root, policy.dreamerPrompt))
     this.bus = new Bus(join(root, 'journal.sqlite'))
+    // Upgrade only byte-identical defaults from the advisory-only reviewer.
+    // A custom reflection prompt always belongs to the owner.
+    const oldReview = this.files.read('reflect.md', '@config')
+    if (
+      [
+        'f3e0291da333eb34d5e22b36b3b78874896f62933017d0ac19241bacf5fa7531',
+        '4dd03db9d4ecf783099d98d28105a612188be9b861538d7851ec2b06af16bf30'
+      ].includes(digest(oldReview))
+    ) {
+      this.save('@config', 'reflect.md', oldReview, defaults.reflect)
+      this.files.prompts.reflect = defaults.reflect
+    }
     if (
       Object.hasOwn(policy, 'dreamerPrompt') &&
       policy.dreamerPrompt === this.files.prompts.defaultPersona
@@ -174,8 +188,10 @@ export class App {
         ? digest(JSON.stringify([c.id, c.host, c.port, c.user, c.mailbox, record.key]))
         : randomUUID())
     const event = b.publish(
-      { mail: 'email.received', calendar: 'calendar.changed', watcher: 'file.changed' }[source] ??
-        'plugin.input',
+      record.change === 'result'
+        ? 'plugin.input'
+        : ({ mail: 'email.received', calendar: 'calendar.changed', watcher: 'file.changed' }[source] ??
+            'plugin.input'),
       source + '/' + origin,
       meta,
       undefined,
@@ -227,7 +243,39 @@ export class App {
     return digest(JSON.stringify(taskJobs(this.files).find((job) => job.id === id) ?? null))
   }
 
+  reflectionInScope(id, model) {
+    if (!this.options().reflections || !this.modelActive(model)) return false
+    const parent = this.bus.one('SELECT topic,metadata FROM events WHERE id=?', id)
+    if (!parent || parent.topic === 'expired') return false
+    const source = JSON.parse(parent.metadata)
+    if (parent.topic === 'chat.received')
+      return (
+        this.options().chat &&
+        !!this.bus.one(
+          'SELECT 1 FROM threads WHERE id=? AND project=? AND archived=0',
+          source.thread,
+          source.project
+        )
+      )
+    if (parent.topic === 'dream.run' || source.worker === 'dream.run') return true
+    const connection = this.files.connections().find((c) => c.id === source.connection)
+    return this.inScope(
+      { ...source, call: { project: connection?.project || this.options().fallback } },
+      'proposer'
+    )
+  }
+
   inScope(plan, actor) {
+    if (actor === 'reflection') {
+      const event = this.bus.one(
+        "SELECT metadata,parent FROM events WHERE id=? AND topic='reflection.edit'",
+        plan.event
+      )
+      if (!event || plan.sandbox === false) return false
+      const meta = JSON.parse(event.metadata)
+      if (plan.call.project !== '@memory' && !meta.files.includes(plan.call.path)) return false
+      return this.reflectionInScope(event.parent, meta.model)
+    }
     if (plan.call.tool === 'schedules.create' && plan.call.repeat === 'file') {
       const binding = bindFile(this, plan.call.inputId, plan.call.target)
       if (
@@ -406,7 +454,7 @@ export class App {
         5
       )
       const ask = (q) => {
-        const allowed = readerOptions(q, hint, this.options())
+        const allowed = readerOptions(q, this.options())
         b.log(event.id, {
           actor: 'proposer',
           outcome: q.prompt || (q.id === 'topic' ? 'Request a topic' : 'Offer review or skip'),
@@ -534,7 +582,9 @@ export class App {
           : this.files.plan(
               call,
               event.id,
-              (call.project === '@memory' && isDreamerFile(call.path)) || config.sandbox
+              actor === 'reflection' ||
+                (call.project === '@memory' && isDreamerFile(call.path)) ||
+                config.sandbox
             )
     if (change && actor === 'proposer' && meta.worker)
       Object.assign(change, {
@@ -546,7 +596,7 @@ export class App {
     return { policy: demote(mode, meta, actor, call.tool), change }
   }
 
-  submit(event, actor, call) {
+  submit(event, actor, call, taskBatch) {
     const b = this.bus
     const meta = JSON.parse(event.metadata)
     const { policy, change } = this.planCall(event, actor, call)
@@ -577,10 +627,21 @@ export class App {
     if (meta.connection) Object.assign(change, { connection: meta.connection, revision: meta.revision })
     const model =
       actor === 'proposer' &&
+      !meta.proposerModel &&
       !call.draft &&
       call.tool === 'projects.create_task' &&
       activeModels(this.files.connections()).review
     if (model) change.model = digest(JSON.stringify(model))
+    // Chain same-project appends before committing a batch. Each write still
+    // verifies its exact predecessor on disk, including during crash recovery.
+    if (taskBatch && call.tool === 'projects.create_task' && policy === 'allow' && !model) {
+      const before = taskBatch.get(call.project)
+      if (before !== undefined) {
+        change.base = digest(before)
+        change.after = tools[call.tool].render(call, before, event.id)
+      }
+      taskBatch.set(call.project, change.after)
+    }
     // The plan records the decision that staged it; approval gating reads it.
     const plan = JSON.stringify({ ...change, policy })
     const token = digest(plan)
@@ -639,7 +700,7 @@ export class App {
 
   flushWrites() {
     const b = this.bus
-    for (const { token } of b.all("SELECT token FROM operations WHERE state IN ('authorised','writing')"))
+    for (const { token } of b.all("SELECT token FROM operations WHERE state IN ('authorised','writing') ORDER BY event"))
       this.execute(token)
   }
 
@@ -669,37 +730,80 @@ export class App {
     if (token && this.execute(token) !== 'executed') throw Error('Edit conflicted with another change')
   }
 
-  refreshProposal(token) {
-    this.bus.expireApprovals()
-    return this.bus.transaction(() => {
-      const row = this.bus.one("SELECT * FROM operations WHERE token=? AND state='pending'", token)
-      if (!row || digest(row.plan) !== token || !['proposer', 'pa', 'dream', 'scheduler'].includes(row.actor))
-        throw Error('Invalid request')
-      const plan = JSON.parse(row.plan)
-      if (!this.inScope(plan, row.actor) || this.planPolicy(this.options(), row.actor, plan) === 'off')
-        throw Error('Request no longer enabled')
-      if (isDisplay(plan.call.tool)) throw Error('Display requests have no file to refresh')
-      if (plan.call.tool === 'memory.maintain')
-        throw Error('Reject this stale memory proposal and run the job again.')
+  latestChat(thread, id) {
+    return (
+      this.bus.one('SELECT id FROM threads WHERE id=? AND archived=0', thread) &&
+      !this.bus.one(
+        "SELECT id FROM events WHERE topic='chat.received' AND json_extract(metadata,'$.thread')=? AND id>?",
+        thread,
+        id
+      )
+    )
+  }
 
-      const rePlanned = { ...plan, ...this.files.plan(plan.call, row.event, plan.sandbox) }
-      const mode = this.planPolicy(this.options(), row.actor, rePlanned)
-      if (mode === 'off') throw Error('Updated proposal exceeds current permissions or file limits')
-      const meta = JSON.parse(this.bus.one('SELECT metadata FROM events WHERE id=?', row.event).metadata)
-      const next = JSON.stringify({ ...rePlanned, policy: demote(mode, meta, row.actor, plan.call.tool) })
-      const id = digest(next)
-      this.bus.run('UPDATE operations SET plan=?,token=?,approved=0 WHERE token=?', next, id, token)
-      this.bus.log(row.event, {
-        state: 'refreshed',
-        token: id,
-        selected: plan.call.tool === 'memory.note' ? { tool: plan.call.tool } : plan.call
-      })
-      return { token: id, actor: row.actor, ...JSON.parse(next) }
-    })
+  fileConflict(op) {
+    const b = this.bus
+    const message =
+      'The file changed. Nothing was applied. Check the current file before retrying if still needed.'
+    b.run("UPDATE operations SET state='conflict',approved=0 WHERE token=?", op.token)
+    b.log(op.event, { actor: 'host', state: 'conflict', token: op.token, executionFeedback: message })
+    // Resume the originating turn, never replay the old plan or its approval.
+    let turn = b.one('SELECT * FROM events WHERE id=?', op.event)
+    if (turn.topic === 'proposal.requested') turn = b.one('SELECT * FROM events WHERE id=?', turn.parent)
+    if (turn.state !== 'done') return 'conflict'
+    const meta = JSON.parse(turn.metadata)
+    if (turn.topic === 'chat.received') {
+      if (
+        op.actor === 'pa' &&
+        meta.round < 3 &&
+        meta.model &&
+        this.options().chat &&
+        this.modelActive(meta.model) &&
+        this.latestChat(meta.thread, turn.id)
+      ) {
+        const next = this.publishChat('', meta.thread, meta.model, meta.round + 1, turn.id)
+        b.run("UPDATE events SET state='agent' WHERE id=?", next)
+      }
+    } else if (
+      ['proposer', 'scheduler', 'dream'].includes(op.actor) &&
+      b.trace(turn.id).steps.some((step) => step.proposerRequest)
+    ) {
+      b.run("UPDATE events SET state='agent' WHERE id=?", turn.id)
+    }
+    return 'conflict'
+  }
+
+  fileChanged(op) {
+    if (op.actor === 'external' || op.actor === 'inspection') return false
+    const plan = JSON.parse(op.plan)
+    if (isDisplay(plan.call.tool) || (plan.sandbox === false && this.options().sandbox)) return false
+    try {
+      return (
+        (plan.removal && !this.files.removalCurrent(plan)) || digest(this.files.readPlan(plan)) !== plan.base
+      )
+    } catch {
+      // An inaccessible target can no longer be verified against the original base.
+      return true
+    }
+  }
+
+  checkApprovals() {
+    const b = this.bus
+    let changed = b.expireApprovals()
+    const check = () => {
+      for (const op of b.all("SELECT * FROM operations WHERE state='pending'")) {
+        if (digest(op.plan) !== op.token) continue
+        if (!this.fileChanged(op)) continue
+        this.fileConflict(op)
+        changed = true
+      }
+      return changed
+    }
+    return b.db.isTransaction ? check() : b.transaction(check)
   }
 
   pending() {
-    this.bus.expireApprovals()
+    this.checkApprovals()
     return this.bus
       .all("SELECT * FROM operations WHERE state='pending' ORDER BY event")
       .map((row) => ({ token: row.token, actor: row.actor, ...JSON.parse(row.plan) }))
@@ -712,6 +816,7 @@ export class App {
       const op = b.one("SELECT * FROM operations WHERE token=? AND state='pending'", token)
       if (!op || op.actor === 'external' || digest(op.plan) !== token || typeof approve !== 'boolean')
         throw Error('invalid approval')
+      if (this.fileChanged(op)) return this.fileConflict(op)
       if (approve && op.actor === 'inspection') {
         b.run("UPDATE operations SET state='inspection_ready', approved=1 WHERE token=?", token)
         b.run("UPDATE events SET state='agent' WHERE id=?", op.event)
@@ -727,7 +832,7 @@ export class App {
   }
 
   declineAll() {
-    this.bus.expireApprovals()
+    this.checkApprovals()
     const b = this.bus
     return b.transaction(() => {
       let declined = 0
@@ -817,6 +922,11 @@ export class App {
           // The executed operation itself is the durable Inbox item or Overview tile.
           // There is no file rename, version or secondary delivery to recover.
           if (display) {
+            // Only published questions enter the source chat and its follow-up context.
+            if (plan.call.ownerQuestion) {
+              const turn = event.topic === 'proposal.requested' ? event.parent : event.id
+              b.log(turn, { actor: 'proposer', tainted: true, reply: plan.call.message })
+            }
             if (plan.call.tool === 'notify.draw' && (plan.call.html || plan.call.script)) {
               try {
                 const views = verifyViews(plan.call)
@@ -837,7 +947,7 @@ export class App {
             (!trustedEdit &&
               JSON.stringify({ ...plan, ...this.files.plan(plan.call, event.id, plan.sandbox) }) !== op.plan)
           )
-            return transition('conflict')
+            return this.fileConflict(op)
           if (op.state === 'authorised') {
             b.run(
               'INSERT INTO versions(event,file,actor,before,after) VALUES(?,?,?,?,?)',

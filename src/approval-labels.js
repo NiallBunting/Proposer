@@ -26,6 +26,10 @@ const actions = {
   grep: 'Search file contents'
 }
 
+export function alertAction(tool) {
+  return tool === 'email.send' ? 'Send email' : actions[tool] || 'Review action'
+}
+
 function originInfo(source, threads, file) {
   const meta = source?.metadata || {}
   const thread = threads.find((t) => t.id === (meta.thread || 'main'))
@@ -68,6 +72,10 @@ export function describeDisclosure(item, { events, threads }) {
           : 'Proposer'
   return {
     ...info,
+    ...(target &&
+      origin?.topic === 'email.received' && {
+        trigger: 'Reviewing email #' + item.origin + ' · Sharing from a different input #' + item.inputId
+      }),
     request: 'Requesting permission to share the ' + kind + target + ' with ' + recipient,
     title:
       (full ? 'Share entire reader input' : 'Share ' + kind) +
@@ -84,15 +92,17 @@ export function describeApproval(op, { events, name, threads }) {
   const destination = op.destination || (op.sandbox === false ? file : name(call.project) + ' / ' + file)
   const workspace = call.tool.startsWith('workspace.')
   const action = actions[call.tool] || call.tool
-  const subject = workspace
-    ? destination
-    : call.query ||
-      call.url ||
-      call.to ||
-      call.name ||
-      (call.title && '“' + call.title + '”') ||
-      call.command ||
-      call.path
+  const subject = op.watched?.readerInput
+    ? 'from Input #' + op.watched.input
+    : workspace
+      ? destination
+      : call.query ||
+        call.url ||
+        call.to ||
+        call.name ||
+        (call.title && '“' + call.title + '”') ||
+        call.command ||
+        call.path
   const request = [action, subject].filter(Boolean).join(' ')
   const target = workspace ? '' : ' · ' + destination
   return {

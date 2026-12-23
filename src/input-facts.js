@@ -12,7 +12,7 @@ function validDate(year, month, day) {
   return day <= new Date(Date.UTC(year, month, 0)).getUTCDate()
 }
 
-function wallIn(zone, ms) {
+export function wallIn(zone, ms) {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: zone,
     hourCycle: 'h23',
@@ -33,7 +33,7 @@ function offsetIn(zone, ms) {
 
 // Resolve a TZID-qualified wall clock to a UTC instant. Returns undefined for
 // an unknown zone or a wall clock that does not exist or fails to round-trip.
-function zonedStamp(year, month, day, hour, minute, second, zone) {
+export function zonedStamp(year, month, day, hour, minute, second, zone) {
   if (!/^[A-Za-z][A-Za-z0-9_+./-]{0,63}$/.test(zone)) return undefined
   try {
     const wall = Date.UTC(year, month - 1, day, hour, minute, second)

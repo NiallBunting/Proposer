@@ -32,6 +32,7 @@ try {
       <d:response><d:href>/test/a.ics</d:href><d:propstat><d:prop><d:getetag>"${etag}"</d:getetag>
       <c:calendar-data>BEGIN:VCALENDAR
 BEGIN:VEVENT
+DTSTART:20270102T120000Z
 SUMMARY:Private appointment
 END:VEVENT
 END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`)
@@ -100,7 +101,7 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
         res
           .writeHead(200, { 'content-type': 'text/calendar; charset=utf-8' })
           .end(
-            `BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:team\r\nSUMMARY:Team sync ${feedRev}\r\nDESCRIPTION:first\r\n  line two\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:fixed\r\nSUMMARY:Fixed meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n`
+            `BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:team\r\nDTSTART;TZID=Europe/London:20261226T090000\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:Team sync ${feedRev}\r\nDESCRIPTION:first\r\n  line two\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:fixed\r\nDTSTART;VALUE=DATE:20270103\r\nSUMMARY:Fixed meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n`
           )
       } else res.writeHead(404).end()
     })
@@ -129,6 +130,15 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
   assert.ok(put.data.includes('DTSTART:20270102T130000Z\r\n'))
   assert.ok(put.data.includes('SUMMARY:Meeting\\, café\\; こんにちは'))
   const feed = { type: 'calendar', kind: 'ical', url: url + '/feed.ics' }
+  const query = { tool: 'calendar.query', start: '2027-01-02', end: '2027-01-03', timeZone: 'Europe/London' }
+  for (const [connection, title] of [
+    [cal, 'Private appointment'],
+    [feed, 'Team sync']
+  ]) {
+    const agenda = JSON.parse(await deliver(connection, 'test', '', query, 'unused'))
+    assert.equal(agenda.events.length, 1)
+    assert.ok(agenda.events[0].title.startsWith(title))
+  }
   const baseline = await calendar(feed, '')
   assert.equal(baseline.records.length, 0)
   assert.equal((await calendar(feed, '', baseline.cursor)).records.length, 0)

@@ -1,3 +1,4 @@
+import { queueReflection, reflectDue } from './reflection.js'
 import { OperationExecutor } from './execution.js'
 import { agentActions } from './agent-actions.js'
 import { SourceMonitor } from './source-monitor.js'
@@ -248,7 +249,8 @@ export class Live {
     this.running = true
     try {
       const changed = await this.sources.pollDue()
-      return (await this.evaluate()) || changed
+      const evaluated = await this.evaluate()
+      return (await reflectDue(this)) || evaluated || changed
     } finally {
       this.running = false
     }
@@ -403,7 +405,11 @@ export class Live {
         const grants = this.app.extraFiles()
         const { options, refresh } = turnPolicy(this.app)
         const source = this.find(meta.connection)
+        const cancelled = () =>
+          this.b.one("SELECT 1 FROM events WHERE id=? AND state='cancelled'", event.id)
+        if (cancelled()) continue
         const eligible = () =>
+          !cancelled() &&
           (!command || this.app.modelActive(meta.proposerModel)) &&
           refresh() &&
           signature(activeModels(this.list())) === signature(models) &&
@@ -501,6 +507,11 @@ export class Live {
               originalId: worker ? undefined : input.id,
               worker,
               system: workerSystem || undefined,
+              templates: dreaming
+                ? ['dreamer/dreamer_agent', 'dreamer/rules', 'worker_rules', 'dreamer/' + meta.name]
+                : worker
+                  ? [command ? 'schedule_follow_up' : 'schedule_agent', 'worker_rules']
+                  : undefined,
               actions: {
                 displayProject:
                   meta.job?.target || (dreaming ? '@memory' : source?.project || options.fallback),
@@ -581,10 +592,13 @@ export class Live {
               description: dreaming ? jobs[meta.name] : (meta.job?.title ?? meta.description),
               projects
             })
+            if (cancelled()) continue
+            if (!worker || dreaming) queueReflection(this, event.id, models.chat)
             // Actions are submitted as they are recorded. Only the eligibility report remains.
             if (!eligible()) this.b.log(event.id, { outcome: 'Review stopped because permissions changed' })
           } else this.b.log(event.id, { outcome: 'Agent review disabled or scope changed' })
         } catch (error) {
+          if (cancelled()) continue
           recordFailure(this.b, event.id, error, attemptedCall)
         }
         // A run may record several operations. Keep deterministic maintenance for reply-only turns.
@@ -670,7 +684,7 @@ export class Live {
     this.evaluating = true
     let changed = false
     try {
-      const expired = this.b.expireApprovals()
+      const expired = this.app.checkApprovals()
       changed = (await this.agents()) || expired
       for (const op of this.b.all(
         "SELECT * FROM operations WHERE state='evaluating' ORDER BY event LIMIT 10"
@@ -752,6 +766,10 @@ export class Live {
           }
         }
         this.b.transaction(() => {
+          if (!this.b.one("SELECT 1 FROM operations WHERE token=? AND state='evaluating'", op.token)) {
+            state = 'superseded'
+            return
+          }
           // A review can turn an evaluating task into an approval requirement
           // after a permission change. One decision per input: never queue a
           // second approval behind an outstanding one. Exclude this operation.
@@ -945,6 +963,7 @@ export class Live {
         this.b.log(id, { actor: 'pa', outcome: 'Settings changed. Retrying with current permissions.' })
         await assistantTurn(this, event)
       }
+      queueReflection(this, id, model, JSON.parse(event.metadata).thread)
     } catch (error) {
       this.b.log(id, {
         actor: 'pa',
@@ -964,14 +983,7 @@ export class Live {
   }
 
   latestChat(thread, id) {
-    return (
-      this.b.one('SELECT id FROM threads WHERE id=? AND archived=0', thread) &&
-      !this.b.one(
-        "SELECT id FROM events WHERE topic='chat.received' AND json_extract(metadata,'$.thread')=? AND id>?",
-        thread,
-        id
-      )
-    )
+    return this.app.latestChat(thread, id)
   }
 
   async continueChat(eventId) {

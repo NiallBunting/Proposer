@@ -17,7 +17,7 @@ export class OperationExecutor {
     // Interrupted reads can fail safely. A write may already have reached its destination.
     this.b.db
       .exec(`UPDATE operations SET state=CASE WHEN actor='external' AND json_extract(plan,'$.call.tool')
-        IN ('browser.read','browser.duckduckgo','browser.brave','browser.keenable') THEN 'failed'
+        IN ('calendar.query','browser.read','browser.duckduckgo','browser.brave','browser.keenable') THEN 'failed'
         ELSE 'uncertain' END WHERE state='dispatching';`)
   }
 
@@ -68,6 +68,7 @@ export class OperationExecutor {
   // Both privileged roles stage through here: single and batched calls share one path.
   stageProposals(event, proposals, actor = 'proposer', replacement) {
     const writes = []
+    const taskBatch = new Map()
     const staged = []
     const stale = () => {
       throw Object.assign(Error('Proposal changed'), { approvalPending: true })
@@ -85,7 +86,7 @@ export class OperationExecutor {
           stale()
       }
       let index = 0
-      for (const { call, connection, step } of proposals) {
+      for (const { call, connection, step, readerBinding } of proposals) {
         const target =
           index === 0 && !this.b.one('SELECT 1 FROM operations WHERE event=?', event.id)
             ? event
@@ -96,9 +97,12 @@ export class OperationExecutor {
                 event
               )
         if (call.tool === 'memory.note') call.path = call.path.replace(/\.md$/, '-' + target.id + '.md')
-        if (connection) staged.push(this.stageOutput(connection, call, target, actor === 'proposer'))
+        if (connection)
+          staged.push(
+            this.stageOutput(connection, call, target, actor === 'proposer', undefined, readerBinding)
+          )
         else {
-          const token = this.app.submit(target, actor, call)
+          const token = this.app.submit(target, actor, call, taskBatch)
           if (token && call.tool.startsWith('workspace.')) writes.push(token)
           staged.push(null)
         }
@@ -168,18 +172,19 @@ export class OperationExecutor {
     return null
   }
 
-  checkOutput(c, call, chatEvent, proposer) {
+  checkOutput(c, call, chatEvent, proposer, readerBinding) {
     validateOutput(c, call)
     if (c.type === 'browser' && this.browserKey(c, call.tool) === null)
       throw Error(
         'The saved search key is unavailable or invalid. Re-enter it or choose another permitted provider.'
       )
-    if (call.tool === 'files.edit' && (!proposer || !chatEvent))
+    if (call.tool === 'files.edit' && ((!proposer && !readerBinding) || !chatEvent))
       throw Error('Edit requires a watched file review.')
     if (c.type !== 'watcher') return
     if (call.tool === 'files.edit') {
       try {
-        const watched = watchedBinding(this.b, chatEvent, c)
+        const watched = watchedBinding(this.b, chatEvent, c, readerBinding?.readerInput)
+        if (readerBinding && readerBinding.snapshot !== watched.snapshot) throw Error('File changed.')
         prepareWatchedEdit(this.b, chatEvent, c, this.live.home, { watched, call })
         return watched
       } catch (error) {
@@ -197,14 +202,14 @@ export class OperationExecutor {
     if (!available) throw Error('Use a watched folder and a new name that does not already exist.')
   }
 
-  stageOutput(id, call, chatEvent, proposer, fallbackOf) {
+  stageOutput(id, call, chatEvent, proposer, fallbackOf, readerBinding) {
     const c = this.live.find(id)
     if (!c || !outputs[c.type].includes(call.tool) || !c.enabled) throw Error('Output disabled')
     if (this.live.busy.has(id)) throw Error('Connection busy. Try again shortly.')
     // Every privileged role obeys the same per-connection mode.
     const policy = this.outputPolicy(id, call)
     if (policy === 'off') throw Error('Output is off for this connection')
-    const watched = this.checkOutput(c, call, chatEvent, proposer)
+    const watched = this.checkOutput(c, call, chatEvent, proposer, readerBinding)
     const origin = proposer ? JSON.parse(chatEvent.metadata) : null
     const e =
       chatEvent || this.b.publish('output.requested', randomUUID(), { connection: c.name, tool: call.tool })
@@ -236,7 +241,12 @@ export class OperationExecutor {
     })
     const token = digest(plan)
     this.b.run("INSERT INTO operations VALUES(?,?,'external',?,'pending',0)", token, e.id, plan)
-    this.b.log(e.id, { selected: call, gate: 'proposal', policy, destination: location(c) })
+    this.b.log(e.id, {
+      selected: readerBinding ? { tool: call.tool, inputId: watched.input } : call,
+      gate: 'proposal',
+      policy,
+      destination: location(c)
+    })
     return { token, policy }
   }
   // Owner-only recovery. A renderer can name an operation, never supply a URL or page text.
@@ -384,6 +394,11 @@ export class OperationExecutor {
       const result = await this.live.api.deliver(c, secret, this.live.home, plan.call, plan.uid)
       return finish('executed', result)
     } catch (error) {
+      if (plan.call.tool === 'calendar.query')
+        return finish('failed', undefined, {
+          executionFeedback:
+            'Calendar query failed. Check the connection or try a shorter range. Availability is unknown.'
+        })
       const reason = cleanError(error)
       if (c.type === 'browser') {
         const search = searchTools.includes(plan.call.tool)

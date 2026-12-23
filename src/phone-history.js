@@ -1,3 +1,4 @@
+import { capturedGaps, diffHighlights } from './diff-highlight.js'
 import { mailParts } from './mail-parts.js'
 import { timeline, promptFor, reviewStatus } from './timeline.js'
 import { toolLabel } from './tool-catalog.js'
@@ -20,7 +21,8 @@ const labels = {
 }
 const status = (state) => labels[state] || readable(state)
 function describeStep(s) {
-  if (s.actor === 'owner' && s.inboxDismissed) return 'Dismissed notification'
+  if (s.actor === 'owner' && s.inboxDismissed)
+    return s.inboxRead ? 'Marked as read and dismissed' : 'Dismissed notification'
   if (s.actor === 'owner' && s.inboxRead) return 'Marked as read'
   if (s.actor === 'owner' && s.tileDismissed) return 'Dismissed widget'
   if (s.state) return status(s.state)
@@ -72,7 +74,14 @@ export function phoneOriginal(bus, id) {
     field('Path', raw.path || raw.body)
     field('Change', raw.change)
     field('Modified', raw.modified)
-    field('File diff', raw.diff ?? raw.diffUnavailable ?? 'No snapshot recorded')
+    const diff = raw.diff ?? raw.diffUnavailable ?? 'No snapshot recorded'
+    if (typeof diff === 'string')
+      original.push({
+        label: 'File diff',
+        text: diff,
+        highlights: diffHighlights(diff),
+        gaps: capturedGaps(diff, raw.change === 'removed' ? undefined : raw.content)
+      })
     field(raw.change === 'removed' ? 'Last file before removal' : 'Full file at capture', raw.content)
   } else {
     field('From', raw.from)
@@ -144,6 +153,24 @@ function historyStep(row) {
       detail: details.join('\n')
     }
   ]
+}
+
+// Only a retained source or worker root can receive an owner follow-up.
+export function sourceThread(bus, id) {
+  for (let depth = 0; depth < 3; depth++) {
+    const row = bus.one('SELECT topic,parent FROM events WHERE id=?', id)
+    if (!row) return
+    if (row.parent == null) {
+      if (
+        ['task.due', 'dream.run'].includes(row.topic) ||
+        (sources.includes(row.topic) && bus.one('SELECT 1 FROM quarantine WHERE event=?', id))
+      )
+        return 'source/' + id
+      return
+    }
+    if (!['proposal.requested', 'proposer.command'].includes(row.topic)) return
+    id = row.parent
+  }
 }
 
 export function phoneHistory(bus, id, originals = false) {

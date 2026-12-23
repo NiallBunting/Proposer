@@ -7,6 +7,7 @@ export const internal = {
   add_memory: 'memory.add',
   add_note: 'projects.add_note',
   complete_task: 'projects.complete_task',
+  ask_user: 'notify.user',
   notify_user: 'notify.user',
   notify_draw: 'notify.draw',
   schedule: 'schedules.create'

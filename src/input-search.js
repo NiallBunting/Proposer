@@ -1,3 +1,4 @@
+import { editableCapture } from './watched-edit.js'
 import { fileIdentity } from './jobs.js'
 import { fileContext } from './file-input.js'
 import { digest } from './policy.js'
@@ -143,7 +144,14 @@ export function inputSearch(app, id, models, project) {
     const result = summary ? { id: inputId, summary } : { id: inputId }
     const file = bus.one(select + " AND e.id=? AND e.topic='file.changed'", id, inputId)
     if (file && inputAllowed(file, app.files.connections(), app.options(), project)) {
-      const { key, change } = JSON.parse(file.raw)
+      const raw = JSON.parse(file.raw)
+      const { key, change } = raw
+      const connection = JSON.parse(file.metadata).connection
+      if (
+        editableCapture(raw) &&
+        app.files.connections().find((c) => c.id === connection)?.['files.edit'] !== 'off'
+      )
+        result.editConnection = connection
       if (key) result.fileHash = fileIdentity(bus, JSON.parse(file.metadata).connection, key)
       if (['added', 'changed', 'removed'].includes(change)) result.change = change
     }

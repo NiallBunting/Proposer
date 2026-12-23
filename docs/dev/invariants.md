@@ -27,7 +27,9 @@ can preview private requests and submit decisions. Resolve the authenticated pee
 from the Iroh connection outside the request body. Bind each decision to one current
 request and recheck expiry, permissions and file versions on the Mac. Sender decisions
 must select a scope offered for that request. Never expose general owner IPC.
-Notifications can open Inbox but cannot submit a decision. Refresh and reconnect
+Notification intents can select a preview and suggest a confirmation button.
+Treat them as untrusted, even on a paired phone. Only a tap inside the fresh
+review can submit a decision. Refresh and reconnect
 must never resend a decision whose result was lost.
 
 ## Information boundary
@@ -67,6 +69,18 @@ automatic execution by every privileged agent that has access to that tool; disp
 then recorded as policy, not as an owner decision. See the
 [isolation tests](../../test/isolation.test.js), which trace randomly generated canaries
 through both sides of the boundary.
+
+## Private watched edits
+
+A `files_edit` transform binds a single current capture or an in-scope search
+match to the original watcher. Only the host builds the patch. The Reader can
+supply one replacement string, with no path, tool or authority. The exact pair
+of strings lives in the local owner approval plan. Keep both out of trace
+arguments, model history, search summaries and error feedback. An unchanged
+draft, a failed preparation or a pending edit is a finite status visible to
+the caller. A signed approval authorizes that specific write only. Recheck the
+snapshot, file and watcher before dispatch. Test all three roles and malformed
+replies with [the private edit suite](../../test/reader-edit.test.js).
 
 ## When expanding a boundary
 
@@ -266,6 +280,14 @@ Material changes must invalidate or require reconsideration of
 that approval.
 
 ## 7. Approval invariant
+
+The approval list and background evaluator check pending workspace writes against
+their original content digest and, for removals, file identity. A mismatch or
+unreadable target closes the operation as a conflict. The journal keeps the old
+plan and a fixed feedback message without file contents. Eligible input reviews
+resume within their existing turn budget. Only the latest active PA turn can
+continue automatically, within the usual continuation limit. A retry goes through
+normal planning and permission checks.
 
 At most one outstanding model-requested human approval may exist
 per input and its entire event tree. Commands, staged proposals and

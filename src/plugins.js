@@ -36,6 +36,14 @@ const calendar = {
     }
   },
   tools: {
+    'calendar.query': {
+      label: 'Query calendar',
+      description:
+        'Read live appointments overlapping start (inclusive) to end (exclusive), YYYY-MM-DD in an IANA timeZone, up to 31 days. Use search_inputs with the returned input number and ask the reader for the agenda. A failed query means availability is unknown.',
+      fields: { start: string(10), end: string(10), timeZone: string(64) },
+      hint: 'start,end (YYYY-MM-DD, exclusive end),timeZone (IANA)',
+      result: 'input'
+    },
     'calendar.create': {
       label: 'Create event',
       description:

@@ -1,3 +1,5 @@
+import { capabilities } from '../src/assistant.js'
+import { actionTools } from '../src/tool-definitions.js'
 import { toolGroup, toolLabel } from '../src/tool-catalog.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -43,7 +45,6 @@ test('input settings affect metadata, visibility and processing', (t) => {
   const signals = send('trace', { id: event.id }).signals
   assert.deepEqual(signals.words, ['flight', 'booking'])
   assert.deepEqual(signals.groups, ['confirmation'])
-  assert.equal(signals.flight, false)
   change('email', false)
   assert.throws(() => send('email', input))
 })
@@ -629,4 +630,24 @@ test('chat uses the Settings group for model calls and local tool names', () => 
   assert.equal(toolGroup('calendar.create'), 'calendar')
   assert.equal(toolGroup('files_create'), 'watcher')
   assert.equal(toolGroup('folders.create'), 'watcher')
+})
+
+test('Proposer, Dreamer and PA share only eligible SMTP destinations', () => {
+  const mail = { type: 'mail', enabled: true, smtp: 'smtp.example.test' }
+  const connections = capabilities({
+    files: {
+      connections: () => [
+        { ...mail, id: 'ask' },
+        { ...mail, id: 'allow', 'email.send': 'allow' },
+        { ...mail, id: 'disabled', enabled: false },
+        { ...mail, id: 'incoming', smtp: '' },
+        { ...mail, id: 'off', 'email.send': 'off' }
+      ]
+    }
+  })
+  for (const actor of ['proposer', 'dream', 'pa']) {
+    const tools = actionTools({ actor, connections, projects: ['@memory'], options: {} })
+    const send = tools.find((t) => t.function.name === 'email_send')
+    assert.deepEqual(send.function.parameters.properties.connection.enum, ['ask', 'allow'])
+  }
 })

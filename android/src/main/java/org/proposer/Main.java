@@ -43,7 +43,7 @@ public class Main extends Activity {
         sendButton.setContentDescription(steerable?"Send after yield. Hold for send options":
             queueTarget>0?"Send after yield":"Send");
         draft.setHint(steerable?"After yield · hold ↑ for options":
-            queueTarget>0?"Message after yield":"Message PA");
+            queueTarget>0?"Message after yield":data.has("source")?"Add context…":"Message PA");
     }
     private final java.util.Map<String,Boolean> folds=new java.util.HashMap<>();
     private void followChat(JSONObject data){
@@ -153,7 +153,7 @@ public class Main extends Activity {
         setContentView(root);
         String thread = getIntent().getStringExtra("thread");
         if (host.isEmpty()) pair();
-        else if (getIntent().getBooleanExtra("inbox",false)) open("Inbox");
+        else if (getIntent().getBooleanExtra("inbox",false)) openInboxWhenIdle(getIntent());
         else if (thread != null) load("Chat", request("read","thread",thread));
         else open(getIntent().getBooleanExtra("tasks",false) ? "To-do" : "Overview");
     }
@@ -162,13 +162,28 @@ public class Main extends Activity {
         super.onNewIntent(intent);
         if (!intent.getBooleanExtra("inbox",false) || host.isEmpty()) return;
         // Keep the current operation single-shot, then fetch the latest Inbox.
-        openInboxWhenIdle();
+        openInboxWhenIdle(intent);
     }
 
-    private void openInboxWhenIdle() {
+    private void openInboxWhenIdle(Intent intent) {
         if (isDestroyed() || isFinishing() || host.isEmpty()) return;
-        if (busy) root.postDelayed(this::openInboxWhenIdle,250);
-        else load("Inbox",request("workspace"));
+        if (busy) {
+            root.postDelayed(() -> openInboxWhenIdle(intent),250);
+            return;
+        }
+        // Main is exported. An intent can select a preview, never submit a decision.
+        String ref = intent.getStringExtra("review");
+        if (host.equals(intent.getStringExtra("mac")) && ref != null && ref.matches("[a-f0-9]{64}")) {
+            shortcutRef = ref;
+            shortcutChoice = intent.getStringExtra("choice");
+            review(ref);
+        } else load("Inbox",request("workspace"));
+    }
+
+    private String shortcutRef, shortcutChoice;
+
+    String shortcutFor(String ref) {
+        return ref.equals(shortcutRef) ? shortcutChoice : "";
     }
 
     int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
@@ -385,7 +400,7 @@ public class Main extends Activity {
         JSONObject query=request(op);
         try { query.put("id",id); }
         catch(JSONException impossible){throw new IllegalStateException(impossible);}
-        load(tab,query);
+        load(tab.equals("Chat") && op.equals("history")?"Inputs":tab,query);
     }
 
     void review(String ref) {
@@ -408,7 +423,7 @@ public class Main extends Activity {
             case "shared": return "Sharing approved";
             case "queued": return "Approved for this call";
             case "rejected": return "Rejected";
-            case "stale": return "File changed. Review a refreshed proposal on your Mac.";
+            case "stale": return "This request is no longer available for approval.";
             case "conflict": return "File changed. Nothing written.";
             case "blocked": return "Blocked by current permissions.";
             case "failed": return "Action failed. Check Inputs.";
@@ -433,10 +448,21 @@ public class Main extends Activity {
         load("Chat",request("read","thread",id));
     }
 
-    void filterInputs(String type) {
+    private JSONObject inputsRequest(JSONObject page) {
+        JSONObject query=request("workspace","topic",page.optString("topic"));
+        try { if(page.has("before")) query.put("before",page.getLong("before")); }
+        catch(JSONException invalid){throw new IllegalStateException(invalid);}
+        return query;
+    }
+
+    void filterInputs(String type,long before) {
         if(busy)return;
         inputFilter=type;
-        open("Inputs");
+        if(workspace==null || !workspace.has("inputPage")){open("Inputs");return;}
+        JSONObject query=request("workspace","topic",type);
+        try { if(before>0) query.put("before",before); }
+        catch(JSONException invalid){throw new IllegalStateException(invalid);}
+        load("Inputs",query);
     }
 
     private void refresh() {
@@ -449,6 +475,7 @@ public class Main extends Activity {
         generation++;
         busy=true;
         String op=query.optString("op");
+        if (!op.equals("preview") || !query.optString("ref").equals(shortcutRef)) shortcutRef=null;
         boolean sending=op.equals("send");
         boolean waiting=op.equals("queue") || op.equals("steer");
         boolean deciding=op.equals("decide");
@@ -508,7 +535,7 @@ public class Main extends Activity {
                         history.push(data);
                     }else history.clear();
                     // Never replay an action on refresh or resume.
-                    current=data.has("tasks")?request("workspace"):
+                    current=data.has("tasks")?(op.equals("workspace")?query:request("workspace")):
                         data.has("thread")?request("read","thread",data.getString("thread")):query;
                     tab=destination;
                     rendered=result;
@@ -554,9 +581,11 @@ public class Main extends Activity {
         generation++;
         history.pop();
         JSONObject previous=history.isEmpty()?workspace:history.peek();
+        if(previous==null){load(tab,request("workspace"));return;}
         current=request(history.isEmpty()?"workspace":"history");
         try{
             if(!history.isEmpty())current.put("id",previous.getJSONObject("history").getLong("id"));
+            else if(tab.equals("Inputs") && previous.has("inputPage"))current=inputsRequest(previous.getJSONObject("inputPage"));
             rendered=previous.toString();
             display(previous);
             if(history.isEmpty())restoreScroll(workspaceY);
@@ -569,7 +598,7 @@ public class Main extends Activity {
     }
 
     private void submitChat(String thread,String op){
-        if(chatRunning && queueTarget==0){
+        if(chatRunning && queueTarget==0 && !thread.startsWith("source/")){
             Toast.makeText(this,"Wait for the current reply",Toast.LENGTH_SHORT).show();
             return;
         }
@@ -635,6 +664,7 @@ public class Main extends Activity {
         draft=null;
         sendButton=null;
         String heading=data.optString("title",tab);
+        if(data.has("history"))heading="Input #"+data.getJSONObject("history").getLong("id");
         if(data.has("project"))heading=projectName(data.getString("project"));
         page(heading);
         renderList(data);
@@ -696,6 +726,7 @@ public class Main extends Activity {
             open("Overview");
         }else if(current!=null && current.has("ref"))open("Inbox");
         else if(current!=null && current.has("file"))files(current.optString("project"));
+        else if(current!=null && current.optString("thread").startsWith("source/"))inspect(Long.parseLong(current.optString("thread").substring(7)));
         else if(current!=null && current.has("thread"))open("Chat");
         else if(current!=null && tab.equals("Projects") && current.has("project"))open("Projects");
         else if(!tab.equals("Overview") && current!=null)open("Overview");
@@ -715,7 +746,11 @@ public class Main extends Activity {
     private void renderList(JSONObject data) throws JSONException {
         if(data.has("messages")){
             JSONArray messages=data.getJSONArray("messages");
-            if(messages.length()==0)label(list,"Ask your PA a question or try “tasks”.",16,false);
+            if(data.has("source")){
+                long source=data.getLong("source");
+                button(list,"View input #"+source,()->inspect(source));
+                if(messages.length()==0)label(list,"Add context or ask about this input.",16,false);
+            }else if(messages.length()==0)label(list,"Ask your PA a question or try “tasks”.",16,false);
             for(int i=0;i<messages.length();i++){
                 JSONObject m=messages.getJSONObject(i);
                 String role=m.getString("role");

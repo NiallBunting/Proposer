@@ -15,6 +15,7 @@ export class Bus {
         id INTEGER PRIMARY KEY, topic TEXT, origin TEXT UNIQUE, metadata TEXT,
         trust TEXT, parent INTEGER REFERENCES events(id), hops INTEGER,
         created TEXT DEFAULT CURRENT_TIMESTAMP, state TEXT, attempts INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS reflections(event INTEGER PRIMARY KEY, model TEXT, due INTEGER, thread TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS quarantine(event INTEGER PRIMARY KEY, raw TEXT, rejected TEXT);
       CREATE TABLE IF NOT EXISTS contacts(value TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS contact_requests(event INTEGER PRIMARY KEY,address TEXT UNIQUE,domain TEXT,expires INTEGER DEFAULT (unixepoch()+86400));
@@ -25,6 +26,7 @@ export class Bus {
       CREATE TABLE IF NOT EXISTS review_failures(event INTEGER, at TEXT DEFAULT CURRENT_TIMESTAMP, detail TEXT);
       CREATE INDEX IF NOT EXISTS review_failure_event ON review_failures(event);
       CREATE TABLE IF NOT EXISTS trace(event INTEGER, at TEXT DEFAULT CURRENT_TIMESTAMP, detail TEXT);
+      CREATE INDEX IF NOT EXISTS reflection_reports ON trace(event) WHERE json_extract(detail,'$.actor')='reflection';
       CREATE INDEX IF NOT EXISTS trace_event ON trace(event);
       CREATE INDEX IF NOT EXISTS events_parent ON events(parent);
       CREATE INDEX IF NOT EXISTS events_state ON events(state);

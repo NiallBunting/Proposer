@@ -34,7 +34,7 @@ node src/cli.js receive examples/flight.json
 node src/cli.js tasks
 ```
 
-Expect one **Confirm the flight booking if possible** task after both deliveries. Check the
+Expect one **Review flight request** task after both deliveries. Check the
 input marker, history and completion event against [the input flow](input-flow.md).
 To check rejection, repeat in a fresh temporary home and use `reject TOKEN` instead.
 The task list should stay empty.
@@ -73,3 +73,19 @@ Desktop settings use shared [controls](../../desktop/settings/controls.jsx).
 When changing [device settings](../../desktop/settings/devices.jsx), check that
 approval access and original input access retain separate confirmations and can
 be disabled independently.
+
+## Android Inbox alerts
+
+Pair a test phone to a temporary sample workspace and
+[enable approvals](../references/android.md#approve-from-android). Allow the first
+watch to establish its baseline before creating two independent synthetic requests.
+
+1. Expand the notification group. Check both event numbers against Inbox and
+   verify that private titles, file paths and held answers are absent.
+2. Tap **Deny** on the second card. Verify that the second request opens and
+   both remain pending until you confirm. Confirm and check that the first remains.
+3. Tap **Approve** on the first card. Resolve it on the Mac before confirming
+   on Android. Verify that no duplicate operation occurs and the card clears.
+4. Disable approvals for the phone and create another request. Verify that the
+   alert opens Inbox without decision buttons. Swiping it away must leave the
+   request pending and reconnecting must not restore the dismissed alert.

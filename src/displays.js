@@ -79,6 +79,16 @@ export function acknowledgeDisplay(bus, id, command) {
     id
   )
   if (!op || JSON.parse(op.plan).call.tool !== tool) throw Error('Output unavailable')
-  if (!bus.trace(id).steps.some((s) => s.actor === 'owner' && s[key]))
-    bus.log(id, { actor: 'owner', [key]: true, outcome })
+  const owner = bus.trace(id).steps.filter((s) => s.actor === 'owner')
+  if (owner.some((s) => s[key])) return
+  if (command === 'dismissMessage' && !owner.some((s) => s.inboxRead)) {
+    bus.log(id, {
+      actor: 'owner',
+      inboxRead: true,
+      inboxDismissed: true,
+      outcome: 'Marked as read and dismissed'
+    })
+    return
+  }
+  bus.log(id, { actor: 'owner', [key]: true, outcome })
 }

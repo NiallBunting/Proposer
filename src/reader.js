@@ -22,7 +22,6 @@ function mask(body) {
   signals.forEach((group, i) => {
     if (group.some((w) => words.has(w))) m |= 1 << (24 + i)
   })
-  if (/\bplease confirm (?:your |the )?flight\b/i.test(body)) m |= 1 << 28
   if (memoryWords.some((w) => words.has(w))) m |= 1 << 23
   return m
 }
@@ -32,8 +31,7 @@ export function describe(body) {
   const m = mask(body)
   return {
     words: vocabulary.slice(0, -1).filter((word, i) => m & (1 << i)),
-    groups: signalLabels.filter((label, i) => m & (1 << (24 + i))),
-    flight: Boolean(m & (1 << 28))
+    groups: signalLabels.filter((label, i) => m & (1 << (24 + i)))
   }
 }
 
@@ -56,8 +54,7 @@ export function reader(body) {
         'request',
         'confirmation',
         'cancellation',
-        'Unknown',
-        'confirm booking'
+        'Unknown'
       ][code],
       code ? 'review' : 'skip'
     ][index]

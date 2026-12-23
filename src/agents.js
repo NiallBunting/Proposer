@@ -12,31 +12,15 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { senderAlias, visibleSender } from './contacts.js'
 import { memoryNote } from './mail.js'
-import { validate, vocabulary } from './guard.js'
+import { validate } from './guard.js'
 import { searchLimit, searchRequestValid } from './input-search.js'
-import { digest, flightConfirmationTask } from './policy.js'
+import { digest } from './policy.js'
 import { pendingApproval, approvalRows, revisionTarget } from './bus.js'
 import { inspections, actionTools, inputIntro, defaults, readerTools, proposerTools } from './prompts.js'
 
 export const textLimit = 8000
 // Workspace inspections and retained searches have their own per-run ceilings.
 const inspectionLimit = 8
-const generic = new Set([
-  'file',
-  'document',
-  'message',
-  'update',
-  'change',
-  'note',
-  'text',
-  'unknown',
-  'other',
-  'data',
-  'content',
-  'inbox'
-])
-const vagueTitle =
-  /^review (?:the )?(?:file|document|message|note|input)(?: (?:update|change|request|confirmation|cancellation))?[.!]?$/i
 // Model-facing summaries of executed external outputs, mirroring the journal state.
 const delivery = ({ result: state, resultInput }) =>
   resultInput
@@ -350,6 +334,7 @@ export async function runAgents({
   originalId,
   prompts = defaults,
   system = prompts.triageSystem,
+  templates = ['proposer_agent', 'shared_rules'],
   worker = false,
   eligible
 }) {
@@ -399,11 +384,6 @@ export async function runAgents({
       }
     }
   }
-  const titles =
-    !worker && vocabulary.includes(hint) && !generic.has(hint)
-      ? ['confirmation', 'cancellation', 'request', 'update'].map((k) => 'Review ' + hint + ' ' + k)
-      : []
-  if (hint === 'flight') titles.push(flightConfirmationTask)
   const steps = bus.trace(id).steps
   const steering = steps.filter((s) => s.actor === 'owner' && s.steer).map((s) => s.steer)
   // One journal entry per turn, including batches. Approval resumes reuse the same budget.
@@ -581,7 +561,9 @@ export async function runAgents({
           throw Error('add_memory requires a single line of text and a reason.')
         params.project = '@memory'
       }
-      if (name === 'notify_user' || name === 'notify_draw') {
+      if (name === 'ask_user' || name === 'notify_user' || name === 'notify_draw') {
+        if (Object.hasOwn(params, 'ownerQuestion')) throw Error('The host sets the notification type.')
+        if (name === 'ask_user') params.ownerQuestion = true
         if (Object.hasOwn(params, 'project')) throw Error('The host sets the project.')
         params.project = actions.displayProject
       }
@@ -653,13 +635,7 @@ export async function runAgents({
       throw Error('create_task: unavailable project; choose one of the offered projects.')
     if (!bounded(args.title, 200))
       throw Error('create_task: title must be a nonempty single-line string of up to 200 characters.')
-    if (vagueTitle.test(args.title.trim()))
-      throw Error(
-        "create_task: the title is too generic; describe the specific action, e.g. 'Review invoice request'."
-      )
-    const title = args.title.trim()
-    const task = { tool: 'projects.create_task', project: args.project, title }
-    return { ...task, ...(titles.includes(title) && !meta.ownerCommand ? {} : { draft: true }) }
+    return { tool: 'projects.create_task', project: args.project, title: args.title.trim() }
   }
   function checkedNote(args) {
     if (!only(args, 'reason', 'body')) throw Error('capture_observation takes only body and a reason.')
@@ -688,7 +664,7 @@ export async function runAgents({
     const reject = (guidance) => ({ guidance })
     if (calls.some(({ name }) => terminalOnly.has(name)))
       return reject(
-        'reply and no_action_needed end the response by themselves; never combine them with other calls.'
+        'reply, ask_user and no_action_needed end the response by themselves; never combine them with other calls.'
       )
     for (let i = 0; i < calls.length; i++)
       for (let j = i + 1; j < calls.length; j++)
@@ -836,6 +812,13 @@ export async function runAgents({
         ownerNotice =
           'This response contains more than one approval-requiring action, or an approval is already pending. At most one approval may be pending per input. Keep a single action or finish.'
       else {
+        // A scheduled agenda read supplies context for the briefing in this run.
+        if (
+          worker &&
+          staged.every((e) => e.proposal.call.tool === 'calendar.query') &&
+          submitted.every((e) => e?.policy === 'allow')
+        )
+          acted = false
         takenEffects.push(...staged.map((entry) => entry.effect))
         staged.forEach(({ proposal }, i) => {
           const { call, connection } = proposal
@@ -899,7 +882,7 @@ export async function runAgents({
   const REPEATED_ACTION =
     'Do not repeat an action already recorded or proposed this run; choose different work or finish.'
   // Terminal calls end the response by themselves and are never batched.
-  const terminalOnly = new Set(['reply', 'no_action_needed'])
+  const terminalOnly = new Set(['reply', 'ask_user', 'no_action_needed'])
   const inspect = Object.keys(inspections)
   while (eligible()) {
     if (requestIndex >= turnBudget) {
@@ -950,18 +933,29 @@ export async function runAgents({
       ...(readerValidationError && { readerValidationError }),
       workspaceResults,
       markdown,
-      input: worker ? description : inputIntro(source, time, hint, sender, fileId, note),
+      ...(!worker && { currentInputId: originalId }),
+      input: worker
+        ? description
+        : inputIntro(source, time, hint, sender, fileId, note) + ' Current Input #' + originalId + '.',
       source,
       description,
       projects,
       hint,
       ...(fileId && { file: fileId }),
-      titles,
       calls,
       fields: Object.keys(fields),
       history,
       inputSearch: search.results
     }
+    // Only checked search matches can extend the current file's edit scope.
+    const connections = [...(actions.connections ?? [])]
+    for (const { matches } of search.results)
+      for (const { editConnection } of matches)
+        if (
+          editConnection &&
+          !connections.some((c) => c.tool === 'files.edit' && c.connection === editConnection)
+        )
+          connections.push({ tool: 'files.edit', connection: editConnection, mode: 'ask' })
     const available = proposerTools({
       ...state,
       options: actions.options,
@@ -972,7 +966,9 @@ export async function runAgents({
     })
     const canInspect = readCount < inspectionLimit
     available.push(
-      ...actionTools({ projects, ...actions }).filter((t) => canInspect || !inspect.includes(t.function.name))
+      ...actionTools({ projects, ...actions, connections, actor }).filter(
+        (t) => canInspect || !inspect.includes(t.function.name)
+      )
     )
     // Chat always ends with a visible answer or proposal. Cap automatic continuations.
     const tools =
@@ -981,6 +977,19 @@ export async function runAgents({
     const revisable = new Set()
     if (target)
       for (const { function: fn } of tools) {
+        if (fn.name === 'reply' || fn.name === 'no_action_needed') {
+          fn.parameters.properties.withdrawApproval = {
+            type: 'integer',
+            enum: [target.event],
+            description:
+              'Optional. Withdraw pending ' +
+              target.tool +
+              ' #' +
+              target.event +
+              ' without executing it.' +
+              (chatTurn ? ' Only when the owner asks to drop it.' : '')
+          }
+        }
         if (
           terminalOnly.has(fn.name) ||
           inspect.includes(fn.name) ||
@@ -1002,9 +1011,13 @@ export async function runAgents({
         }
       }
     // Apply the same rule to custom prompts and every role that can revise a proposal.
-    let turnSystem = revisable.size ? system + '\n\n' + prompts.revisionInstructions : system
-    if (actions.editTarget && tools.some((t) => t.function.name === 'edit'))
+    let turnSystem = target ? system + '\n\n' + prompts.revisionInstructions : system
+    const sources = [...templates]
+    if (target) sources.push('revision')
+    if (actions.editTarget && tools.some((t) => t.function.name === 'edit')) {
+      sources.push('watched_edit')
       turnSystem += '\n' + prompts.watchedEdit
+    }
     const key = vault.read(chat)
     // Snapshot only model-facing labels. Never journal raw fields, document bodies,
     // search results or workspace tool output as part of the request.
@@ -1020,6 +1033,7 @@ export async function runAgents({
     }
     log({
       proposerRequest: true,
+      promptFiles: sources.map((name) => 'prompts/' + name + '.md'),
       ...(previousInput === state.input ? {} : { inputMessage: state.input, inputContext }),
       ...(chatTurn && { actor: 'pa' }),
       ...(worker && { modelBinding: digest(JSON.stringify(chat)) }),
@@ -1100,6 +1114,12 @@ export async function runAgents({
         correct('Submit a replacement as a single call.')
         continue
       }
+      if (
+        toolCall.some((call) => call?.name === 'files_edit' && Object.hasOwn(call.args ?? {}, 'transform'))
+      ) {
+        correct('Submit a reader transform as a single files_edit call.')
+        continue
+      }
       // Validate the entire response against current policy before any dispatch.
       const plan = batchPlan(toolCall, tools, approvalPending, state)
       if (plan.guidance) {
@@ -1147,33 +1167,52 @@ export async function runAgents({
       search.search(args)
       continue
     }
+    const withdraw = () => {
+      if (!Object.hasOwn(args, 'withdrawApproval')) return
+      bus.expireApprovals()
+      if (
+        !target ||
+        args.withdrawApproval !== target.event ||
+        revisionTarget(bus, id)?.token !== target.token ||
+        !bus.run(
+          "UPDATE operations SET state='superseded' WHERE token=? AND state='pending' AND approved=0",
+          target.token
+        ).changes
+      )
+        throw Error('No matching pending proposal to withdraw.')
+      bus.log(target.event, {
+        state: 'superseded',
+        token: target.token,
+        outcome: 'Withdrawn without execution',
+        reason
+      })
+    }
     if (name === 'reply') {
       if (
-        !only(args, 'reason', 'message') ||
+        !only(args, 'reason', 'message', 'withdrawApproval') ||
         typeof args.message !== 'string' ||
         !args.message.trim() ||
         args.message.length > 4000
       ) {
-        if (
-          !correct(
-            "reply needs a nonempty 'message' of up to 4000 characters; supply only the reason and message arguments."
-          )
-        )
+        if (!correct("reply needs a nonempty 'message' of up to 4000 characters; include a short reason."))
           throw Error('Invalid reply')
         continue
       }
-      log({
-        ...decision,
-        tainted: true,
-        reply: args.message,
-        agent: chat.name,
-        ...(chatTurn && {
-          gate: 'answer',
-          model: chat.name,
-          ms: stats.ms,
-          ttft: stats.ttftMs,
-          in: stats.usage?.prompt_tokens,
-          out: stats.usage?.completion_tokens
+      bus.transaction(() => {
+        withdraw()
+        log({
+          ...decision,
+          tainted: true,
+          reply: args.message,
+          agent: chat.name,
+          ...(chatTurn && {
+            gate: 'answer',
+            model: chat.name,
+            ms: stats.ms,
+            ttft: stats.ttftMs,
+            in: stats.usage?.prompt_tokens,
+            out: stats.usage?.completion_tokens
+          })
         })
       })
       return takenActions.length
@@ -1202,8 +1241,36 @@ export async function runAgents({
       continue
     }
     let proposal
+    // The privileged call contains instructions only. Never put reader text in
+    // the tool transcript, retry guidance, or the list of previous effects.
+    if (name === 'files_edit' && Object.hasOwn(args, 'transform')) {
+      const { connection, transform, inputId = originalId } = args
+      const current =
+        fileId &&
+        inputId === originalId &&
+        actions.connections.some((c) => c.tool === 'files.edit' && c.connection === connection)
+      const matched = search.results.some((r) =>
+        r.matches.some((m) => m.id === inputId && m.editConnection && m.editConnection === connection)
+      )
+      if (
+        !only(args, 'connection', 'transform', 'inputId', 'reason') ||
+        !multiline(transform, 3000) ||
+        (!current && !matched) ||
+        (!replacement && actions.approvalBlocked())
+      ) {
+        correct(
+          'Use transform alone with a current watched file or a search match and its editConnection. Wait for outstanding approvals.'
+        )
+        continue
+      }
+      proposal = {
+        connection,
+        call: { tool: 'files.edit', transform, inputId },
+        step: { ...decision, tool: 'files.edit', outcome: 'Propose reader edit' }
+      }
+    }
     try {
-      proposal = checkedProposal(toolCall)
+      proposal ??= checkedProposal(toolCall)
     } catch (error) {
       // Validator messages are host-authored format guidance; nothing dispatched yet.
       if (!correct(proposalGuidance(name, error?.message))) throw error
@@ -1241,6 +1308,32 @@ export async function runAgents({
         correct('Only an action requiring approval can replace a pending proposal.')
         continue
       }
+      if (call.tool === 'files.edit' && call.transform) {
+        const model = readers.normal
+        let draft
+        try {
+          draft = await actions.prepareReaderEdit(connection, call, model)
+        } catch {
+          correct('No reader edit prepared. File unavailable or invalid draft. Do not repeat this request.')
+          continue
+        }
+        if (!eligible()) return takenActions.length
+        search.check()
+        if (!draft) {
+          log({ actor: 'reader', tainted: true, outcome: 'Reader returned the unchanged file' })
+          ownerNotice = 'Reader returned the unchanged file. No edit was staged. Do not repeat.'
+          takenEffects.push(effect)
+          continue
+        }
+        proposal = { ...proposal, ...draft }
+        log({
+          actor: 'reader',
+          agent: model.name,
+          tainted: true,
+          outcome: 'Prepared private watched edit',
+          inputId: call.inputId
+        })
+      }
       const staged = await actions.submit([proposal], replacement)
       if (replacement && staged === 'held') {
         correct(
@@ -1261,16 +1354,24 @@ export async function runAgents({
         })
         takenEffects.push(effect)
       }
-      if (chatTurn || worker) return takenActions.length
+      if (worker && call.tool === 'calendar.query' && staged?.[0]?.policy === 'allow') continue
+      if (chatTurn || worker || (name === 'ask_user' && !held)) return takenActions.length
       continue
     }
     if (name === 'no_action_needed') {
-      if (!only(args, 'reason')) {
-        if (!correct('Remove extra arguments; no_action_needed accepts only an optional short reason.'))
+      if (!only(args, 'reason', 'withdrawApproval')) {
+        if (
+          !correct(
+            target
+              ? 'Remove extra arguments from no_action_needed.'
+              : 'Remove extra arguments; no_action_needed accepts only an optional short reason.'
+          )
+        )
           throw Error('Unexpected arguments')
         continue
       }
       bus.transaction(() => {
+        withdraw()
         log({
           ...decision,
           decision: name,

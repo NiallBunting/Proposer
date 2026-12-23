@@ -51,3 +51,16 @@ The [connector entry point](../../src/connectors.js) keeps connection and call
 validation together. The [calendar adapter](../../src/connectors/calendar.js),
 [mail transport](../../src/connectors/mail.js) and [watched paths](../../src/connectors/files.js)
 implement provider operations. Callers should use the entry point for dispatch.
+
+### Calendar queries
+
+The [live agenda](../../README.md#live-calendar-briefings) uses the polling transports without
+touching cursors. The host validates the date range and zone before fetching. A time-limited
+[worker](../../src/connectors/agenda.js) expands recurrence rules and selects overlapping events.
+Floating times use the requested zone. More than 50,000 candidate occurrences, 100 matches,
+8,000 result characters or unsupported range overrides fail the read. A partial agenda could
+mislead the owner about availability.
+
+A successful query commits a completed `plugin.input` linked to the caller, never a calendar
+change. An Allow query lets a scheduled worker keep gathering information before its final
+action. Ask still stops for a decision. Inspect the operation and result number in the journal.

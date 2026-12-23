@@ -80,7 +80,7 @@ export const readerTools = {
   safetype: { title: 'SafeTypes', description: 'Extract bounded numbers, dates and times.' }
 }
 
-export function inputTools({ options = {}, inputSearch = [], worker = false, jev }) {
+export function inputTools({ options = {}, inputSearch = [], worker = false, jev, currentInputId }) {
   const tools = []
   const ids = [...new Set(inputSearch.flatMap((r) => r.matches.map((m) => m.id)))]
   if (!worker || ids.length) {
@@ -164,7 +164,9 @@ export function inputTools({ options = {}, inputSearch = [], worker = false, jev
         enum: ids,
         description: worker
           ? 'Required. Select an earlier search match.'
-          : 'Omit for the current input, even if you know its ID. Set only for an earlier search match.'
+          : 'Omit for the current input' +
+            (currentInputId ? ' #' + currentInputId : '') +
+            ' and its hint. Every listed ID selects a separate search result.'
       }
       if (worker) fn.parameters.required.push('inputId')
     }
@@ -181,7 +183,7 @@ export function inputTools({ options = {}, inputSearch = [], worker = false, jev
   )
 }
 
-export function proposerTools({ memory, task, projects, ...reader }) {
+export function proposerTools({ memory, task, projects, taskMode, ...reader }) {
   const tools = inputTools(reader)
   if (memory)
     tools.push(
@@ -193,14 +195,21 @@ export function proposerTools({ memory, task, projects, ...reader }) {
         }
       )
     )
-  if (task)
+  if (task) {
+    const mode = taskMode ?? reader.options?.['projects.create_task']
     tools.push(
       tool(
         'create_task',
-        'Last resort for concrete outstanding work. Name the next action and explain in reason why you cannot advance it now.',
+        'Create a task naming the next action. Explain why it matters.' +
+          (mode === 'allow'
+            ? ' May run immediately.'
+            : mode === 'off'
+              ? ' Disabled.'
+              : ' Requires owner approval.'),
         { project: { type: 'string', enum: projects }, title: string(200) }
       )
     )
+  }
   tools.push(
     tool(
       'no_action_needed',
@@ -231,13 +240,47 @@ export const inspections = {
 
 export const argumentLimit = 16000
 
+export function editTool(project, changes = '') {
+  return tool('edit', 'Replace one unique exact text match.' + changes, {
+    project,
+    path: string(500),
+    after: { type: 'string', maxLength: 65536 },
+    before: string(65536)
+  })
+}
+
+// Proposer still needs approval for these writes even when PA chat has Allow.
+function approvalText(mode, actor, draft = false) {
+  if (mode === 'off') return ' Disabled.'
+  if (draft || mode !== 'allow' || actor === 'proposer') return ' Requires owner approval.'
+  if (actor === 'pa') return ' No owner approval required.'
+  return ' PA chat can proceed without approval. Proposer requires owner approval.'
+}
+
 // The host builds this list from current scope. A schema never grants authority.
-export function actionTools({ projects, options, connections, extras, bash, editTarget }) {
+export function actionTools({
+  projects,
+  options,
+  connections,
+  extras,
+  bash,
+  editTarget,
+  actor,
+  catalogOptions = options
+}) {
   const list = []
   list.push(tool('reply', 'Answer the owner in this event conversation.', { message: string(4000) }))
   const display = { title: string(120), message: string(4000) }
   if (options['notify.user'] !== 'off')
     list.push(tool('notify_user', 'Propose a plain-text message for Inbox only.', display))
+  if (actor !== 'pa' && options['notify.user'] !== 'off')
+    list.push(
+      tool(
+        'ask_user',
+        'Ask one question in Inbox when only the owner can resolve a decision. Put the question in message. Call alone to end this turn. The owner may ignore it or answer in chat.',
+        display
+      )
+    )
   if (options['notify.draw'] !== 'off')
     list.push(
       tool(
@@ -308,10 +351,7 @@ export function actionTools({ projects, options, connections, extras, bash, edit
     }
     const fields = { project, path: string(500), after: { type: 'string', maxLength: 65536 } }
     if (options['workspace.edit'] !== 'off') {
-      const edit = tool('edit', 'Replace one unique exact text match.' + changes, {
-        ...fields,
-        before: string(65536)
-      })
+      const edit = editTool(project, changes)
       if (editTarget) {
         const schema = edit.function.parameters
         schema.properties.hmac = {
@@ -341,20 +381,45 @@ export function actionTools({ projects, options, connections, extras, bash, edit
       )
   }
   if (options['projects.add_task'] !== 'off')
-    list.push(tool('add_task', 'Propose a specific task for owner approval.', { project, title }))
+    list.push(
+      tool(
+        'add_task',
+        'Add a specific task.' + approvalText(catalogOptions['projects.add_task'], actor, true),
+        {
+          project,
+          title
+        }
+      )
+    )
   if (options['memory.add'] !== 'off' && projects.includes('@memory'))
     list.push(
-      tool('add_memory', 'Propose appending one fact to MEMORY.md for approval.', { title: string(1000) })
+      tool(
+        'add_memory',
+        'Append one fact to MEMORY.md.' + approvalText(catalogOptions['memory.add'], actor),
+        { title: string(1000) }
+      )
     )
   if (options['projects.add_note'] !== 'off')
-    list.push(tool('add_note', 'Propose appending a project note.', { project, title }))
+    list.push(
+      tool('add_note', 'Append a project note.' + approvalText(catalogOptions['projects.add_note'], actor), {
+        project,
+        title
+      })
+    )
   if (options['projects.complete_task'] !== 'off')
-    list.push(tool('complete_task', 'Propose completing an exact open task.', { project, title }))
+    list.push(
+      tool(
+        'complete_task',
+        'Complete an exact open task.' + approvalText(catalogOptions['projects.complete_task'], actor),
+        { project, title }
+      )
+    )
   if (options['schedules.create'] !== 'off')
     list.push(
       tool(
         'schedule',
-        'For future edits of one watched file use repeat=file with its numeric inputId (fileInputId for this file or a file match returned by search_inputs), target and title only. Otherwise schedule instructions at required HH:MM. Only when the instructions must run at a future time or repeat; do or record the work now otherwise. Use YYYY-MM-DD for date (start, required for once/monthly/yearly) and optional inclusive endDate. Weekly requires days (Sunday 0). Use an IANA timeZone.',
+        'For future edits of one watched file use repeat=file with its numeric inputId (fileInputId for this file or a file match returned by search_inputs), target and title only. Otherwise schedule instructions at required HH:MM. Only when the instructions must run at a future time or repeat; do or record the work now otherwise. Use YYYY-MM-DD for date (start, required for once/monthly/yearly) and optional inclusive endDate. Weekly requires days (Sunday 0). Use an IANA timeZone.' +
+          approvalText(catalogOptions['schedules.create'], actor),
         {
           target: project,
           title: string(4000),
@@ -379,14 +444,24 @@ export function connectionTools(connections) {
   const list = []
   const outputs = {
     'email.send': {
-      description: 'Send an email through the selected connection.',
+      description:
+        'Send an email to a known address. Allow can send immediately. For a draft only, prepare text without calling this tool.',
       fields: { to: string(320), title, body: string(65536) }
     },
     ...pluginTools,
     'files.edit': {
       description:
-        'Propose an in-place patch to the current watched file. Supply one exact unique excerpt as before and its replacement as after. Requires owner approval.',
-      fields: { before: string(65536), after: string(65536) }
+        'Edit a watched file in place with one owner approval. To delegate privately, call alone with transform and omit before/after. The isolated reader sees your rules and the file. Only the owner sees the proposed diff. For another file use search_inputs by fileHash or file: path, then pass the match id as inputId and editConnection as connection. For the current file you may instead supply exact before and after excerpts.',
+      fields: {
+        before: string(65536),
+        after: string(65536),
+        transform: {
+          ...string(3000),
+          description:
+            'Give self-contained editing rules, including what to preserve. Example: Group items by aisle and keep quantities and checked items unchanged.'
+        },
+        inputId: { type: 'integer' }
+      }
     },
     'files.create': {
       description:
@@ -402,10 +477,15 @@ export function connectionTools(connections) {
     const ids = connections?.filter((c) => c.tool === name).map((c) => c.connection)
     if (!ids || ids.length)
       list.push(
-        tool(name.replace('.', '_'), description, {
-          connection: { type: 'string', ...(ids && { enum: ids }) },
-          ...fields
-        })
+        tool(
+          name.replace('.', '_'),
+          description,
+          {
+            connection: { type: 'string', ...(ids && { enum: ids }) },
+            ...fields
+          },
+          name === 'files.edit' ? ['connection', 'reason'] : undefined
+        )
       )
   }
   return list

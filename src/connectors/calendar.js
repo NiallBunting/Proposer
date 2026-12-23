@@ -1,3 +1,4 @@
+import { Worker } from 'node:worker_threads'
 import { XMLParser, XMLValidator } from 'fast-xml-parser'
 import { calendarFacts, isUpcoming } from '../input-facts.js'
 import { digest } from '../policy.js'
@@ -33,9 +34,13 @@ const davAuth = (c, password) =>
   c.user ? { Authorization: 'Basic ' + Buffer.from(c.user + ':' + password).toString('base64') } : {}
 const asArray = (v) => (v == null ? [] : Array.isArray(v) ? v : [v])
 // iCal feed links are plain GET documents: no account, no writes and events keyed by UID.
-export async function calendarFeed(c, cursor) {
+async function readFeed(c) {
   const text = await http(endpoint(c.url, { collection: false }), { method: 'GET' })
   if (!/^\s*BEGIN:VCALENDAR/i.test(text)) throw Error('Expected an iCal feed')
+  return text
+}
+export async function calendarFeed(c, cursor) {
+  const text = await readFeed(c)
   // Unfold RFC 5545 continuations, then split the document into VEVENT blocks.
   const lines = []
   for (const line of text.split(/\r\n|\n|\r/)) {
@@ -61,8 +66,7 @@ export async function calendarFeed(c, cursor) {
   if (block) throw Error('Unbalanced VEVENT in iCal feed')
   return { ...delta(entries, cursor), upcoming: upcomingRecords(entries) }
 }
-export async function calendar(c, password, cursor) {
-  if (isFeed(c)) return calendarFeed(c, cursor)
+async function readDAV(c, password) {
   const xml = await http(endpoint(c.url), {
     method: 'REPORT',
     headers: { ...davAuth(c, password), 'Content-Type': 'application/xml; charset=utf-8', Depth: '1' },
@@ -72,14 +76,38 @@ export async function calendar(c, password, cursor) {
     throw Error('Invalid calendar XML')
   const result = new XMLParser({ removeNSPrefix: true, parseTagValue: false }).parse(xml)
   if (!Object.hasOwn(result, 'multistatus')) throw Error('Expected a CalDAV collection')
-  const entries = asArray(result.multistatus.response).map((item) => {
+  return asArray(result.multistatus.response).map((item) => {
     const prop = asArray(item.propstat).find((p) => p.status?.includes(' 200 '))?.prop
     if (typeof item.href !== 'string' || typeof prop?.['calendar-data'] !== 'string')
       throw Error('Cannot read calendar item')
     const body = prop['calendar-data']
-    return [item.href, prop.getetag || digest(body), body.slice(0, 65536)]
+    return [item.href, prop.getetag || digest(body), body]
   })
+}
+export async function calendar(c, password, cursor) {
+  if (isFeed(c)) return calendarFeed(c, cursor)
+  const entries = (await readDAV(c, password)).map(([name, tag, body]) => [name, tag, body.slice(0, 65536)])
   return { ...delta(entries, cursor), upcoming: upcomingRecords(entries) }
+}
+
+// Untrusted recurrence rules can take unbounded CPU even for a short window.
+async function query(c, secret, call) {
+  const calendars = isFeed(c) ? [await readFeed(c)] : (await readDAV(c, secret)).map((entry) => entry[2])
+  const worker = new Worker(new URL('./agenda.js', import.meta.url), {
+    workerData: { calendars, call },
+    resourceLimits: { maxOldGenerationSizeMb: 96 }
+  })
+  const timer = setTimeout(() => worker.terminate(), 5000)
+  try {
+    return await new Promise((resolve, reject) => {
+      worker.once('message', resolve)
+      worker.once('error', reject)
+      worker.once('exit', () => reject(Error('Calendar query failed')))
+    })
+  } finally {
+    clearTimeout(timer)
+    await worker.terminate()
+  }
 }
 
 function fold(line) {
@@ -106,6 +134,26 @@ export const calendarAdapter = {
     endpoint(c.url, { collection: kind !== 'ical' })
   },
   validateCall(c, call) {
+    if (call.tool === 'calendar.query') {
+      const { start, end, timeZone } = call
+      if (
+        ![start, end].every(
+          (d) =>
+            /^\d{4}-\d{2}-\d{2}$/.test(d) &&
+            Number.isFinite(Date.parse(d)) &&
+            new Date(d).toISOString().startsWith(d)
+        ) ||
+        end <= start ||
+        Date.parse(end) - Date.parse(start) > 31 * 86400000
+      )
+        throw Error('Choose 1–31 days using YYYY-MM-DD and an exclusive end date.')
+      try {
+        new Intl.DateTimeFormat('en', { timeZone })
+      } catch {
+        throw Error('Choose an IANA time zone such as Europe/London.')
+      }
+      return
+    }
     if (isFeed(c)) throw Error('iCal feed connections are read-only')
     if (
       ![call.start, call.end].every(
@@ -118,6 +166,7 @@ export const calendarAdapter = {
     if (call.start >= call.end) throw Error('Choose an end after the start.')
   },
   async call(c, secret, call, uid) {
+    if (call.tool === 'calendar.query') return query(c, secret, call)
     if (isFeed(c)) throw Error('iCal feed connections are read-only')
     const stamp = (v) =>
       new Date(v)

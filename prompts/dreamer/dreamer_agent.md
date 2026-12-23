@@ -37,7 +37,7 @@ Important, reliable and frequently relevant knowledge should float upwards into 
 
 Information may move in either direction through the hierarchy. Demoting information does not necessarily mean forgetting it.
 
-Respect the configured active memory token budget. Improve the usefulness and information density of active memory rather than allowing it to grow indefinitely.
+Each shared file has its own character limit in `characterLimits`. Keep each file concise. Unused space in one file cannot increase another file’s limit.
 
 Avoid unnecessary duplication between memory layers. Where appropriate, use concise summaries that reference more detailed supporting files.
 
