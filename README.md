@@ -45,7 +45,7 @@ For public web searches, page reads and page-change triggers, see
    calendar.query, calendar.create): Ask waits in Inbox → Approvals, Allow runs the validated call straight away and Off
    removes the tool from the agent. Every privileged agent — Proposer, PA, scheduled runs and
    the Dreamer — obeys the same per-connection mode, so an Allow output can execute without a
-   separate decision. The current-input watcher patch (`files.edit`) has only Ask and Off. One-time triggers such as backfilling history live under the
+   separate decision. The watched-file edit (`files.edit`) has only Ask and Off. One-time triggers such as backfilling history live under the
    connection's Triggers tab. Connection outputs exist
    only as agent tool calls. **Settings → System → Prompts** shows the model-backed prompts
    and tool schemas. The fixed WebAssembly reader has no prompt.
@@ -112,6 +112,24 @@ under `memory/<source folder>/<sender or connection>/<timestamp>.md`.
 
 ## PA conversations
 
+Try asking “Which senders have more than one open task linked to their inputs?”
+The PA, Proposer and Dreamer can use [read-only SQL](docs/dev/input-flow.md#read-only-sql)
+to compare earlier input metadata, reusable summaries, projects and tasks.
+Task rows require workspace tools and Read set to Allow. Expand the call in
+chat or the input timeline to inspect the query. A query grants no permission
+to act or reveal original messages.
+
+For complex work, expand **Progress** in a desktop reply to see the PA's
+objective, completed and remaining steps, decisions, questions and blockers
+when supplied. Correct it by sending a message. The latest notes and recent
+corrections can survive a gap in chat history. Check action results for
+what actually happened. Ask the PA to save a lasting checklist in a project
+file under your normal edit permissions.
+
+You can [pause for approval, a date, an input or a task completion](docs/references/approvals.md#waiting-for-a-decision-or-event).
+The worker sees the current UTC time, elapsed time including waits, remaining
+turns and per-request timeout. The timeout applies to one model call.
+
 ### Set up your PA and review its work
 
 Open **Memory → SOUL.md → Set up with PA** on desktop. Enable a regular model,
@@ -123,7 +141,9 @@ update SOUL.md when relevant.
 Your usual workspace edit and write permissions apply. You can repeat setup anytime.
 
 Open a chat and expand **Self Reflection** directly below the work timer.
-The reviewer compares the result with your current SOUL.md. It can finish
+The reviewer compares the result with your current SOUL.md. The default review
+prefers removing obsolete instructions and simplifying existing guidance. It
+looks for recurring problems before suggesting a new rule. It can finish
 without a tool call or use **edit** once. Expand the call to see the file,
 exact replacement and status. When approval is required, choose **Details** to
 inspect the diff, then approve or reject it. The SOUL.md editor also shows
@@ -144,6 +164,11 @@ changed prompt templates.
   SOUL.md, the worker's instructions, requests, replies, tool names, reasons and
   operation states. PA reviews include up to six turns in the same thread with
   the same model and project. This is independent of Dreamer's access to chats.
+- **Self Reflection** includes counts from up to 20 recent events in scope
+  for that model. These cover invalid calls, repeats, declines, conflicts,
+  exhausted budgets and apparent recoveries. A recovery means a corrected
+  run reached a reply or execution without exhausting its budget. Check the
+  outcome before changing instructions.
 - Review text and edit history stay in the originating event's journal history.
   Edit [reflect.md](prompts/reflect.md) in the [workspace prompts folder](#agent-prompt-files)
   to change how reviews work. This is separate from Dreamer's scheduled reflection job.
@@ -176,8 +201,8 @@ While a model works, you can keep typing in the desktop composer.
 
 - **Steer** (Command+Enter or Ctrl+Enter) adds a correction to the current turn.
   Proposer waits for the in-flight response, discards its proposed calls and sends
-  your corrections together on the next request. This uses the existing turn budget.
-  Steer appears while a model request is in flight and another request is available.
+  your corrections together on the next request. This resets the turn budget.
+  Steer is available even during the last model request.
   It cannot undo a call that has already started.
 - **After yield** (Enter) queues a separate message. Messages run in order when
   the current turn finishes or pauses for a decision. Leaving Chat keeps the queue.
@@ -226,7 +251,7 @@ Scroll up for the originals and repeat any critical detail the PA may be missing
 
 With a regular model enabled for chat,
 the PA uses Proposer’s function calls and workspace permissions. It can inspect files,
-propose one action at a time and answer with `reply`. PA and Proposer share the same [workspace permissions](docs/references/approvals.md#workspace-tools).
+batch independent actions and answer with `reply`. PA and Proposer share the same [workspace permissions](docs/references/approvals.md#workspace-tools).
 Without a model, local commands work:
 
 | Message                                                   | Result                                                    |
@@ -285,22 +310,24 @@ time, owner context and relevant workspace Markdown. Email addresses start hidde
 role usernames such as no-reply@ and support@ stay visible with their domains masked.
 Existing dedicated reader connections take precedence.
 
-Set the [maximum proposals per input](docs/references/approvals.md#proposal-limit)
-in **Settings → Proposer → General**. The assistant chooses the tools for each input.
+Set [Maximum model turns per review](docs/references/approvals.md#model-turns-and-approvals)
+in **Settings → Proposer → General**. Each owner message starts with the configured
+budget (32 by default). Only one approval can be outstanding per chat.
 
 For an order email, the proposer can suggest saving the reference and delivery date
-and draft a reply if the sender needs an answer. Review each separately in Inbox → Approvals.
-Approving an email sends it through the configured SMTP connection. Approving the
-memory note only saves the note. Routine confirmations may need no action.
+and prepare a private reply with [Pipe](docs/references/approvals.md#pipe).
+Look for **Email draft** on the source in **Inputs**. This is an unsent local
+draft. Sending mail is a separate tool with its own connection policy.
 
-Under **Settings → Proposer → Inputs**, switch [reader tools](docs/references/approvals.md#reader-tools) on or off individually. All four start enabled.
+Under **Settings → Proposer → Inputs**, switch [reader tools](docs/references/approvals.md#reader-tools) on or off individually. All five start enabled.
 
 Reader calls share the review’s model turn budget (32 by default). A batch of independent calls takes one turn. Each call requests one text item or up to ten structured answers.
 
-- **Jev** (`systemone`) is preferred when enabled. It receives the original and proposer-supplied context for choices, scores and yes probabilities.
+- **Pipe** (`pipe`) passes one tool’s result into the next call. Private reader text stays isolated.
+- **Jev** (`systemone`) receives the original and proposer-supplied context for choices, scores and yes probabilities.
 - **SafeTypes** (`safetype`) extracts bounded numbers, dates and timestamps.
 - **Ask** (`ask`) requests a sender, summary, exact excerpt or answer to a specific question about the current input or a search match. You approve each answer.
-- **Disclosure** (`disclosure`) requests the entire reader input for your approval. Proposer is instructed to avoid it for all questions and reserve it for an explicit request for the complete original.
+- **Disclosure** (`disclosure`) requests the entire reader input for your approval. For a single detail, use Ask.
 
 Use **Inputs → View Proposer chat** to [send a follow-up command](docs/references/approvals.md#view-proposer-chat).
 Under **Settings → Workspace**, manage [tool permissions and isolation](docs/references/approvals.md#workspace-tools).
@@ -438,10 +465,6 @@ or deleting its schedule. The chat retains the original instructions and project
 current permissions. A changed schedule invalidates earlier proposals. Continuing a chat leaves
 the schedule paused or deleted if it was already inactive.
 
-Start a PA message or agent follow-up with `/finish` to allow twice the configured model turns
-(64 by default). Direct requests like “Please finish the report” and “Keep going until done”
-also get this extension. Tool limits and approval requirements still apply.
-
 Without a model, a schedule proposes a task under the task policy for single-line instructions
 up to 200 characters. Longer instructions need a model.
 
@@ -487,12 +510,13 @@ An existing Dreamer setting seeds this file on upgrade.
 Open **Settings → Prompts → Show prompts in Finder**. Each workspace has a `prompts/`
 folder beside `memory/`. Edit the Markdown there and restart Proposer to load changes.
 Startup creates missing folders and files from the [bundled defaults](prompts/) and preserves
-custom edits. The two original advisory-only reflect.md defaults upgrade automatically with a journal version. To restore one default, move that file out of the folder and restart.
+custom edits. Proposer updates known unchanged versions of the PA, shared, worker
+and reflection templates with a journal version. To restore one default, move that file out of the folder and restart.
 
 - [Proposer](prompts/proposer_agent.md) and [PA](prompts/pa_agent.md) include
   [shared instructions](prompts/shared_rules.md) at `{{shared_rules}}`. Keep this marker once in each.
 - The reader uses separate prompts for [topic hints](prompts/hint_word_agent.md),
-  [structured answers](prompts/reader_agent.md) [plain text](prompts/reader_text.md) and [private edits](prompts/reader_transform.md).
+  [structured answers](prompts/reader_agent.md) [plain text](prompts/reader_text.md), [private results and drafts](prompts/reader_pipe.md) and [private edits](prompts/reader_transform.md).
 - [Dreamer](prompts/dreamer/) has a persona, rules and one file per job, including
   [assimilation](prompts/dreamer/assimilation.md). Keep `{{cap}}` in `condense.md`.
 
@@ -524,7 +548,9 @@ safeStorage in `config/credentials.json` and excluded from version history.
 
 Run `npm test` for the Node suite, `npm run smoke` to drive the real Electron workflow against
 temporary storage, `npm run protocols` to check connectors against loopback servers and
-`npm run reader` after WAT changes. The isolated CLI exercise in
-[docs/dev/testing.md](docs/dev/testing.md) walks one flight fixture from receive to approval.
+`npm run reader` after WAT changes. Use [assistant evaluation](docs/dev/testing.md#assistant-evaluation) to replay
+synthetic requests with `npm run assistant-eval` or compare prompt changes.
+
+The isolated CLI exercise in [docs/dev/testing.md](docs/dev/testing.md) walks one flight fixture from receive to approval.
 Contributor internals live in [docs/dev](docs/dev) and the coverage matrix in
 [docs/SPEC-REVIEW.md](docs/SPEC-REVIEW.md).

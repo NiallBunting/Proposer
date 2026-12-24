@@ -17,6 +17,10 @@ export class Bus {
         created TEXT DEFAULT CURRENT_TIMESTAMP, state TEXT, attempts INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS reflections(event INTEGER PRIMARY KEY, model TEXT, due INTEGER, thread TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS quarantine(event INTEGER PRIMARY KEY, raw TEXT, rejected TEXT);
+      CREATE TABLE IF NOT EXISTS reader_drafts(
+        event INTEGER, input INTEGER, round INTEGER, subject TEXT, body TEXT,
+        PRIMARY KEY(event,round));
+      CREATE INDEX IF NOT EXISTS drafts_input ON reader_drafts(input);
       CREATE TABLE IF NOT EXISTS contacts(value TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS contact_requests(event INTEGER PRIMARY KEY,address TEXT UNIQUE,domain TEXT,expires INTEGER DEFAULT (unixepoch()+86400));
       CREATE TABLE IF NOT EXISTS owner_controls(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
@@ -28,6 +32,8 @@ export class Bus {
       CREATE TABLE IF NOT EXISTS trace(event INTEGER, at TEXT DEFAULT CURRENT_TIMESTAMP, detail TEXT);
       CREATE INDEX IF NOT EXISTS reflection_reports ON trace(event) WHERE json_extract(detail,'$.actor')='reflection';
       CREATE INDEX IF NOT EXISTS trace_event ON trace(event);
+      CREATE INDEX IF NOT EXISTS chat_thread ON events(coalesce(json_extract(metadata,'$.thread'),'main'))
+        WHERE topic='chat.received';
       CREATE INDEX IF NOT EXISTS events_parent ON events(parent);
       CREATE INDEX IF NOT EXISTS events_state ON events(state);
       CREATE TABLE IF NOT EXISTS operations(
@@ -150,6 +156,17 @@ export class Bus {
   }
 }
 
+// Only owner steering resets a running budget. Automatic continuations carry
+// their predecessor's count, even if the older event is later pruned.
+export function usedTurns(steps, meta) {
+  let used = meta.turnsCarried ?? 0
+  for (const step of steps) {
+    if (step.actor === 'owner' && step.steer) used = 0
+    if (step.proposerRequest) used++
+  }
+  return used
+}
+
 // One outstanding human approval per input and its entire event tree. Counts
 // decisions waiting on the owner or reviewer — internal proposals, outputs,
 // inspections and held text answers — on the original root input and every
@@ -173,8 +190,14 @@ export function approvalRows(bus, eventId, exceptToken = null) {
     if (!row || row.parent == null || row.hops === 0) break
     root = row.parent
   }
+  // PA messages are independent roots but share one decision slot per thread.
+  const chat = bus.one("SELECT metadata FROM events WHERE id=? AND topic='chat.received'", root)
+  const scope = chat ? (JSON.parse(chat.metadata).thread ?? 'main') : root
+  const roots = chat
+    ? "topic='chat.received' AND coalesce(json_extract(metadata,'$.thread'),'main')=?"
+    : 'id=?'
   const tree = `WITH RECURSIVE tree(id, hops) AS (
-      SELECT id, hops FROM events WHERE id=?
+      SELECT id, hops FROM events WHERE ${roots}
       UNION ALL
       SELECT e.id, e.hops FROM events e JOIN tree t ON e.parent=t.id
       WHERE e.hops > t.hops AND e.topic != 'memory.requested'
@@ -190,14 +213,14 @@ export function approvalRows(bus, eventId, exceptToken = null) {
            AND NOT coalesce(json_extract(plan,'$.external')=1 AND json_extract(plan,'$.policy')='allow', 0))
          OR (state='evaluating' AND coalesce(json_extract(plan,'$.policy')='ask', 0))
        )`,
-      root,
+      scope,
       exceptToken,
       exceptToken
     ),
     heldAnswers: bus.one(
       `${tree}
        SELECT count(*) AS n FROM interviews WHERE pending!='[]' AND event IN (SELECT id FROM tree)`,
-      root
+      scope
     ).n
   }
 }
@@ -212,16 +235,8 @@ export function pendingApproval(bus, eventId, exceptToken = null) {
 export function revisionTarget(bus, id) {
   const event = bus.one('SELECT topic,metadata FROM events WHERE id=?', id)
   const chat = event.topic === 'chat.received'
-  const rows = chat
-    ? bus.all(
-        `SELECT o.token,o.event,o.actor,o.state,json_extract(plan,'$.call.tool') AS tool
-    FROM operations o JOIN events e ON e.id=o.event
-    WHERE e.topic='chat.received' AND e.id<? AND coalesce(json_extract(e.metadata,'$.thread'),'main')=?
-    AND o.state='pending' AND json_extract(o.plan,'$.policy')='ask' LIMIT 2`,
-        id,
-        JSON.parse(event.metadata).thread ?? 'main'
-      )
-    : approvalRows(bus, id).operations
+  const rows = approvalRows(bus, id).operations
+  if (chat && rows.some((row) => row.event >= id)) return
   if (rows.length !== 1) return
   const [row] = rows
   if (row.state !== 'pending' || ![chat ? 'pa' : 'proposer', 'external'].includes(row.actor)) return

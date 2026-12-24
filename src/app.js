@@ -1,3 +1,4 @@
+import { armWait } from './waits.js'
 import { displayOrigin } from './displays.js'
 import { verifyViews } from './widgets.js'
 import { requestContact } from './contacts.js'
@@ -19,9 +20,9 @@ import {
 } from 'node:fs'
 import { settings, attached } from './settings.js'
 import { join } from 'node:path'
-import { Bus, pendingApproval } from './bus.js'
-import { defaultFiles } from './defaults.js'
-import { defaults, loadPrompts } from './prompts.js'
+import { Bus, usedTurns, pendingApproval } from './bus.js'
+import { bundled, defaultFiles } from './defaults.js'
+import { loadPrompts } from './prompts.js'
 import { Workspace } from './workspace.js'
 import { metadata, reader, propose, memoryNote } from './mail.js'
 import { interrogate } from './guard.js'
@@ -48,20 +49,39 @@ export class App {
     this.migrateDreamerWorkspace()
     const base = this.files.read('policy.json', '@config')
     const policy = JSON.parse(base)
-    this.files.prompts = loadPrompts(defaultFiles(root, policy.dreamerPrompt))
+    const source = defaultFiles(root, policy.dreamerPrompt)
+    this.files.prompts = loadPrompts(source)
     this.bus = new Bus(join(root, 'journal.sqlite'))
-    // Upgrade only byte-identical defaults from the advisory-only reviewer.
-    // A custom reflection prompt always belongs to the owner.
-    const oldReview = this.files.read('reflect.md', '@config')
-    if (
-      [
+    // Only migrate exact shipped templates. Version each change like any other edit.
+    const previous = {
+      reflect: [
+        '7f670d1ee6718013e50dc6a4f8920e85ebc9ac660fd759a6c6ccfb88fbea8ffd',
         'f3e0291da333eb34d5e22b36b3b78874896f62933017d0ac19241bacf5fa7531',
-        '4dd03db9d4ecf783099d98d28105a612188be9b861538d7851ec2b06af16bf30'
-      ].includes(digest(oldReview))
-    ) {
-      this.save('@config', 'reflect.md', oldReview, defaults.reflect)
-      this.files.prompts.reflect = defaults.reflect
+        '4dd03db9d4ecf783099d98d28105a612188be9b861538d7851ec2b06af16bf30',
+        '2c68a670089cf68a8e2fe47209b808a0399b93e5e1c47f9c55f6be65d63c96ca'
+      ],
+      pa_agent: [
+        '50edc331b4d18803bf5dc5a241c8e2f6622c5bce075d150a3aa18cd249033008',
+        '54e0e8dc4f91175c7ca1d08e204f0e602a29bf7f9c31c958bb85fab4aac47a28'
+      ],
+      shared_rules: [
+        '71af7d1f4fefdbee6324895ff82c5e103033eb0937d0021411a5869d8eea56cf',
+        '69f4fcd0c52918f50164d2eed17358b962ef967d2ef0866d4edbfa82c7a180cb'
+      ],
+      worker_rules: [
+        'edf4074894d0249e50d3fe124e3038b5c35c43a43bd52d457a1cfd111e1a3458',
+        '5feb76460e92c15fdbf6c16e562c844cd74341cf9131adedab7b77067db6a4bf'
+      ]
     }
+    let upgraded = false
+    for (const [name, hashes] of Object.entries(previous)) {
+      const before = source(name)
+      if (hashes.includes(digest(before))) {
+        upgraded = true
+        this.save(name === 'reflect' ? '@config' : '@prompts', name + '.md', before, bundled(name))
+      }
+    }
+    if (upgraded) this.files.prompts = loadPrompts(source)
     if (
       Object.hasOwn(policy, 'dreamerPrompt') &&
       policy.dreamerPrompt === this.files.prompts.defaultPersona
@@ -383,7 +403,7 @@ export class App {
   }
 
   // The caller owns the transaction so a queue move can withdraw and publish together.
-  publishChat(text, thread = 'main', model = null, round = 0, previous = null, afterYield = false) {
+  publishChat(text, thread = 'main', model = null, round = 0, previous = null, afterYield = false, wake) {
     if (!this.options().chat || typeof text !== 'string' || (!round && !text.trim()) || text.length > 8000)
       throw Error('Chat disabled or message invalid')
     const row = this.bus.one('SELECT * FROM threads WHERE id=? AND archived=0', thread)
@@ -395,6 +415,12 @@ export class App {
       project: row.project,
       model,
       round,
+      ...(round &&
+        previous && {
+          turnsCarried: this.chatTurns(previous),
+          startedAt: this.bus.trace(previous).steps.find((s) => s.startedAt)?.startedAt
+        }),
+      ...(wake && { wake }),
       previous
     })
     if (!afterYield && !round && !previous) dreamTrigger(this, e, { text })
@@ -596,7 +622,7 @@ export class App {
     return { policy: demote(mode, meta, actor, call.tool), change }
   }
 
-  submit(event, actor, call, taskBatch) {
+  submit(event, actor, call, taskBatch, pipe) {
     const b = this.bus
     const meta = JSON.parse(event.metadata)
     const { policy, change } = this.planCall(event, actor, call)
@@ -643,7 +669,7 @@ export class App {
       taskBatch.set(call.project, change.after)
     }
     // The plan records the decision that staged it; approval gating reads it.
-    const plan = JSON.stringify({ ...change, policy })
+    const plan = JSON.stringify({ ...change, policy, pipe })
     const token = digest(plan)
     const state = model ? 'evaluating' : policy === 'allow' && !meta.historical ? 'authorised' : 'pending'
     // One owner decision per input. An evaluating task with Ask policy becomes one.
@@ -700,7 +726,9 @@ export class App {
 
   flushWrites() {
     const b = this.bus
-    for (const { token } of b.all("SELECT token FROM operations WHERE state IN ('authorised','writing') ORDER BY event"))
+    for (const { token } of b.all(
+      "SELECT token FROM operations WHERE state IN ('authorised','writing') ORDER BY event"
+    ))
       this.execute(token)
   }
 
@@ -730,6 +758,11 @@ export class App {
     if (token && this.execute(token) !== 'executed') throw Error('Edit conflicted with another change')
   }
 
+  chatTurns(id) {
+    const { event, steps } = this.bus.trace(id)
+    return usedTurns(steps, JSON.parse(event.metadata))
+  }
+
   latestChat(thread, id) {
     return (
       this.bus.one('SELECT id FROM threads WHERE id=? AND archived=0', thread) &&
@@ -755,7 +788,7 @@ export class App {
     if (turn.topic === 'chat.received') {
       if (
         op.actor === 'pa' &&
-        meta.round < 3 &&
+        this.chatTurns(turn.id) < this.options().toolBudget &&
         meta.model &&
         this.options().chat &&
         this.modelActive(meta.model) &&
@@ -776,7 +809,8 @@ export class App {
   fileChanged(op) {
     if (op.actor === 'external' || op.actor === 'inspection') return false
     const plan = JSON.parse(op.plan)
-    if (isDisplay(plan.call.tool) || (plan.sandbox === false && this.options().sandbox)) return false
+    if (plan.wait || isDisplay(plan.call.tool) || (plan.sandbox === false && this.options().sandbox))
+      return false
     try {
       return (
         (plan.removal && !this.files.removalCurrent(plan)) || digest(this.files.readPlan(plan)) !== plan.base
@@ -874,6 +908,12 @@ export class App {
           return state
         }
         if (plan.event !== event.id) throw Error('event mismatch')
+        if (plan.wait)
+          return transition(
+            op.actor === 'pa' && op.approved && plan.call.tool === 'wait_for_event'
+              ? armWait(this, event, plan)
+              : 'blocked'
+          )
         const project = plan.call.project
         if (plan.sandbox === false && this.options().sandbox) return transition('blocked')
         const display = isDisplay(plan.call.tool)

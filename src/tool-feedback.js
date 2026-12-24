@@ -1,14 +1,8 @@
-import { inspections } from './prompts.js'
-
 // Only construct this with host-authored guidance. Provider and filesystem
 // exception text may contain credentials, private paths or rejected content.
 export class ToolFeedback extends Error {}
 
-export function unavailableTool(name, state) {
-  if (name === 'search_inputs' && state.searchesLeft === 0)
-    return 'The input search limit is reached. Use existing matches or finish.'
-  if (typeof name === 'string' && Object.hasOwn(inspections, name) && state.inspectionsLeft === 0)
-    return 'The workspace inspection limit is reached. Use existing results or finish.'
+export function unavailableTool() {
   return 'That tool is unavailable. Choose a currently offered function or finish.'
 }
 export const invalidReason =
@@ -76,7 +70,7 @@ export function lastEditFailure(bus, input) {
   )
   if (last?.state === 'failed' && watchedRules.has(last.rule))
     return (
-      'Approved files_edit failed. ' +
+      'Approved watched edit failed. ' +
       watchedRules.get(last.rule) +
       ' Use only verified text. Any corrected proposal needs fresh approval.'
     )

@@ -111,9 +111,7 @@ test('a batch combines a search and a reader question without extra rounds', asy
   assert.equal(turns[0].turnBudget, 32)
   assert.equal(turns[0].turnsUsed, 0)
   assert.equal(turns[0].turnsRemaining, 32)
-  assert.equal(turns[0].inspectionsLeft, 8)
-  assert.equal(turns[0].searchesLeft, 3)
-  assert.equal(turns[0].proposalLimit, 2)
+  for (const key of ['inspectionsLeft', 'searchesLeft', 'proposalLimit']) assert.ok(!(key in turns[0]))
   assert.equal(turns[1].turnsUsed, 1)
   assert.equal(turns[1].inputSearch.length, 1)
   assert.deepEqual(
@@ -237,8 +235,7 @@ test('an allowed output executes beside one approval-requiring proposal', async 
   assert.equal(op.call.tool, 'projects.create_task')
   assert.deepEqual(
     turns[1].takenActions.map((a) => a.outcome),
-    // Internal asks are staged as recorded operations; only the journal holds them.
-    ['Delivered', 'Recorded']
+    ['Delivered', 'Requested owner approval']
   )
   assert.equal(s.live.b.trace(id).event.state, 'done')
 })
@@ -396,7 +393,7 @@ test('identical, unknown and reason-less calls are rejected before dispatch', as
   }
 })
 
-test('the proposal limit counts proposals, not information-gathering calls', async (t) => {
+test('three permitted actions and a reader call share one turn', async (t) => {
   const turns = []
   const s = setup(t, {
     complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[4]'),
@@ -415,10 +412,9 @@ test('the proposal limit counts proposals, not information-gathering calls', asy
   s.set('projects.create_task', 'allow')
   const id = s.receive('ev1', 'Flight confirmed.')
   await s.live.evaluate()
-  // Three proposals exceed the default limit of two; the reader call cannot rescue the batch.
-  assert.match(guidanceOf(turns[1]), /proposal limit/)
-  assert.equal(s.live.app.files.tasks().length, 0)
-  assert.equal(s.stateOf(id), 'no_action_needed')
+  assert.equal(s.live.app.files.tasks().length, 3)
+  assert.equal(turns[1].turnsUsed, 1)
+  assert.equal(s.stateOf(id), 'done')
 })
 
 test('malformed external output arguments fail the batch before any consequential call', async (t) => {
@@ -778,17 +774,23 @@ test('a rejected response still spends its turn', async (t) => {
   assert.equal(s.stateOf(id), 'done')
 })
 
-test('inspection batches respect the inspection limit', async (t) => {
+test('inspections and searches have no separate quotas', async (t) => {
   const turns = []
   const s = setup(t, {
     complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
     proposerTurn: async (c, k, system, state) => {
       turns.push(state)
       if (turns.length === 1)
-        return Array.from({ length: 9 }, (_, i) => ({
-          name: 'read',
-          args: { project: '@memory', path: 'file' + i + '.md', reason: 'Check' }
-        }))
+        return [
+          ...Array.from({ length: 9 }, (_, i) => ({
+            name: 'read',
+            args: { project: '@memory', path: 'USER.md', reason: 'Check ' + i }
+          })),
+          ...Array.from({ length: 5 }, (_, i) => ({
+            name: 'search_inputs',
+            args: { query: 'flight ' + i, reason: 'Check' }
+          }))
+        ]
       if (turns.length === 2)
         return { name: 'read', args: { project: '@memory', path: 'USER.md', reason: 'Check' } }
       return finish()
@@ -797,15 +799,14 @@ test('inspection batches respect the inspection limit', async (t) => {
   s.set('workspaceRead', 'allow')
   const id = s.receive('ev1', 'Flight confirmed.')
   await s.live.evaluate()
-  assert.match(guidanceOf(turns[1]), /more workspace inspections than remain/)
-  // The corrected single inspection ran within the limit.
-  assert.equal(turns[2].workspaceResults.length, 1)
+  assert.equal(turns[2].workspaceResults.length, 10)
+  assert.equal(turns[2].inputSearch.length, 5)
   assert.equal(s.stateOf(id), 'no_action_needed')
 })
 
 // ------------------------------------------------------- chat and workers
 
-test('PA chat batches independent calls and keeps one proposal', async (t) => {
+test('PA chat batches independent calls but refuses two simultaneous approvals', async (t) => {
   const turns = []
   const s = setup(t, {
     complete: async (c, k, system) => (system.includes('dictionary word') ? 'invoice' : '[]'),
@@ -826,13 +827,11 @@ test('PA chat batches independent calls and keeps one proposal', async (t) => {
   s.receive('ev1', 'Flight to paris confirmed.')
   await s.live.evaluate()
   await s.live.chat('Check the workspace')
-  // The information batch ran together; the two-proposal batch exceeded the chat
-  // limit of one, and the repeated correction ran out of model turns.
   const chatTurns = turns.filter((state) => state.worker === 'chat.received')
   assert.equal(chatTurns.length, 3)
   assert.equal(chatTurns[1].workspaceResults.length, 1)
   assert.equal(chatTurns[1].inputSearch.length, 1)
-  assert.match(guidanceOf(chatTurns[2]), /proposal limit/)
+  assert.match(guidanceOf(chatTurns[2]), /one approval-requiring/)
 })
 
 test('scheduled workers batch information calls without readers', async (t) => {
@@ -1200,4 +1199,32 @@ test('a batch whose action cannot be planned executes nothing', async (t) => {
   assert.equal(existsSync(join(s.home, 'evil.md')), false)
   assert.equal(s.live.b.one('SELECT count(*) AS n FROM review_failures WHERE event=?', id).n, 0)
   assert.equal(s.stateOf(id), 'no_action_needed')
+})
+
+test('PA waits on a child approval in a mixed batch and cannot redeliver the allowed output', async (t) => {
+  const turns = []
+  let output
+  const s = setup(t, {
+    deliver: async () => {},
+    proposerTurn: async (c, k, system, state) => {
+      turns.push(state)
+      if (turns.length === 1) return [output, task('Collect order 42')]
+      if (turns.length === 2) return output
+      return { name: 'reply', args: { message: 'Saved.', reason: 'Done' } }
+    }
+  })
+  mkdirSync(s.watch.path)
+  const connection = s.add({ ...s.watch, 'files.create': 'allow' })
+  output = { name: 'files_create', args: { connection, name: 'report.md', body: 'text', reason: 'Save it.' } }
+  const id = await s.live.chat('Save the report and add the task')
+  const [pending] = s.desk.snapshot().pending
+  assert.equal(pending.input, id)
+  assert.notEqual(pending.event, id)
+  assert.equal(turns.length, 1)
+  assert.equal(await s.live.decision(pending.token, true), 'executed')
+  assert.equal(turns.length, 3)
+  assert.equal(turns[1].turnsRemaining, 31)
+  assert.match(turns[1].previousActivity.at(-1).result, /projects.create_task: executed/)
+  assert.match(guidanceOf(turns[2]), /already|repeat/i)
+  assert.equal(s.seen.deliver.length, 1)
 })

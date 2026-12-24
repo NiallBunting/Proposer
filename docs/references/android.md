@@ -32,7 +32,8 @@ paired to that workspace. [Enable approvals](#approve-from-android) separately f
    new phones start with approvals disabled. Temporary terminal pairings cannot decide.
 2. Open **Inbox** on Android and refresh. Tap **Review** to see the trigger, reason,
    destination and proposal. **View input** opens the processing history. PA requests
-   also link to the conversation when available.
+   also link to the conversation when available. For **Pipe · Untrusted input**,
+   tap [**Inspect pipe**](approvals.md#pipe) to check the source and step awaiting approval.
 3. Check the red removals and green additions for a file, or the exact request for a tool.
    Stronger shading marks changes within a line. Tap **Show more above** or **Show more below**
    to expand the surrounding text when available. The phone receives this context with the preview.

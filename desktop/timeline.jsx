@@ -13,7 +13,7 @@ import {
   Bot
 } from 'lucide-react'
 import { toolLabel } from '../src/tool-catalog.js'
-import { CallFields, FileChanges, isTextEdit } from './approval.jsx'
+import { PipeReview, CallFields, FileChanges, isTextEdit } from './approval.jsx'
 import { Waiting } from './settings.jsx'
 import { reviewStatus, timeline, promptFor, isReviewFailure } from './timeline.js'
 
@@ -118,6 +118,7 @@ export function Disclosure({ item, decide }) {
         {item.inputId && 'Input #' + item.inputId + ' · '}
         {item.prompt}
       </strong>
+      <PipeReview pipe={item.pipe} />
       <DisclosurePreview item={item} />
       <p>
         Share this unverified {kind} with {item.destination} for this input? Any task still follows its own

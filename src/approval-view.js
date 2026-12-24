@@ -15,7 +15,7 @@ export function approvalView(app, op, preview = true) {
   const view = { ...op, input, reason: op.call.reason || proposal?.reason, stale: false }
   if (op.actor === 'reflection')
     view.reason = JSON.parse(bus.one('SELECT metadata FROM events WHERE id=?', op.event).metadata).reason
-  if (op.external || op.inspection || isDisplay(op.call.tool)) return view
+  if (op.wait || op.external || op.inspection || isDisplay(op.call.tool)) return view
   if (op.sandbox === false) {
     if (app.options().sandbox) return { ...view, stale: true }
     // Only identify a watched file if its path is already visible as the destination.
@@ -45,7 +45,7 @@ export function disclosureRequests(b) {
         "SELECT json_extract(raw,'$.path') AS path FROM quarantine WHERE event=?",
         origin
       )?.path
-      return disclosures(b, id).map(({ token, round, index, field, type, prompt, inputId }) => {
+      return disclosures(b, id).map(({ token, round, index, field, type, prompt, inputId, pipe }) => {
         const ask = steps.findLast((s) => s.decision === 'ask' && s.round === round)
         return {
           id,
@@ -58,6 +58,7 @@ export function disclosureRequests(b) {
           type,
           prompt,
           inputId,
+          pipe,
           reason: ask?.toolCall?.name === 'ask' ? undefined : ask?.reason
         }
       })

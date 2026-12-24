@@ -8,6 +8,8 @@ import { lstatSync } from 'node:fs'
 import { outputs, validateOutput, watchPath } from './connectors.js'
 import { digest } from './policy.js'
 import { revisionTarget } from './bus.js'
+import { privateMailSource } from './workspace-tools.js'
+import { PipeError } from './pipe.js'
 
 export class OperationExecutor {
   constructor(live) {
@@ -37,6 +39,7 @@ export class OperationExecutor {
     if (!op) return null
     if (state === 'queued') return this.live.evaluate()
     if (state === 'executed') {
+      if (JSON.parse(op.plan).wait) return null
       if (op.actor === 'external' && JSON.parse(op.plan).fallbackOf) {
         const { parent } = this.b.one('SELECT parent FROM events WHERE id=?', op.event)
         return this.live.continueChat(parent)
@@ -86,7 +89,7 @@ export class OperationExecutor {
           stale()
       }
       let index = 0
-      for (const { call, connection, step, readerBinding } of proposals) {
+      for (const { call, connection, step, readerBinding, pipe } of proposals) {
         const target =
           index === 0 && !this.b.one('SELECT 1 FROM operations WHERE event=?', event.id)
             ? event
@@ -99,12 +102,12 @@ export class OperationExecutor {
         if (call.tool === 'memory.note') call.path = call.path.replace(/\.md$/, '-' + target.id + '.md')
         if (connection)
           staged.push(
-            this.stageOutput(connection, call, target, actor === 'proposer', undefined, readerBinding)
+            this.stageOutput(connection, call, target, actor === 'proposer', undefined, readerBinding, pipe)
           )
         else {
-          const token = this.app.submit(target, actor, call, taskBatch)
+          const token = this.app.submit(target, actor, call, taskBatch, pipe)
           if (token && call.tool.startsWith('workspace.')) writes.push(token)
-          staged.push(null)
+          staged.push({ token })
         }
         if (replacement) {
           // Roll back the retirement too if validation, policy or staging changed.
@@ -153,11 +156,13 @@ export class OperationExecutor {
   }
 
   // The connection's effective output mode. Validation and staging share it.
-  outputPolicy(connectionId, call) {
+  outputPolicy(connectionId, call, pipe) {
     const c = this.live.find(connectionId)
     if (!c || !outputs[c.type].includes(call.tool) || !c.enabled || !available(c, call.tool)) return 'off'
     if (call.tool === 'files.edit') return c[call.tool] === 'off' ? 'off' : 'ask'
-    return c[call.tool] || 'ask'
+    const mode = c[call.tool] || 'ask'
+    // Sending an Ask-mode file requires one decision even on Allow mailboxes.
+    return pipe?.privateRead && mode === 'allow' ? 'ask' : mode
   }
 
   // Public searches and page reads never need another provider's key.
@@ -202,12 +207,12 @@ export class OperationExecutor {
     if (!available) throw Error('Use a watched folder and a new name that does not already exist.')
   }
 
-  stageOutput(id, call, chatEvent, proposer, fallbackOf, readerBinding) {
+  stageOutput(id, call, chatEvent, proposer, fallbackOf, readerBinding, pipe) {
     const c = this.live.find(id)
     if (!c || !outputs[c.type].includes(call.tool) || !c.enabled) throw Error('Output disabled')
     if (this.live.busy.has(id)) throw Error('Connection busy. Try again shortly.')
     // Every privileged role obeys the same per-connection mode.
-    const policy = this.outputPolicy(id, call)
+    const policy = this.outputPolicy(id, call, pipe)
     if (policy === 'off') throw Error('Output is off for this connection')
     const watched = this.checkOutput(c, call, chatEvent, proposer, readerBinding)
     const origin = proposer ? JSON.parse(chatEvent.metadata) : null
@@ -218,9 +223,26 @@ export class OperationExecutor {
       throw Object.assign(Error('Approval already pending for this input'), {
         approvalPending: true
       })
+    let mailScope
+    let plannedCall = call
+    if (pipe?.privateRead) {
+      if (call.tool !== 'email.send' || call.body !== '') throw Error('Invalid private mail request')
+      try {
+        const { body, scope } = privateMailSource(this.app, this.live.home, pipe.privateRead)
+        plannedCall = { ...call, body }
+        validateOutput(c, plannedCall)
+        mailScope = signature(scope)
+      } catch {
+        throw new PipeError(
+          'Cannot prepare the complete file for email. Check read access and the 65536 character limit.'
+        )
+      }
+    }
     this.b.run("UPDATE events SET state='done' WHERE id=?", e.id)
     const plan = JSON.stringify({
       external: true,
+      mailScope,
+      pipe,
       watched,
       fallbackOf,
       policy,
@@ -233,7 +255,7 @@ export class OperationExecutor {
           ? { pa: true }
           : {}),
       event: e.id,
-      call,
+      call: plannedCall,
       connection: id,
       destination: location(c),
       binding: signature(c),
@@ -313,7 +335,7 @@ export class OperationExecutor {
     const entry = b.transaction(() => {
       const target = b.publish('proposal.requested', randomUUID(), JSON.parse(parent.metadata), parent)
       const call = { tool, query: plan.call.query }
-      const staged = this.stageOutput(c.id, call, target, !!plan.source, plan.event)
+      const staged = this.stageOutput(c.id, call, target, !!plan.source, plan.event, undefined, plan.pipe)
       b.log(parent.id, {
         child: target.id,
         tool,
@@ -366,6 +388,14 @@ export class OperationExecutor {
       signature(c) !== plan.binding
     )
       return finish('blocked')
+    if (plan.pipe?.privateRead) {
+      try {
+        const { body, scope } = privateMailSource(this.app, this.live.home, plan.pipe.privateRead)
+        if (signature(scope) !== plan.mailScope || body !== plan.call.body) return finish('blocked')
+      } catch {
+        return finish('blocked')
+      }
+    }
     if (this.live.busy.has(c.id)) throw Error('Connection busy. Try again shortly.')
     if (
       !b.run("UPDATE operations SET state='dispatching',approved=1 WHERE token=? AND state='pending'", token)

@@ -125,10 +125,9 @@ const oversized =
   'Keep each complete JSON argument string within ' +
   argumentLimit +
   ' characters, including escaping. Prefer a smaller exact edit where possible.'
-const tooMany = 'Too many tool calls in one response. Send fewer calls within the turn budget.'
 const truncated = 'The response was cut short. Send fewer calls or shorter arguments.'
 
-async function streamedTurn(response, turnBudget, progress) {
+async function streamedTurn(response, progress) {
   const calls = []
   const tagged = taggedThinking()
   const decoder = new TextDecoder()
@@ -175,7 +174,6 @@ async function streamedTurn(response, turnBudget, progress) {
     for (const part of delta.tool_calls ?? []) {
       const index = part?.index
       if (!Number.isInteger(index) || index < 0 || index > calls.length) invalid()
-      if (index >= turnBudget) throw new ToolFeedback(tooMany)
       const call = (calls[index] ??= { function: { name: '', arguments: '' } })
       if (part.type != null) {
         if (part.type !== 'function') invalid()
@@ -229,7 +227,7 @@ async function modelRequest(c, url, key, body, stream) {
     }
   }
   if (stream && response.headers.get('content-type')?.includes('text/event-stream'))
-    return streamedTurn(response, stream.turnBudget, stream.progress)
+    return streamedTurn(response, stream.progress)
   const raw = await responseText(response)
   try {
     return JSON.parse(raw)
@@ -294,6 +292,8 @@ const promptFields = new Set([
   'characterLimits',
   'ownerCommand',
   'previousActivity',
+  'conversationState',
+  'wake',
   'connections',
   'extraReadOnlyFiles',
   'timeZone',
@@ -314,7 +314,15 @@ const promptFields = new Set([
   'priorProposals'
 ])
 
-const counters = ['turnsUsed', 'turnsRemaining', 'inspectionsLeft', 'searchesLeft']
+const counters = [
+  'turnsUsed',
+  'turnsRemaining',
+  'currentTime',
+  'elapsedSeconds',
+  'requestTimeoutSeconds',
+  'deadline',
+  'actionResults'
+]
 const additions = ['inputSearch', 'takenActions']
 
 // Recreate this input's conversation from the journal. Provider-specific call
@@ -322,17 +330,8 @@ const additions = ['inputSearch', 'takenActions']
 export async function proposerTurn(c, key, system, state, tools, stats, conversation = {}, optional = false) {
   const started = Date.now()
   if ((c.provider ?? 'regular') !== 'regular') throw Error('Expected a regular proposer')
-  const {
-    history,
-    calls,
-    markdown,
-    input,
-    readerValidationError,
-    ownerNotice,
-    proposalLimit = 1,
-    turnBudget = 32
-  } = state
-  const context = { proposalLimit, turnBudget }
+  const { history, calls, markdown, input, readerValidationError, ownerNotice, turnBudget = 32 } = state
+  const context = { turnBudget }
   for (const [field, value] of Object.entries(state)) if (promptFields.has(field)) context[field] = value
   const documents = Object.entries(markdown).map(([name, body]) => '## ' + name + '\n' + body)
   const prompt = [...documents, '## New input', input, JSON.stringify(context)].join('\n\n')
@@ -430,7 +429,7 @@ export async function proposerTurn(c, key, system, state, tools, stats, conversa
       stream: streaming,
       ...(streaming && { stream_options: { include_usage: true } })
     },
-    streaming && { turnBudget, progress: stats.onThinking }
+    streaming && { progress: stats.onThinking }
   )
   const choice = response?.choices?.[0]
   const message = choice?.message
@@ -465,11 +464,10 @@ export async function proposerTurn(c, key, system, state, tools, stats, conversa
     !list.length
   )
     throw new ToolFeedback('Return one complete response using the offered tool_calls format.')
-  if (list.length > turnBudget) throw new ToolFeedback(tooMany)
   const parsed = list.map((item) => {
     const fn = item?.function
     if (item?.type !== 'function' || !tools.some((t) => t.function.name === fn?.name))
-      throw new ToolFeedback(unavailableTool(fn?.name, state))
+      throw new ToolFeedback(unavailableTool())
     if (typeof fn.arguments === 'string' && fn.arguments.length > argumentLimit)
       throw new ToolFeedback(oversized)
     // Preserve the private diagnostic separately from the correction text.

@@ -288,6 +288,20 @@ export function checkInspection(app, home, projects, name, args) {
   return policy
 }
 
+// Host-only input to a pending email. Do not use the truncated model preview
+// or pass the file to the agent. Reopen under current scope at approval time.
+export function privateMailSource(app, home, source) {
+  const options = app.options()
+  if (!options['reader.pipe']) fail()
+  const projects = [...app.files.projects(), '@memory', '@extra']
+  const args = { ...source, reason: 'Prepare email for owner approval' }
+  validateInspection(options, projects, 'read', args)
+  const { host, target, entry } = prepareInspection(app, home, options, 'read', args)
+  const body = host ? app.files.readPlan({ file: target, sandbox: false }) : entry.read()
+  if (!body.trim() || body.length > 65536 || body.includes('\0')) fail()
+  return { body, scope: [options.sandbox, target, entry?.grant] }
+}
+
 export async function inspectWorkspace(app, home, projects, name, args, approved = false) {
   const options = app.options()
   if (validateInspection(options, projects, name, args) === 'ask' && !approved) fail()

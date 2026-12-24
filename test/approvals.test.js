@@ -307,7 +307,10 @@ test('a changed file closes the PA card once and a retry needs a fresh approval'
   const { desk, live, add } = fixture(t, {
     proposerTurn: async (c, k, system, state) => {
       turns.push(structuredClone(state))
-      return { name: 'create_task', args: { project: 'other', title: 'Review the draft', reason: 'Requested' } }
+      return {
+        name: 'create_task',
+        args: { project: 'other', title: 'Review the draft', reason: 'Requested' }
+      }
     }
   })
   desk.dispatch('create', { title: 'Other' })
@@ -344,4 +347,67 @@ test('input review receives conflict feedback without the changed contents', asy
   assert.deepEqual(desk.app.pending(), [])
   assert.match(turns.at(-1).executionFeedback.join(' '), /file changed/i)
   assert.doesNotMatch(JSON.stringify(turns.at(-1).executionFeedback), /Private edit/)
+})
+
+test('another PA message waits for this thread’s approval without spending turns or blocking other threads', async (t) => {
+  const turns = []
+  const { live, desk, add } = fixture(t, {
+    proposerTurn: async (c, key, system, state) => {
+      turns.push(state)
+      return {
+        name: 'create_task',
+        args: {
+          project: state.description === 'Independent request' ? 'other' : '@memory',
+          title: state.description,
+          reason: 'Requested'
+        }
+      }
+    }
+  })
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1' })
+  desk.dispatch('create', { title: 'Other' })
+  const other = desk.app.thread({ title: 'Other' })
+  await live.chat('First request')
+  const [first] = desk.app.pending()
+  const second = await live.chat('Second request')
+  assert.equal(desk.app.pending().length, 1)
+  assert.equal(turns[1].turnsRemaining, 32)
+  assert.ok(turns[1].approvalPending)
+  assert.equal(live.b.trace(second).event.state, 'waiting_approval')
+  await live.evaluate()
+  assert.equal(turns.length, 2)
+  await live.chat('Independent request', other)
+  assert.equal(desk.app.pending().length, 2)
+  await live.decision(first.token, true)
+  await live.evaluate()
+  assert.deepEqual(
+    desk.app.pending().map((op) => op.call.title),
+    ['Second request', 'Independent request']
+  )
+  assert.equal(turns.at(-1).turnsRemaining, 31)
+  assert.equal(desk.app.files.tasks().length, 1)
+})
+
+test('PA approvals resume beyond three actions until the original turn budget is spent', async (t) => {
+  const remaining = []
+  const { live, desk, add } = fixture(t, {
+    proposerTurn: async (c, key, system, state) => {
+      remaining.push(state.turnsRemaining)
+      return {
+        name: 'create_task',
+        args: { project: '@memory', title: 'Step ' + remaining.length, reason: 'Requested' }
+      }
+    }
+  })
+  add({ type: 'model', model: 'chat', url: 'https://example.test/v1' })
+  desk.dispatch('settings', { key: 'toolBudget', value: 5, base: desk.snapshot().config })
+  await live.chat('Create five tasks')
+  for (let i = 0; i < 5; i++) {
+    const pending = desk.app.pending()
+    assert.equal(pending.length, 1)
+    assert.equal(await live.decision(pending[0].token, true), 'executed')
+  }
+  assert.deepEqual(remaining, [5, 4, 3, 2, 1])
+  assert.equal(desk.app.pending().length, 0)
+  assert.equal(desk.app.files.tasks().length, 5)
 })

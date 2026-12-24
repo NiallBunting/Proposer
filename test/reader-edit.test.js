@@ -28,11 +28,18 @@ for (const role of ['proposer', 'pa', 'dreamer']) {
           return { name: 'search_inputs', args: { query: 'file:list.md', reason: 'Find groceries' } }
         const match = state.inputSearch[0]?.matches[0]
         return {
-          name: 'files_edit',
+          name: 'pipe',
           args: {
-            connection: match?.editConnection ?? connection,
-            ...(match && { inputId: match.id }),
-            transform: 'Sort fruit first and add checkboxes',
+            steps: [
+              {
+                name: 'watched_edit',
+                args: {
+                  connection: match?.editConnection ?? connection,
+                  ...(match && { inputId: match.id }),
+                  transform: 'Sort fruit first and add checkboxes'
+                }
+              }
+            ],
             reason: 'Organise groceries'
           }
         }
@@ -59,6 +66,10 @@ for (const role of ['proposer', 'pa', 'dreamer']) {
     await assert.rejects(phoneRequest(live, { op: 'preview', ref }, true, true), /Original input/)
     const { preview } = await phoneRequest(live, { op: 'preview', ref }, true, true, true)
     assert.match(preview.content, /SECRET/)
+    assert.equal(preview.pipeLabel, 'Pipe · Untrusted input')
+    assert.match(preview.pipeSteps[0], /watched_edit · For approval/)
+    assert.match(preview.pipeSteps[0], /Sort fruit first/)
+    assert.doesNotMatch(JSON.stringify(preview.pipeSteps), /SECRET|Pears/)
     if (role === 'dreamer') writeFileSync(file, 'newer')
     const status = await live.review(op.token, role !== 'pa')
     assert.equal(status, { pa: 'rejected', dreamer: 'failed', proposer: 'executed' }[role])
@@ -85,13 +96,21 @@ for (const scenario of ['malformed', 'unchanged', 'unmatched', 'off', 'mixed', '
         turns.push({ state, tools })
         if (turns.length > 1) return finish()
         const call = {
-          name: 'files_edit',
+          name: 'pipe',
           args: {
-            connection,
-            reason: 'Sort',
-            transform: 'Sort fruit first',
-            ...(scenario === 'unmatched' && { inputId: 123456 }),
-            ...(scenario === 'mixed' && { before: 'a', after: 'b' })
+            steps: [
+              {
+                name: 'watched_edit',
+                args: {
+                  connection,
+
+                  transform: 'Sort fruit first',
+                  ...(scenario === 'unmatched' && { inputId: 123456 }),
+                  ...(scenario === 'mixed' && { before: 'a', after: 'b' })
+                }
+              }
+            ],
+            reason: 'Sort'
           }
         }
         return scenario === 'batch' ? [call, finish()] : call

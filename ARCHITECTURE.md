@@ -12,6 +12,17 @@ requires both services to use the same connection identity and busy set.
 The [approval rules](docs/dev/invariants.md) apply to single and batched calls.
 Role-specific context and eligibility stay with each caller.
 
+## Private reader work
+
+[Pine's tools](../pine/src/tools.ts) pass results between workers and record
+their trust. [Pipe](src/pipe.js) binds the previous result to one named argument.
+A field selector handles structured data without evaluating expressions. Only
+the last call can act, so an approval never authorizes a later operation.
+Private reader text stays inside the reader boundary. [Per-run references](docs/dev/invariants.md#private-reader-results)
+trade cross-run reuse for protection against correlating hidden values. The
+existing watched-edit executor still binds the approval to the original capture.
+Local drafts have no SMTP path, even on connections configured to Allow.
+
 ## Bundled tool plugins
 
 The [plugin contract](docs/dev/plugins.md) adapts Pine’s named tools in
@@ -83,6 +94,19 @@ The [brief](SPEC.md) defines the target. The first slice tested one project and 
 [Settings](src/settings.js) bind each built-in actor to a single project, with detached represented by an empty string. Ingestion flags, reader enablement, the sender field, daily UTC trigger and output modes persist in versioned policy.json. Agents cannot change these. The broker checks current attachments and modes just before writing. Owner edits are separate pre-authorised operations in the same journal. Their targets are a finite set of Markdown documents and broker-validated configuration. The UI aggregates tasks from all project files.
 
 The [reader implementation](src/reader.wat) replaces the initial Node subprocess. The trusted tokenizer reduces each message to an eight-bit word mask. A fresh import-free WebAssembly instance receives only this mask and a question number. It exports one integer function, has no memory or tool interface and cannot initiate a callback. The host converts its integer to a finite response, then validates it. It never receives workspace paths, secrets, sender, project files or an IPC handle. This is a purpose-built classifier. Arbitrary model plugins are outside this trust model.
+
+## Read-only agent SQL
+
+Pine's [store](../pine/src/store.ts) keeps event metadata and payloads together.
+Reuse event IDs and topics for correlation. Keep model SQL off the operational
+store because even a count or predicate could disclose a quarantined value.
+The host builds [scoped rows](docs/dev/input-flow.md#read-only-sql) before
+executing SQL in a new SQLite WebAssembly worker. This costs startup and
+projection time on each call but avoids a second durable copy, stale indexes
+after revocation and native queries that can outlive the host deadline.
+Regular and Jev-derived evidence follows the same release rules. Only approved
+reusable summaries are projected from interviews. Files remain authoritative
+for tasks and the ordinary action broker still owns writes.
 
 ## Pine findings
 
@@ -268,10 +292,22 @@ After yield uses ordered journal events. A worker must claim an `after_yield`
 event before reading it into model context or triggering Dreamer. Cancellation
 competes for the same state and clears the text while retaining the event number.
 Steering uses a unique ID for each correction and a pending list bound to an
-active model request with budget remaining. Cancellation removes that entry
+active model request, including the final turn. Cancellation removes that entry
 and replaces its journal text with a cancellation record. The host records each correction on that
 event and discards the superseded response before tool dispatch. Rebuilding
 context replays owner corrections without granting tool authority.
+
+The [turn budget](docs/references/approvals.md#model-turns-and-approvals) counts
+responses. Independent calls can share a response, so the budget bounds model
+round trips but does not bound the number of effects. Host validation and exact
+approvals still apply to each action. Journal request IDs stay monotonic across
+steering resets. PA continuations persist the previous count in event metadata.
+
+A PA thread shares one model approval across its message roots and child actions.
+A blocked owner follow-up can enter `waiting_approval`. The evaluator rechecks the
+latest request once the slot clears. It never queues the blocked tool call for
+automatic execution. This lets the owner revise an earlier draft while another
+message is waiting.
 
 The event viewer keeps its timeline. Each request records tool names and the static
 system instruction when first used or changed. The dynamic workspace message stays
@@ -468,3 +504,19 @@ authenticated REPORT and feed GET and expand occurrences locally with ical.js. T
 full collection read but works consistently across both transports and avoids exposing the
 requested date range to the provider. The existing plugin result and reader boundary keeps
 appointment text out of privileged model requests.
+
+## Resuming PA work
+
+Pine's goals, timers and handover inform the separation of the owner's
+objective from the event that resumes work. Proposer keeps a bounded
+checklist in the existing journal and uses ordinary project edits for
+long-lived plans. A second transcript or a separate model judge would add
+storage or model calls for every request. The trade-off is that progress
+can be stale. Workers get host-recorded action outcomes to verify it.
+
+An explicit approval pause reuses the conversation's single pending review.
+A [one-shot event wait](docs/references/approvals.md#waiting-for-a-decision-or-event)
+uses the schedule permission and the normal approval record. Background
+evaluation checks the condition without spending model turns. This trades
+exact timing for restart recovery with no separate scheduler or authority
+to execute a stored command.

@@ -1,3 +1,4 @@
+import { conversationState } from './conversation-state.js'
 import { agentActions } from './agent-actions.js'
 import { available, pluginTools } from './plugins.js'
 import { chatHistory } from './chat-history.js'
@@ -19,7 +20,7 @@ const schemas = {
   ...Object.fromEntries(
     Object.entries(pluginTools).map(([name, t]) => [name, t.hint || Object.keys(t.fields).join(',')])
   ),
-  'files.edit': 'transform[,inputId] or before,after',
+  'files.edit': 'pipe with a watched_edit step',
   'files.create': 'name,body',
   'folders.create': 'name'
 }
@@ -233,7 +234,7 @@ export async function assistantTurn(live, event) {
     worker: true,
     prompts: app.files.prompts,
     system: app.files.prompts.chatSystem,
-    templates: ['pa_agent','shared_rules'],
+    templates: ['pa_agent', 'shared_rules'],
     source: event.topic,
     description: request,
     meta: { ...meta, worker: event.topic, name: meta.thread },
@@ -249,6 +250,8 @@ export async function assistantTurn(live, event) {
       context: {
         worker: event.topic,
         previousActivity: history,
+        conversationState: conversationState(b, event, meta),
+        ...(meta.wake && { wake: meta.wake }),
         defaultProject: meta.project || options.fallback,
         connections,
         extraReadOnlyFiles: extras,

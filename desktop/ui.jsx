@@ -2,7 +2,7 @@ import { DisclosurePreview } from './disclosure.jsx'
 import { activeModels } from '../src/models.js'
 import { mailParts } from '../src/mail-parts.js'
 import { plugins, searchTools } from '../src/plugins.js'
-import { CallFields, Changes, FileChanges, ScheduleChange } from './approval.jsx'
+import { PipeReview, CallFields, Changes, FileChanges, ScheduleChange } from './approval.jsx'
 import { describeApproval, describeDisclosure } from '../src/approval-labels.js'
 import { isReviewFailure } from './timeline.js'
 import Timeline, { ReviewFailure } from './timeline.jsx'
@@ -684,6 +684,7 @@ function ApprovalRow({ info, icon, tone, review }) {
     <button className="row approval" onClick={review}>
       <Glyph icon={icon} tone={tone} />
       <div className="grow">
+        <PipeReview pipe={info.pipe} compact />
         <strong>{info.request}</strong>
         <sub>
           <b>Triggered by</b> {info.trigger}
@@ -910,6 +911,7 @@ function Inputs() {
                   : plugins[e.metadata.source]?.trigger?.label || 'Tool input'
                 : topics[e.topic]?.label || e.topic}
             </strong>
+            {e.hasDraft === 1 && <Tag tone="blue">Email draft</Tag>}
             <span className="grow muted">
               {e.metadata.name ||
                 e.metadata.connection ||
@@ -1087,6 +1089,7 @@ function DisclosureReview({ item }) {
     return <Modal title="Request closed">This request is no longer pending.</Modal>
   return (
     <Modal title={info.title} wide>
+      <PipeReview pipe={info.pipe} />
       <div className="approvalInfo">
         <div>
           <b>Triggered by</b> {info.trigger}
@@ -1157,6 +1160,7 @@ function Review({ op: selected }) {
     })
   return (
     <Modal title={title} wide>
+      <PipeReview pipe={info.pipe} />
       <div className="approvalInfo">
         <code>{destination}</code>
         <div>
@@ -1172,7 +1176,7 @@ function Review({ op: selected }) {
           ? 'Tool request · result shared with the model'
           : op.call.script
             ? 'Widget program · verified after approval'
-            : op.external || op.call.tool.startsWith('notify.')
+            : op.wait || op.external || op.call.tool.startsWith('notify.')
               ? 'Exact output'
               : 'Proposed changes'}
       </h4>
@@ -1193,7 +1197,7 @@ function Review({ op: selected }) {
           )}
           <DisplayBody item={op.call} />
         </div>
-      ) : op.external || op.inspection ? (
+      ) : op.wait || op.external || op.inspection ? (
         <CallFields call={op.call} />
       ) : op.call.tool === 'schedules.create' ? (
         <ScheduleChange op={op} name={app.name} />
@@ -1405,10 +1409,7 @@ function Trace({ id }) {
               <details>
                 <summary>See more · File diff</summary>
                 {file.diff ? (
-                  <Changes
-                    diff={file.diff}
-                    content={file.change === 'removed' ? undefined : file.content}
-                  />
+                  <Changes diff={file.diff} content={file.change === 'removed' ? undefined : file.content} />
                 ) : (
                   <p>{file.diffUnavailable || 'No snapshot was recorded for this input.'}</p>
                 )}
@@ -1424,6 +1425,14 @@ function Trace({ id }) {
               </details>
             </section>
           )}
+          {trace.drafts?.map((draft) => (
+            <section className="mailOverview" key={draft.event + '/' + draft.round}>
+              <h4>Email draft · owner only · unsent</h4>
+              <p>Prepared by the reader for #{draft.event}. Check the text before copying it.</p>
+              <strong>{draft.subject}</strong>
+              <pre>{draft.body}</pre>
+            </section>
+          ))}
           {mail && (
             <>
               <div className="mailOverview">

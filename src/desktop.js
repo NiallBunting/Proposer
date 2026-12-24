@@ -114,7 +114,8 @@ export class Desktop {
     ]
     const events = bus
       .all(
-        `SELECT e.*,o.state AS action FROM events e LEFT JOIN operations o
+        `SELECT e.*,o.state AS action,
+        EXISTS(SELECT 1 FROM reader_drafts d WHERE d.input=e.id) AS hasDraft FROM events e LEFT JOIN operations o
       ON e.id=o.event WHERE e.parent IS NULL AND e.topic!='expired' ORDER BY e.id DESC`
       )
       .map((e) => {
@@ -329,6 +330,7 @@ export class Desktop {
         const trace = b.trace(data.id)
         return {
           ...trace,
+          drafts: b.all('SELECT * FROM reader_drafts WHERE input=? ORDER BY event DESC,round DESC', data.id),
           work: workFor(b, data.id, trace.steps),
           ...(trace.event?.topic === 'file.changed' && {
             fileKey: b.one("SELECT json_extract(raw,'$.key') AS key FROM quarantine WHERE event=?", data.id)

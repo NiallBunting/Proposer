@@ -11,6 +11,7 @@ const actions = {
   'memory.note': 'Save unverified memory note',
   'memory.add': 'Add to memory',
   'memory.maintain': 'Update memory',
+  wait_for_event: 'Pause and resume this chat',
   'schedules.create': 'Schedule task',
   'email.send': 'Send email to',
   'calendar.create': 'Create calendar event',
@@ -72,6 +73,7 @@ export function describeDisclosure(item, { events, threads }) {
           : 'Proposer'
   return {
     ...info,
+    pipe: item.pipe,
     ...(target &&
       origin?.topic === 'email.received' && {
         trigger: 'Reviewing email #' + item.origin + ' · Sharing from a different input #' + item.inputId
@@ -103,9 +105,13 @@ export function describeApproval(op, { events, name, threads }) {
         (call.title && '“' + call.title + '”') ||
         call.command ||
         call.path
-  const request = [action, subject].filter(Boolean).join(' ')
+  const fileBody = op.pipe?.privateRead
+  const request = [action, subject, fileBody && 'using the contents of ' + fileBody.path + ' as the body']
+    .filter(Boolean)
+    .join(' ')
   const target = workspace ? '' : ' · ' + destination
   return {
+    pipe: op.pipe,
     source,
     thread,
     destination,
@@ -120,4 +126,17 @@ export function describeApproval(op, { events, name, threads }) {
             : 'Write Tool — ') + file.split('/').pop()
       : request
   }
+}
+
+export const pipeLabel = 'Pipe · Untrusted input'
+
+export function pipeLines(pipe) {
+  return pipe.steps.map(({ name, into, select, details }, i) => {
+    const status = i + 1 === pipe.step ? ' · For approval' : i + 1 > pipe.step ? ' · Skipped' : ''
+    const binding = into ? ' · ' + (select || 'result') + ' → ' + into : ''
+    return [
+      `${i + 1}. ${name}${binding}${status}`,
+      ...Object.entries(details).map(([key, value]) => key + ' = ' + JSON.stringify(value))
+    ].join('\n')
+  })
 }

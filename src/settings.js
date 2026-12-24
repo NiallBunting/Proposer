@@ -23,7 +23,6 @@ export function settings(config, projects, connections = []) {
     keepRunning: false,
     showMemory: true,
     modelTimeoutMinutes: defaultModelTimeoutMinutes,
-    proposalLimit: 2,
     toolBudget: 32,
     ...Object.fromEntries(Object.entries(pluginSettings).map(([key, s]) => [key, s.initial])),
     eventDays: 0,
@@ -60,7 +59,6 @@ export function settings(config, projects, connections = []) {
     if (
       typeof value !== typeof fallback ||
       (name.endsWith('Interval') && (!Number.isInteger(value) || value < 5 || value > 86400)) ||
-      (name === 'proposalLimit' && (!Number.isInteger(value) || value < 1 || value > 10)) ||
       (name === 'toolBudget' && (!Number.isInteger(value) || value < 1 || value > 100)) ||
       (name === 'watcherDelay' && (!Number.isInteger(value) || value < 0 || value > 86400)) ||
       (typeof value === 'string' &&

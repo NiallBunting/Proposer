@@ -1,4 +1,5 @@
 import React from 'react'
+import { pipeLabel, pipeLines } from '../src/approval-labels.js'
 import { capturedGaps, editDiff, highlightedLines } from '../src/diff-highlight.js'
 
 export function isTextEdit(call) {
@@ -173,5 +174,29 @@ export function Changes({ diff, content, gaps = capturedGaps(diff, content), lab
     <pre className="approvalDiff" aria-label={label}>
       {blocks}
     </pre>
+  )
+}
+
+export function PipeReview({ pipe, compact = false }) {
+  if (!pipe) return null
+  const badge = <span className="pipeBadge">{pipeLabel}</span>
+  if (compact) return badge
+  return (
+    <div className="pipeReview">
+      {badge}
+      <span>
+        {pipe.privateRead
+          ? `Approving sends the contents of ${pipe.privateRead.path} as the email body. This read stays private from the agent.`
+          : `Check the source and proposed action. Approval covers only step ${pipe.step}.`}
+      </span>
+      <details>
+        <summary>Inspect pipe · {pipe.steps.map((s) => s.name).join(' → ')}</summary>
+        {pipeLines(pipe).map((line, i) => (
+          <pre key={i} className={i + 1 === pipe.step ? 'pipeCurrent' : ''}>
+            {line}
+          </pre>
+        ))}
+      </details>
+    </div>
   )
 }

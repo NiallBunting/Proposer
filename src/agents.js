@@ -1,3 +1,7 @@
+import { validQuery } from './agent-sql.js'
+import { validProgress } from './conversation-state.js'
+import { pipePlan, pipeReview, bindStep, PipeError } from './pipe.js'
+import { privateResults, readerResult } from './reader-pipe.js'
 import {
   executionFeedback,
   lastEditFailure,
@@ -13,14 +17,20 @@ import { isDeepStrictEqual } from 'node:util'
 import { senderAlias, visibleSender } from './contacts.js'
 import { memoryNote } from './mail.js'
 import { validate } from './guard.js'
-import { searchLimit, searchRequestValid } from './input-search.js'
+import { searchRequestValid } from './input-search.js'
 import { digest } from './policy.js'
-import { pendingApproval, approvalRows, revisionTarget } from './bus.js'
-import { inspections, actionTools, inputIntro, defaults, readerTools, proposerTools } from './prompts.js'
+import { usedTurns, pendingApproval, approvalRows, revisionTarget } from './bus.js'
+import {
+  waitTools,
+  inspections,
+  actionTools,
+  inputIntro,
+  defaults,
+  readerTools,
+  proposerTools
+} from './prompts.js'
 
 export const textLimit = 8000
-// Workspace inspections and retained searches have their own per-run ceilings.
-const inspectionLimit = 8
 // Model-facing summaries of executed external outputs, mirroring the journal state.
 const delivery = ({ result: state, resultInput }) =>
   resultInput
@@ -32,6 +42,22 @@ const delivery = ({ result: state, resultInput }) =>
         : state === 'uncertain'
           ? 'Delivery uncertain'
           : 'Delivery failed'
+
+// Use the post-dispatch journal state. Only task titles already supplied by
+// this worker are returned. Never include plans, addresses or file contents.
+function actionResult(call, entry) {
+  const status = entry.status
+  const task = ['projects.add_task', 'projects.create_task', 'projects.complete_task'].includes(call.tool)
+  return {
+    tool: call.tool,
+    status,
+    approvalRequired: status === 'pending',
+    ...(task && { project: call.project, title: call.title }),
+    ...(entry.resultInput && { resultInput: entry.resultInput }),
+    ...((task || call.tool.startsWith('workspace.')) && { changed: status === 'executed' }),
+    outcome: status === 'pending' ? 'Requested owner approval' : entry.result ? delivery(entry) : status
+  }
+}
 
 const bounded = (s, n) => typeof s === 'string' && s.trim() && s.length <= n && !/[\x00-\x1f]/.test(s)
 // Question prompts and Jev context may span lines; other control characters stay rejected.
@@ -385,6 +411,7 @@ export async function runAgents({
     }
   }
   const steps = bus.trace(id).steps
+  const startedAt = steps.find((s) => s.startedAt)?.startedAt ?? meta.startedAt ?? Date.now()
   const steering = steps.filter((s) => s.actor === 'owner' && s.steer).map((s) => s.steer)
   // One journal entry per turn, including batches. Approval resumes reuse the same budget.
   let requestIndex = steps.filter((s) => s.proposerRequest).length
@@ -395,25 +422,40 @@ export async function runAgents({
   const conversation = {}
   const workspaceResults = []
   let readCount = steps.filter((s) => s.workspaceRead).length
-  // Only a direct owner message can request extra turns. Never inspect source text,
-  // schedule instructions, model replies or prior conversation for this signal.
-  const request = chatTurn ? meta.text : meta.ownerCommand
-  const finishRequested =
-    typeof request === 'string' &&
-    (/^\/finish\b/i.test(request.trim()) ||
-      /^(?:please[ ,]+)?(?:(?:can|could|would|will) you |i (?:want|need) you to )?(?:please[ ,]+)?(?:finish|complete|continue|keep (?:going|working))\b/i.test(
-        request.trim()
-      ) ||
-      /\b(?:until (?:it(?:'s| is) |you(?:'re| are) )?(?:done|complete|finished)|to completion)\b/i.test(
-        request
-      ))
-  const turnBudget = actions.options.toolBudget * (finishRequested ? 2 : 1)
-  if (finishRequested)
-    log({ actor, outcome: 'Owner requested completion. Turn budget extended to ' + turnBudget + '.' })
+  // Keep journal IDs monotonic even when an owner message refreshes the budget.
+  let turnsUsed = usedTurns(steps, meta)
+  let turnBudget = actions.options.toolBudget
   // Actions recorded this run. The model sees them so it can adapt and not repeat itself.
+  const privateSlots = privateResults()
   const takenActions = []
   // Effects already recorded this run. A repeated effect fails closed, as within a batch.
   const takenEffects = []
+  // Match automatic continuations by the source and envelope, never by the hidden text.
+  const effectOf = (connection, call, pipe) =>
+    pipe?.privateRead ? [connection, { ...call, body: pipe.privateRead }] : [connection, call]
+  // Recover the current run's effects after a wait, plus any preceding
+  // automatic PA turns. Neither an approval nor a wake permits a replay.
+  let previous = id
+  while (previous) {
+    const row = bus.one('SELECT metadata FROM events WHERE id=?', previous)
+    if (!row) break
+    const prior = JSON.parse(row.metadata)
+    if (chatTurn && prior.thread !== meta.thread) break
+    for (const { plan } of bus.all(
+      `SELECT plan FROM operations WHERE state IN ('executed','uncertain','dispatching')
+      AND (event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic='proposal.requested'))`,
+      previous,
+      previous
+    )) {
+      const { connection, call, external, pipe } = JSON.parse(plan)
+      if (call.tool === 'memory.note') {
+        const body = call.body?.match(/\nsaved: [^\n]+\n\n([\s\S]+)$/)?.[1]
+        if (body) takenEffects.push(body)
+      } else takenEffects.push(effectOf(external ? connection : undefined, call, pipe))
+    }
+    if (!chatTurn || !prior.round || prior.previous >= previous) break
+    previous = prior.previous
+  }
   const repeated = (effect) => takenEffects.some((previous) => isDeepStrictEqual(previous, effect))
   // Outcomes of this input's proposals, including earlier attempts after a restart.
   const priorProposals = bus
@@ -450,6 +492,21 @@ export async function runAgents({
   // Pre-run rejections belong to priorProposals; the notice covers deltas during the run.
   let seenRejected = rejectedTools()
   let ownerNotice
+  // A newer message can discuss or revise a pending decision. If it needs
+  // another one, retain the request, never an unapproved call for later dispatch.
+  function waitForApproval(decision) {
+    if (!(decision || chatTurn || meta.ownerCommand) || !actions.approvalBlocked()) return false
+    bus.transaction(() => {
+      bus.run("UPDATE events SET state='waiting_approval' WHERE id=?", id)
+      log({
+        actor,
+        ...decision,
+        progress: decision?.toolCall.args.progress,
+        outcome: 'Waiting for the outstanding approval in this chat.'
+      })
+    })
+    return true
+  }
   function inspectionFeedback(name, error) {
     const fallback =
       name === 'bash'
@@ -462,6 +519,7 @@ export async function runAgents({
     const plan = JSON.stringify({
       event: id,
       inspection: true,
+      pipe: step.pipe,
       call: { tool: name, ...args },
       sequence: readCount,
       sandbox: actions.options.sandbox,
@@ -471,6 +529,7 @@ export async function runAgents({
     })
     const token = digest(plan)
     bus.transaction(() => {
+      if (actions.approvalBlocked()) throw Error('Approval already pending')
       log(step)
       bus.run("INSERT INTO operations VALUES(?,?,'inspection',?,'pending',0)", token, id, plan)
       bus.run("UPDATE events SET state='done' WHERE id=?", id)
@@ -660,11 +719,11 @@ export async function runAgents({
 
   // Classify a batched response under current host policy. Returns host-authored
   // guidance when the whole response must be rejected, otherwise an ordered plan.
-  function batchPlan(calls, offered, pending, state) {
+  function batchPlan(calls, offered, pending) {
     const reject = (guidance) => ({ guidance })
     if (calls.some(({ name }) => terminalOnly.has(name)))
       return reject(
-        'reply, ask_user and no_action_needed end the response by themselves; never combine them with other calls.'
+        'reply, ask_user, waits and no_action_needed end the response by themselves; never combine them with other calls.'
       )
     for (let i = 0; i < calls.length; i++)
       for (let j = i + 1; j < calls.length; j++)
@@ -673,18 +732,11 @@ export async function runAgents({
     const plans = []
     const effects = []
     const readerFailures = []
-    const inspectionCalls = calls.filter(({ name }) => inspect.includes(name)).length
-    if (readCount + inspectionCalls > inspectionLimit)
-      return reject(
-        'The response needs more workspace inspections than remain. Use fewer calls or finish with existing evidence.'
-      )
-    let searchCalls = 0
-    let proposalCalls = 0
     let blocking = 0
     for (const item of calls) {
       const { name, args } = item
       const reason = name === 'ask' ? 'Ask the reader for a specific answer.' : args?.reason
-      if (!offered.some((t) => t.function.name === name)) return reject(unavailableTool(name, state))
+      if (!offered.some((t) => t.function.name === name)) return reject(unavailableTool())
       // Reader calls carry their own detailed checks, including the reason, so
       // their specific guidance reaches the model instead of this pre-check.
       if (!Object.hasOwn(readerTools, name) && !bounded(reason, 500))
@@ -692,7 +744,6 @@ export async function runAgents({
       if (name === 'search_inputs') {
         if (!searchRequestValid(args))
           return reject('Supply a search query up to 180 characters and a reason.')
-        searchCalls++
         plans.push({ kind: 'search', call: item })
         continue
       }
@@ -737,23 +788,20 @@ export async function runAgents({
       const { policy, guidance } = preflight(name, proposal)
       if (guidance) return reject(guidance)
       effects.push(effect)
-      proposalCalls++
       plans.push({ kind: 'proposal', call: item, proposal, effect, policy })
       if (policy === 'ask') blocking++
     }
     if (readerFailures.length) return reject(readerFailures.join(' '))
-    if (searchCalls + search.results.length > searchLimit)
-      return reject('The retained input search limit is reached. Use existing results or finish.')
-    const limit = worker || chatTurn ? 1 : actions.options.proposalLimit
-    if (proposalCalls > limit) return reject('The number of proposals is outside the allowed proposal limit.')
     if (blocking > 1)
       return reject(
         'At most one approval-requiring operation may be submitted per response. Keep one such call or finish.'
       )
-    if (blocking && (pending.length || actions.approvalBlocked()))
+    if (blocking && (pending.length || actions.approvalBlocked())) {
+      if (waitForApproval()) return { paused: true }
       return reject(
         'An approval is already pending for this input. Do not queue further approval-requiring calls; gather permitted evidence or finish.'
       )
+    }
     return { plans }
   }
   // Runs one classified batch. Independent, non-blocking work executes first;
@@ -808,6 +856,7 @@ export async function runAgents({
     if (staged.length) {
       acted = true
       const submitted = await actions.submit(staged.map((entry) => entry.proposal))
+      if (submitted === 'held' && waitForApproval()) return 'paused'
       if (submitted === 'held')
         ownerNotice =
           'This response contains more than one approval-requiring action, or an approval is already pending. At most one approval may be pending per input. Keep a single action or finish.'
@@ -820,17 +869,7 @@ export async function runAgents({
         )
           acted = false
         takenEffects.push(...staged.map((entry) => entry.effect))
-        staged.forEach(({ proposal }, i) => {
-          const { call, connection } = proposal
-          takenActions.push({
-            tool: call.tool,
-            outcome: !connection
-              ? 'Recorded'
-              : submitted[i]?.policy === 'allow'
-                ? delivery(submitted[i])
-                : 'Requested owner approval'
-          })
-        })
+        staged.forEach(({ proposal }, i) => takenActions.push(actionResult(proposal.call, submitted[i])))
       }
     }
     // 5. An Ask answer pauses the review on its owner decision.
@@ -840,6 +879,7 @@ export async function runAgents({
     for (const entry of plans)
       if (entry.kind === 'inspect' && entry.policy === 'ask') {
         if (actions.approvalBlocked()) {
+          if (waitForApproval()) return 'paused'
           ownerNotice =
             'An approval is already pending for this input. The inspection was not queued. Wait for the owner decision or finish.'
           continue
@@ -872,7 +912,7 @@ export async function runAgents({
     // Corrections repeat throughout the run; the model-turn budget limits retries.
     if (!eligible()) return false
     readerValidationError = guidance
-    log({ actor, outcome: guidance })
+    log({ actor, correctionKind: guidance === REPEATED_ACTION ? 'repeat' : 'validation', outcome: guidance })
     return true
   }
   // Validator messages are host-authored format guidance. Keep them intact;
@@ -882,14 +922,182 @@ export async function runAgents({
   const REPEATED_ACTION =
     'Do not repeat an action already recorded or proposed this run; choose different work or finish.'
   // Terminal calls end the response by themselves and are never batched.
-  const terminalOnly = new Set(['reply', 'ask_user', 'no_action_needed'])
+  const terminalOnly = new Set([
+    'reply',
+    'ask_user',
+    'no_action_needed',
+    'wait_for_approval',
+    'wait_for_event'
+  ])
   const inspect = Object.keys(inspections)
+  function privateInput(inputId, reference) {
+    try {
+      const content = inputId === originalId ? text : search.source(inputId).text
+      if (!Number.isSafeInteger(inputId) || content === undefined) throw Error()
+      return { content, previous: privateSlots.resolve(inputId, reference) }
+    } catch {
+      throw new PipeError(
+        'Use the current input or an earlier search result and a reference from this run on that input.'
+      )
+    }
+  }
+
+  async function privateWork(decision) {
+    const { name: to, args } = decision.toolCall
+    const name = 'pipe'
+    const { transform, inputId = originalId, reference } = args
+    if (!only(args, 'reason', 'transform', 'inputId', 'reference') || !multiline(transform, 3000))
+      throw new PipeError('Supply transform, optionally inputId and reference. A draft cannot send.')
+    const { content, previous } = privateInput(inputId, reference)
+    const effect = [to, inputId, transform, reference]
+    if (repeated(effect)) {
+      throw new PipeError(REPEATED_ACTION)
+    }
+    // Reserve a reader request before dispatch. No unchecked result goes in the trace.
+    log({ ...decision, tool: name, inputId, outcome: 'Request private reader work' })
+    let result
+    try {
+      const model = readers.normal
+      const wire = await api.complete(
+        model,
+        vault.read(model),
+        prompts.pipeSystem,
+        JSON.stringify({ to, transform, source: content, previous })
+      )
+      result = readerResult(to, wire)
+    } catch {
+      throw new PipeError(
+        'No private result prepared. The reader was unavailable or returned an invalid draft.'
+      )
+    }
+    if (!eligible() || !actions.options['reader.pipe']) return
+    search.check()
+    const outcome = to === 'private' ? 'Private result held' : 'Unsent draft saved in desktop Inputs'
+    const status = { tool: name, inputId, outcome }
+    if (to === 'private') status.reference = privateSlots.hold(inputId, result)
+    bus.transaction(() => {
+      if (to === 'email_draft')
+        bus.run(
+          'INSERT INTO reader_drafts(event,input,round,subject,body) VALUES(?,?,?,?,?)',
+          id,
+          inputId,
+          requestIndex,
+          result.subject,
+          result.body
+        )
+      log({ actor: 'reader', tainted: true, inputId, outcome })
+    })
+    takenActions.push(status)
+    takenEffects.push(effect)
+
+    return status
+  }
+
+  // Resolve the data flow here. The last ordinary call rejoins single-call
+  // dispatch so its validator, policy, approval and execution stay identical.
+  async function runPipe(call, tools, replacement) {
+    const steps = pipePlan(call.args, tools)
+    const { reason } = call.args
+    if (!bounded(reason, 500)) throw new PipeError(invalidReason)
+    if (replacement && steps.at(-1).name !== 'watched_edit')
+      throw new PipeError('Only a watched edit can replace an approval through pipe.')
+    const inputIds = []
+    let result, sourceId
+    for (const [i, step] of steps.entries()) {
+      if (!eligible() || !actions.options['reader.pipe']) return
+      search.check()
+      const stage = bindStep(step, result, reason)
+      const { name, args } = stage
+      const decision = { actor, agent: chat.name, reason, toolCall: stage }
+      if (sourceId !== undefined && args.inputId === undefined) args.inputId = sourceId
+      if (Object.hasOwn(readerTools, name) || name === 'private' || name === 'watched_edit')
+        inputIds[i] = args.inputId ?? originalId
+      if (name === 'private' || name === 'email_draft') {
+        const status = await privateWork(decision)
+        if (!status) return
+        if (i === steps.length - 1) return null
+        result = status.reference
+        sourceId = status.inputId
+      } else if (i === steps.length - 1) {
+        return {
+          call: name === 'watched_edit' ? { name: 'pipe', args } : stage,
+          pipe: pipeReview(steps, i, inputIds)
+        }
+      } else if (inspect.includes(name)) {
+        let policy
+        try {
+          policy = actions.checkInspection(name, args)
+        } catch (error) {
+          throw new PipeError(inspectionFeedback(name, error))
+        }
+        if (policy === 'ask') {
+          const next = steps[i + 1]
+          if (
+            name === 'read' &&
+            i + 2 === steps.length &&
+            next.name === 'email_send' &&
+            next.into === 'body' &&
+            next.select === undefined
+          ) {
+            // Validate the envelope now. Only the executor fills the owner preview.
+            const call = bindStep(next, '', reason)
+            const pipe = pipeReview(steps, i + 1, inputIds)
+            pipe.privateRead = { project: args.project, path: args.path }
+            readCount++
+            log({ ...decision, workspaceRead: true, outcome: 'Requested private read for email', policy })
+            return { call, pipe }
+          }
+          return { call: stage, pipe: pipeReview(steps, i, inputIds) }
+        }
+        readCount++
+        log({ ...decision, workspaceRead: true, outcome: 'Requested ' + name, policy })
+        try {
+          result = await actions.inspect(name, args)
+        } catch (error) {
+          throw new PipeError(inspectionFeedback(name, error))
+        }
+      } else if (name === 'search_inputs') {
+        if (!searchRequestValid(args)) throw new PipeError('Supply a search query of up to 180 characters.')
+        search.search(args)
+        result = search.results.at(-1)
+      } else {
+        if (
+          !(await askBatch({
+            prompts,
+            api,
+            vault,
+            bus,
+            id,
+            models,
+            history,
+            decision,
+            eligible,
+            search,
+            text,
+            fields,
+            originalId
+          }))
+        )
+          return
+        calls.push(stage)
+        const values = history.at(-1).map((x) => x.answer)
+        if (values.some((v) => v === 'Unknown' || v === 'Other'))
+          throw new PipeError('Reader answer uncertain. No later steps ran.')
+        result = values.length === 1 ? values[0] : values
+      }
+    }
+  }
   while (eligible()) {
-    if (requestIndex >= turnBudget) {
+    if (turnsUsed >= turnBudget) {
       const outcome = 'Stopped: turn budget of ' + turnBudget + ' reached.'
       const last = readerValidationError || workspaceResults.at(-1)?.result?.error
       const error = 'Turn limit reached. ' + (last || 'No final response was received.')
-      log({ actor, outcome, ...(chatTurn && { gate: 'answer', tainted: true, reply: error, error }) })
+      log({
+        actor,
+        budgetExhausted: true,
+        outcome,
+        ...(chatTurn && { gate: 'answer', tainted: true, reply: error, error })
+      })
       return takenActions.length
     }
     search.check()
@@ -917,13 +1125,23 @@ export async function runAgents({
     const state = {
       ...actions.context,
       ...(steering.length && { steering: [...steering] }),
-      proposalLimit: worker || chatTurn ? 1 : actions.options.proposalLimit,
       // Host-calculated accounting for the model's turn planning.
       turnBudget,
-      turnsUsed: requestIndex,
-      turnsRemaining: turnBudget - requestIndex,
-      inspectionsLeft: inspectionLimit - readCount,
-      searchesLeft: searchLimit - search.results.length,
+      turnsUsed,
+      turnsRemaining: turnBudget - turnsUsed,
+      currentTime: new Date().toISOString(),
+      elapsedSeconds: Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
+      requestTimeoutSeconds: actions.options.modelTimeoutMinutes * 60,
+      deadline: null,
+      actionResults: bus
+        .all(
+          `SELECT json_extract(plan,'$.call.tool') AS tool,state AS status FROM operations
+        WHERE event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic='proposal.requested')
+        ORDER BY event`,
+          id,
+          id
+        )
+        .map(({ tool, status }) => ({ tool, status })),
       ...(takenActions.length && { takenActions }),
       ...(priorProposals.length && { priorProposals }),
       ...(approvalPending.length && { approvalPending }),
@@ -958,21 +1176,27 @@ export async function runAgents({
           connections.push({ tool: 'files.edit', connection: editConnection, mode: 'ask' })
     const available = proposerTools({
       ...state,
+      editConnections: connections.filter((c) => c.tool === 'files.edit').map((c) => c.connection),
       options: actions.options,
       worker,
       memory: projects.includes('@memory') && actions.options['memory.note'] !== 'off',
       task: actions.options['projects.create_task'] !== 'off',
       jev: !!readers.jev
     })
-    const canInspect = readCount < inspectionLimit
-    available.push(
-      ...actionTools({ projects, ...actions, connections, actor }).filter(
-        (t) => canInspect || !inspect.includes(t.function.name)
+    available.push(...actionTools({ projects, ...actions, connections, actor }))
+    if (turnsUsed + 1 < turnBudget && (!worker || chatTurn || meta.ownerCommand))
+      available.push(
+        ...waitTools({
+          chat: chatTurn,
+          approval: approvalPending.length > 0,
+          event:
+            chatTurn &&
+            !approvalPending.length &&
+            actions.options['schedules.create'] !== 'off' &&
+            !bus.one('SELECT 1 FROM operations WHERE event=?', id)
+        })
       )
-    )
-    // Chat always ends with a visible answer or proposal. Cap automatic continuations.
-    const tools =
-      chatTurn && meta.round >= 3 ? available.filter(({ function: fn }) => fn.name === 'reply') : available
+    const tools = available
     const target = chatTurn && !meta.text ? undefined : revisionTarget(bus, id)
     const revisable = new Set()
     if (target)
@@ -993,7 +1217,9 @@ export async function runAgents({
         if (
           terminalOnly.has(fn.name) ||
           inspect.includes(fn.name) ||
-          Object.hasOwn(readerTools, fn.name) ||
+          (Object.hasOwn(readerTools, fn.name) &&
+            !(fn.name === 'pipe' && connections.some((c) => c.tool === 'files.edit'))) ||
+          fn.name === 'query_sql' ||
           fn.name === 'search_inputs'
         )
           continue
@@ -1033,23 +1259,30 @@ export async function runAgents({
     }
     log({
       proposerRequest: true,
+      startedAt,
       promptFiles: sources.map((name) => 'prompts/' + name + '.md'),
       ...(previousInput === state.input ? {} : { inputMessage: state.input, inputContext }),
       ...(chatTurn && { actor: 'pa' }),
-      ...(worker && { modelBinding: digest(JSON.stringify(chat)) }),
+      modelBinding: digest(JSON.stringify(chat)),
       agent: chat.name,
       ...(previousSystem === turnSystem ? {} : { system: turnSystem }),
       tools: tools.map((t) => t.function.name)
     })
     requestIndex++
+    turnsUsed++
     previousInput = state.input
     previousSystem = turnSystem
     actions.trackCall?.(undefined)
     const stats = {}
     const keyForDetail = id + '/' + requestIndex
     const pendingSteers = []
+    function acceptSteering() {
+      steering.push(...pendingSteers.map((item) => item.text))
+      turnsUsed = 0
+      turnBudget = actions.options.toolBudget
+    }
     const request = async () => {
-      if (requestIndex < turnBudget) (bus.steerable ??= new Map()).set(id, pendingSteers)
+      ;(bus.steerable ??= new Map()).set(id, pendingSteers)
       const live = (bus.streamingDetails ??= new Map())
       stats.onThinking = (text) => {
         const first = !live.has(keyForDetail)
@@ -1075,7 +1308,7 @@ export async function runAgents({
       })
     } catch (error) {
       if (pendingSteers.length) {
-        steering.push(...pendingSteers.map((item) => item.text))
+        acceptSteering()
         continue
       }
       // Never echo model-authored content; guidance is host-authored.
@@ -1102,7 +1335,7 @@ export async function runAgents({
     readerValidationError = undefined
     // Discard the entire stale response before validating or dispatching any call.
     if (pendingSteers.length) {
-      steering.push(...pendingSteers.map((item) => item.text))
+      acceptSteering()
       continue
     }
     rememberDetail(bus, id, requestIndex, stats.reasoning)
@@ -1114,20 +1347,23 @@ export async function runAgents({
         correct('Submit a replacement as a single call.')
         continue
       }
-      if (
-        toolCall.some((call) => call?.name === 'files_edit' && Object.hasOwn(call.args ?? {}, 'transform'))
-      ) {
-        correct('Submit a reader transform as a single files_edit call.')
+      if (toolCall.some((call) => call?.name === 'query_sql')) {
+        correct('Submit query_sql alone. Wait for its result before calling another tool.')
+        continue
+      }
+      if (toolCall.some((call) => call?.name === 'pipe')) {
+        correct('Submit pipe alone. Wait for its result before calling another tool.')
         continue
       }
       // Validate the entire response against current policy before any dispatch.
-      const plan = batchPlan(toolCall, tools, approvalPending, state)
+      const plan = batchPlan(toolCall, tools, approvalPending)
+      if (plan.paused) return takenActions.length
       if (plan.guidance) {
         if (correct(plan.guidance)) continue
         throw Error('Invalid proposal')
       }
       const status = await dispatchBatch(plan.plans)
-      // Chat and scheduled runs stay single-action; other reviews keep gathering.
+      // PA actions yield to the execution and approval continuation.
       if (status === 'paused' || ((chatTurn || worker) && status)) return takenActions.length
       continue
     }
@@ -1141,26 +1377,89 @@ export async function runAgents({
       replacement = target
       toolCall = { name: toolCall.name, args }
     }
+    let pipe
+    if (toolCall.name === 'pipe') {
+      try {
+        const resolved = await runPipe(toolCall, tools, replacement)
+        if (resolved === undefined) return takenActions.length
+        if (resolved === null) continue
+        pipe = resolved.pipe
+        toolCall = resolved.call
+      } catch (error) {
+        if (error instanceof PipeError) correct(error.message)
+        else if (error instanceof ReaderBatchError) correct(error.guidance)
+        else throw error
+        continue
+      }
+    }
     const { name, args } = toolCall
     const reason = name === 'ask' ? 'Ask the reader for a specific answer.' : args?.reason
     // Single calls and batches report the same recoverable problems: host-authored
     // guidance and another model turn. Reader calls validate their own arguments,
     // including the reason, inside readerPrep.
     const offered = tools.some((t) => t.function.name === name)
+    // Existing workspaces may still have the previous tool name in a custom prompt.
+    if (name === 'files_edit' && tools.some((t) => t.function.name === 'pipe')) {
+      correct(
+        'Use pipe with a watched_edit step, the matching connection and your editing instructions in transform.'
+      )
+      continue
+    }
     if (!offered || (!Object.hasOwn(readerTools, name) && !bounded(reason, 500))) {
-      if (!correct(offered ? name + ': ' + invalidReason : unavailableTool(name, state)))
+      if (!correct(offered ? name + ': ' + invalidReason : unavailableTool()))
         throw Error('Invalid proposer call')
       continue
     }
-    const decision = { actor, agent: chat.name, reason, toolCall }
+    const decision = { actor, agent: chat.name, reason, toolCall, pipe }
+    if (
+      ['reply', 'wait_for_approval', 'wait_for_event'].includes(name) &&
+      Object.hasOwn(args, 'progress') &&
+      (!chatTurn || !validProgress(args.progress))
+    ) {
+      correct('Progress is optional in PA chat. Include an objective and up to eight short items per list.')
+      continue
+    }
+    if (name === 'wait_for_approval') {
+      if (only(args, 'reason', 'progress') && waitForApproval(decision)) return takenActions.length
+      correct('Use wait_for_approval alone with a reason while a decision is pending.')
+      continue
+    }
+    if (name === 'wait_for_event') {
+      if (chatTurn && actions.waitForEvent(args, search)) return takenActions.length
+      correct(
+        'Choose one future UTC time, a current scoped input search match, or one open task in the chat project with read access.'
+      )
+      continue
+    }
+    if (name === 'query_sql') {
+      if (!validQuery(args)) {
+        correct(
+          'Supply query and reason only. Use one SELECT or WITH up to 4096 characters without internal semicolons.'
+        )
+        continue
+      }
+      const result = await search.sql(args.query).catch(() => null)
+      if (!eligible()) return takenActions.length
+      search.check()
+      log({
+        actor,
+        toolCall,
+        reason,
+        outcome: result
+          ? 'SQL · ' +
+            result.rows.length +
+            (result.rows.length === 1 ? ' row' : ' rows') +
+            (result.truncated ? ' (truncated)' : '')
+          : 'SQL unavailable or rejected'
+      })
+      if (!result)
+        correct('SQL unavailable or rejected. Check the schema, simplify the SELECT or use search_inputs.')
+      else workspaceResults.push({ name, args, result })
+      continue
+    }
     if (name === 'search_inputs') {
       if (!searchRequestValid(args)) {
         if (!correct('Invalid input search request; supply a query of up to 180 characters and a reason.'))
-          throw Error('Invalid proposal')
-        continue
-      }
-      if (search.results.length >= searchLimit) {
-        if (!correct('The retained input search limit is reached. Use existing results or finish.'))
           throw Error('Invalid proposal')
         continue
       }
@@ -1189,7 +1488,7 @@ export async function runAgents({
     }
     if (name === 'reply') {
       if (
-        !only(args, 'reason', 'message', 'withdrawApproval') ||
+        !only(args, 'reason', 'message', 'withdrawApproval', 'progress') ||
         typeof args.message !== 'string' ||
         !args.message.trim() ||
         args.message.length > 4000
@@ -1204,6 +1503,7 @@ export async function runAgents({
           ...decision,
           tainted: true,
           reply: args.message,
+          progress: args.progress,
           agent: chat.name,
           ...(chatTurn && {
             gate: 'answer',
@@ -1226,6 +1526,7 @@ export async function runAgents({
         continue
       }
       if (policy === 'ask' && actions.approvalBlocked()) {
+        if (waitForApproval()) return takenActions.length
         ownerNotice =
           'An approval is already pending for this input. The inspection was not queued. Wait for the owner decision or finish.'
         continue
@@ -1241,10 +1542,20 @@ export async function runAgents({
       continue
     }
     let proposal
-    // The privileged call contains instructions only. Never put reader text in
-    // the tool transcript, retry guidance, or the list of previous effects.
-    if (name === 'files_edit' && Object.hasOwn(args, 'transform')) {
-      const { connection, transform, inputId = originalId } = args
+    let previous
+    if (name === 'pipe') {
+      if (!actions.options['reader.pipe'] || !bounded(reason, 500)) {
+        correct('Pipe must be enabled and include a short reason.')
+        continue
+      }
+      const { connection, transform, inputId = originalId, reference, before, after } = args
+      const pipeFields = ['reason', 'inputId', 'transform', 'reference']
+      try {
+        previous = privateInput(inputId, reference).previous
+      } catch (error) {
+        correct(error.message)
+        continue
+      }
       const current =
         fileId &&
         inputId === originalId &&
@@ -1252,21 +1563,26 @@ export async function runAgents({
       const matched = search.results.some((r) =>
         r.matches.some((m) => m.id === inputId && m.editConnection && m.editConnection === connection)
       )
-      if (
-        !only(args, 'connection', 'transform', 'inputId', 'reason') ||
-        !multiline(transform, 3000) ||
-        (!current && !matched) ||
-        (!replacement && actions.approvalBlocked())
-      ) {
-        correct(
-          'Use transform alone with a current watched file or a search match and its editConnection. Wait for outstanding approvals.'
-        )
+      if ((!current && !matched) || (!replacement && actions.approvalBlocked())) {
+        if ((current || matched) && waitForApproval()) return takenActions.length
+        correct('Watched edits need the matching watcher and a free approval slot.')
         continue
       }
-      proposal = {
-        connection,
-        call: { tool: 'files.edit', transform, inputId },
-        step: { ...decision, tool: 'files.edit', outcome: 'Propose reader edit' }
+      const step = { ...decision, tool: 'files.edit', outcome: 'Propose watched edit' }
+      if (only(args, ...pipeFields, 'connection') && multiline(transform, 3000)) {
+        proposal = { connection, call: { tool: 'files.edit', transform, inputId, reference }, step }
+      } else if (current && only(args, 'connection', 'reason', 'before', 'after')) {
+        const call = { tool: 'files.edit', before, after }
+        try {
+          actions.validateOutput(connection, call)
+        } catch (error) {
+          correct(proposalGuidance(name, error.message))
+          continue
+        }
+        proposal = { connection, call, step }
+      } else {
+        correct('Supply transform alone or an exact before and after pair for the current file.')
+        continue
       }
     }
     try {
@@ -1285,7 +1601,8 @@ export async function runAgents({
     }
     if (proposal) {
       const { call, connection, step } = proposal
-      const effect = name === 'capture_observation' ? args.body : [connection, call]
+      if (pipe) proposal.pipe = pipe
+      const effect = name === 'capture_observation' ? args.body : effectOf(connection, call, pipe)
       if (repeated(effect)) {
         if (!correct(REPEATED_ACTION)) throw Error('Invalid proposal')
         continue
@@ -1293,7 +1610,6 @@ export async function runAgents({
       // Single and batched calls share one execution path. Every privileged role
       // obeys the connection mode: Allow delivers once staging commits, Ask waits.
       let held
-      let outcome = 'Recorded'
       const { policy, guidance } = preflight(name, proposal)
       // A rejected Dreamer maintenance plan must fail the job, as in app.submit.
       if (policy === 'off' && source === 'dream.run') {
@@ -1312,12 +1628,12 @@ export async function runAgents({
         const model = readers.normal
         let draft
         try {
-          draft = await actions.prepareReaderEdit(connection, call, model)
+          draft = await actions.prepareReaderEdit(connection, call, model, previous)
         } catch {
           correct('No reader edit prepared. File unavailable or invalid draft. Do not repeat this request.')
           continue
         }
-        if (!eligible()) return takenActions.length
+        if (!eligible() || !actions.options['reader.pipe']) return takenActions.length
         search.check()
         if (!draft) {
           log({ actor: 'reader', tainted: true, outcome: 'Reader returned the unchanged file' })
@@ -1334,23 +1650,29 @@ export async function runAgents({
           inputId: call.inputId
         })
       }
-      const staged = await actions.submit([proposal], replacement)
+      let staged
+      try {
+        staged = await actions.submit([proposal], replacement)
+      } catch (error) {
+        if (!(error instanceof PipeError)) throw error
+        correct(error.message)
+        continue
+      }
       if (replacement && staged === 'held') {
         correct(
           'Replacement not applied. The decision changed or the new plan was unavailable. Check current status or finish.'
         )
         continue
       }
+      if (staged === 'held' && waitForApproval()) return takenActions.length
       if (staged === 'held') held = true
-      else if (connection)
-        outcome = staged?.[0]?.policy === 'allow' ? delivery(staged[0]) : 'Requested owner approval'
       if (held)
         ownerNotice =
           'An approval is already pending for this input. This action was not queued. Wait for the owner decision or finish; do not queue further approval-requiring actions.'
       else {
         takenActions.push({
-          tool: call.tool,
-          outcome: replacement ? 'Replaced pending ' + replacement.tool : outcome
+          ...actionResult(call, staged[0]),
+          ...(replacement && { outcome: 'Replaced pending ' + replacement.tool })
         })
         takenEffects.push(effect)
       }
@@ -1392,6 +1714,7 @@ export async function runAgents({
     // One approval per input: an answer that needs approval never queues behind
     // an existing decision. Permitted evidence gathering may continue.
     if ((name === 'ask' || name === 'disclosure') && actions.approvalBlocked()) {
+      if (waitForApproval()) return takenActions.length
       ownerNotice =
         'An approval is already pending for this input. Answers requiring approval cannot be queued. Gather permitted evidence or finish.'
       continue
@@ -1629,6 +1952,7 @@ export async function askBatch({
         if (typeof value !== 'string' || !value.trim() || (!q.field && value.length > 4000))
           return reject(expected(q))
         pending.push({
+          pipe: decision.pipe,
           inputId: args.inputId ?? originalId,
           round,
           index,

@@ -24,7 +24,7 @@ export const types = {
     name: 'File / Folder Watcher',
     icon: toolIcons.watcher,
     outputs: {
-      'files.edit': 'Edit original watched file (current input only)',
+      'files.edit': 'Edit original watched file via Pipe',
       'files.create': 'Create text file',
       'folders.create': 'Create folder'
     },

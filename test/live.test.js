@@ -866,6 +866,10 @@ test('each round repairs only failed slots once and keeps validated answers', as
 
 test('each disabled reader tool is omitted and rejected before dispatch', async (t) => {
   const calls = [
+    {
+      name: 'pipe',
+      args: { reason: 'Prepare', steps: [{ name: 'email_draft', args: { transform: 'Draft a reply' } }] }
+    },
     askBatch([{ type: 'text', prompt: 'Reference?' }], 'text'),
     askBatch([{ type: 'text', field: 'note', prompt: 'Whole note?' }], 'text'),
     askBatch([{ type: 'date', prompt: 'When?' }]),
@@ -1177,10 +1181,12 @@ test('proposer sees workspace and a hidden email, and may finish immediately', a
   assert.ok('Personal memory and general tasks (default) · @memory/PROJECT.md' in markdown)
   assert.doesNotMatch(JSON.stringify(live.b.trace(id)), /Develop the assistant app/)
   assert.deepEqual(turns[0].tools, [
+    'pipe',
     'safetype',
     'ask',
     'disclosure',
     'search_inputs',
+    'query_sql',
     'capture_observation',
     'create_task',
     'no_action_needed',
@@ -2549,7 +2555,17 @@ test('a review continues after actions until it finishes', async (t) => {
   })
   await live.evaluate()
   assert.equal(turns.length, 3)
-  assert.deepEqual(turns[2].takenActions, [{ tool: 'projects.create_task', outcome: 'Recorded' }])
+  assert.deepEqual(turns[2].takenActions, [
+    {
+      tool: 'projects.create_task',
+      outcome: 'Requested owner approval',
+      status: 'pending',
+      changed: false,
+      approvalRequired: true,
+      project: '@memory',
+      title: 'Review invoice request'
+    }
+  ])
   const [op] = desk.app.pending()
   assert.equal(op.call.tool, 'projects.create_task')
   assert.equal(live.b.trace(id).event.state, 'done')
@@ -2983,36 +2999,6 @@ test('two approval-requiring actions are rejected; a single one proceeds', async
   assert.equal(note.call.tool, 'memory.note')
   assert.equal(desk.app.review(note.token, true), 'executed')
   assert.deepEqual(desk.app.pending(), [])
-})
-
-test('proposal limit controls distinct calls without requiring memory or a particular tool mix', async (t) => {
-  for (const limit of [1, 2, 3, 10]) {
-    let observed
-    const { live, desk } = agentSetup(t, {
-      proposerTurn: async (c, k, system, state) => {
-        observed = state.proposalLimit
-        if (state.takenActions?.length) return finish()
-        return ['Check the bill', 'Find the receipt', 'Reconcile the ledger'].map((title) => ({
-          name: 'create_task',
-          args: { title, project: '@memory', reason: 'Separate work' }
-        }))
-      }
-    })
-    const set = (value) =>
-      desk.dispatch('settings', { key: 'proposalLimit', value, base: desk.snapshot().config })
-    assert.equal(desk.app.options().proposalLimit, 2)
-    for (const invalid of [0, 11, 1.5, '3']) assert.throws(() => set(invalid))
-    // Auto-approved tasks keep batching meaningful; stacked owner approvals do not.
-    desk.dispatch('settings', {
-      key: 'projects.create_task',
-      value: 'allow',
-      base: desk.snapshot().config
-    })
-    set(limit)
-    await live.evaluate()
-    assert.equal(observed, limit)
-    assert.equal(live.app.files.tasks().length, limit < 3 ? 0 : 3)
-  }
 })
 
 test('an invalid later draft rolls back earlier proposals', async (t) => {
@@ -3472,7 +3458,7 @@ test('historical commands use current policy and bind fresh approvals after edit
   const [fresh] = desk.app.pending()
   assert.notEqual(fresh.token, old.token)
   assert.equal(await live.desktopDecision(old.token, true), 'closed')
-  assert.equal(turns.at(-1).state.turnBudget, 64)
+  assert.equal(turns.at(-1).state.turnBudget, 32)
   assert.equal(turns.at(-1).state.description, job.title)
   assert.equal(turns.at(-1).state.previousActivity[0].result, 'blocked')
   assert.ok(!turns.at(-1).tools.includes('read'))
@@ -3486,7 +3472,7 @@ test('historical commands use current policy and bind fresh approvals after edit
   assert.deepEqual(desk.snapshot().jobs, [])
 })
 
-test('a PA completion request gets one extra configured block, with a hard stop', async (t) => {
+test('every PA message gets exactly the configured turns regardless of wording', async (t) => {
   const remaining = []
   const { desk, live, add } = fixture(t, {
     proposerTurn: async (c, k, system, state) => {
@@ -3497,8 +3483,8 @@ test('a PA completion request gets one extra configured block, with a hard stop'
   add({ type: 'model', url: 'https://brain.test/v1', model: 'brain' })
   desk.dispatch('settings', { key: 'toolBudget', value: 2, base: desk.snapshot().config })
   const id = await live.chat('/finish the report')
-  assert.deepEqual(remaining, [4, 3, 2, 1])
-  assert.ok(live.b.trace(id).steps.some((step) => /turn budget of 4 reached/.test(step.outcome)))
+  assert.deepEqual(remaining, [2, 1])
+  assert.ok(live.b.trace(id).steps.some((step) => /turn budget of 2 reached/.test(step.outcome)))
   remaining.length = 0
   await live.chat('What is the status?')
   assert.deepEqual(remaining, [2, 1])
@@ -4057,6 +4043,7 @@ test('steering supersedes an in-flight call and after-yield messages wait in thr
     }
   })
   add({ type: 'model', model: 'chat', url: 'https://example.test/v1' })
+  desk.dispatch('settings', { key: 'toolBudget', value: 1, base: desk.snapshot().config })
   const first = live.chat('Find my flight')
   await started.promise
   const event = desk.snapshot().events.find((e) => e.work?.steerable)
@@ -4074,6 +4061,8 @@ test('steering supersedes an in-flight call and after-yield messages wait in thr
   release.resolve()
   await first
   assert.equal(status(), undefined)
+  assert.equal(requests[1].turnsRemaining, 1)
+  assert.equal(requests[1].turnsUsed, 0)
   assert.deepEqual(requests[1].steering, ['Just the date', 'Use local time'])
   assert.deepEqual(requests[1].inputSearch, [])
   assert.doesNotMatch(JSON.stringify(live.b.trace(event.id)), /discard me/)
@@ -4297,8 +4286,11 @@ test('sandbox watcher patches the original only after approval and rejects stale
       if (state.takenActions || state.readerValidationError) return finish()
       turns.push({ system, state, tools })
       return {
-        name: 'files_edit',
-        args: { connection, before: 'Tea', after: 'Coffee', reason: 'Update the shopping list' }
+        name: 'pipe',
+        args: {
+          reason: 'Update the shopping list',
+          steps: [{ name: 'watched_edit', args: { connection, before: 'Tea', after: 'Coffee' } }]
+        }
       }
     }
   })
@@ -4483,10 +4475,18 @@ test('watcher edits are scoped to one connection, cannot auto-run, and reject am
     proposerTurn: async (c, k, system, state, tools) => {
       if (state.readerValidationError) corrections.push(state.readerValidationError)
       if (state.takenActions || state.readerValidationError) return finish()
-      const edit = tools.find((t) => t.function.name === 'files_edit')
-      offered.push(edit?.function.parameters.properties.connection.enum)
+      const edit = tools.find(
+        (t) => t.function.name === 'pipe' && t.function.description.includes('watched_edit')
+      )
+      offered.push(edit?.function.parameters.properties.steps.items.properties.args.description)
       return edit
-        ? { name: 'files_edit', args: { connection, before: 'repeat', after: 'new', reason: 'Fix wording' } }
+        ? {
+            name: 'pipe',
+            args: {
+              reason: 'Fix wording',
+              steps: [{ name: 'watched_edit', args: { connection, before: 'repeat', after: 'new' } }]
+            }
+          }
         : finish()
     }
   })
@@ -4498,7 +4498,7 @@ test('watcher edits are scoped to one connection, cannot auto-run, and reject am
   writeFileSync(file, 'repeat repeat')
   await live.sync(connection)
   await live.evaluate()
-  assert.deepEqual(offered, [[connection]])
+  assert.ok(offered[0].endsWith('Watched connections: ' + connection))
   assert.equal(desk.app.pending().length, 0)
   assert.match(corrections[0], /Multiple matches.*surrounding text/)
   const rows = () =>
@@ -4528,7 +4528,13 @@ test('only the corrected watched edit reaches approval after an extra trailing h
     proposerTurn: async (c, k, system, state) => {
       if (state.takenActions) return finish()
       const before = state.readerValidationError ? 'fish' : 'fish\n\n\n-'
-      return { name: 'files_edit', args: { connection, before, after: 'tea', reason: 'Update list' } }
+      return {
+        name: 'pipe',
+        args: {
+          reason: 'Update list',
+          steps: [{ name: 'watched_edit', args: { connection, before, after: 'tea' } }]
+        }
+      }
     }
   })
   add({ type: 'model', url: 'https://example.test/v1', model: 'example' })

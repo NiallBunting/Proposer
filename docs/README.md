@@ -20,8 +20,10 @@ The [coverage review](SPEC-REVIEW.md) shows which parts of the brief work today.
 - [Working rules and commands](../AGENTS.md) maps features to code and checks.
 - [Bundled tool plugins](dev/plugins.md) covers registration, polling, outputs and restricted results.
 - [Follow an input](dev/input-flow.md) traces a fixture from receipt to a versioned task.
+- [Read-only SQL](dev/input-flow.md#read-only-sql) lists agent tables, access checks and query limits.
 - [Security invariants](dev/invariants.md) describes what each boundary must enforce and where to check it.
 - [Memory evaluation](dev/memory-eval.md) describes the reproducible ingestion/retrieval/reasoning baseline and the optional real-model run.
+- [Assistant evaluation](dev/testing.md#assistant-evaluation) covers scripted scenarios and optional model comparisons.
 - [Testing](dev/testing.md) covers isolated runs, failure cases and verification by subsystem.
 
 ## Design and scope

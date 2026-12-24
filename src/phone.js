@@ -3,7 +3,7 @@ import { phoneApprovals, phoneDecision, phoneSummary } from './phone-approvals.j
 import { toolLabel } from './tool-catalog.js'
 import { phoneHistory, phoneOriginal, sourceThread } from './phone-history.js'
 import { acknowledgeDisplay, displays } from './displays.js'
-import { alertAction } from './approval-labels.js'
+import { alertAction, pipeLabel } from './approval-labels.js'
 import { digest } from './policy.js'
 
 const inboxKey = (key) => digest(key).slice(0, 16)
@@ -82,7 +82,7 @@ function alertCards(app, reviewer) {
         ? 'Share held text · question ' + (item.index + 1)
         : alertAction(op.call.tool)
     alerts[inboxKey(key)] = {
-      title: title + ' · #' + event,
+      title: (op?.pipe || item?.pipe ? pipeLabel + ' · ' : '') + title + ' · #' + event,
       ...(reviewer && { ref, scopeRequired: !!contact })
     }
   }
@@ -96,6 +96,7 @@ function workspace(app, reviewer, request = {}) {
     const call = row.op?.call
     return {
       event: row.event,
+      ...((row.op?.pipe || row.item?.pipe) && { pipeLabel }),
       title: row.contact
         ? 'Share sender with Proposer?'
         : row.item
@@ -206,6 +207,7 @@ function sourceConversation(live, { thread, op, text, inlineReviews }) {
       steps.find((s) => s.actor === 'proposer' && s.reply)?.reply ??
       steps.findLast((s) => s.decision === 'no_action_needed')?.reason
     if (typeof reply === 'string') messages.push({ role: 'Proposer', text: reply })
+    if (turn.state === 'waiting_approval') messages.push({ role: 'Action', text: 'Waiting for approval' })
     if (['agent', 'after_yield'].includes(turn.state)) {
       active = true
       messages.push({
@@ -220,7 +222,11 @@ function sourceConversation(live, { thread, op, text, inlineReviews }) {
       )
         continue
       const preview = phoneSummary(app, row, true)
-      messages.push({ role: 'Action', text: 'Review · ' + preview.title, preview })
+      messages.push({
+        role: 'Action',
+        text: (preview.pipeLabel ? preview.pipeLabel + ' · ' : 'Review · ') + preview.title,
+        preview
+      })
     }
   }
   return { thread, title: 'Input #' + id + ' · Chat', messages, active, source: id }
@@ -231,7 +237,8 @@ export async function phoneRequest(live, request, expanded = true, reviewer = fa
   const { app } = live
   const { bus, files } = app
   let { op, thread, text } = request
-  if (expanded && reviewer && ['preview', 'decide'].includes(op)) return phoneDecision(live, request, originals)
+  if (expanded && reviewer && ['preview', 'decide'].includes(op))
+    return phoneDecision(live, request, originals)
   if (op === 'tasks') return { tasks: tasks(files) }
   if (expanded && op === 'workspace' && request.alertsOnly === true) return alertCards(app, reviewer)
   if (op === 'workspace')
@@ -252,8 +259,8 @@ export async function phoneRequest(live, request, expanded = true, reviewer = fa
         result.history.reviews = phoneApprovals(app)
           .filter((row) => row.event === id || children.some((c) => c.id === row.event))
           .map((row) => {
-            const { ref, title } = phoneSummary(app, row)
-            return { ref, title }
+            const { ref, title, pipeLabel } = phoneSummary(app, row)
+            return { ref, title: pipeLabel ? pipeLabel + ' · ' + title : title }
           })
       }
       return result
@@ -370,15 +377,23 @@ export async function phoneRequest(live, request, expanded = true, reviewer = fa
       const reviews = pending.filter((row) => events.some((event) => event.id === row.event))
       for (const row of reviews) {
         const preview = phoneSummary(app, row, true)
-        messages.push({ role: 'Action', text: 'Review · ' + preview.title, preview })
+        messages.push({
+          role: 'Action',
+          text: (preview.pipeLabel ? preview.pipeLabel + ' · ' : 'Review · ') + preview.title,
+          preview
+        })
       }
       if (!reviews.length && !active && (!reply || last.action === 'pending')) {
         const text =
-          last.action === 'pending'
-            ? reviewer
-              ? 'Review in Inbox'
-              : 'Review on your Mac'
-            : last.action || (last.state === 'disclosure' ? 'Review disclosure' : 'No reply recorded')
+          last.state === 'waiting_event'
+            ? 'Waiting for an event'
+            : last.state === 'waiting_approval'
+              ? 'Waiting for approval'
+              : last.action === 'pending'
+                ? reviewer
+                  ? 'Review in Inbox'
+                  : 'Review on your Mac'
+                : last.action || (last.state === 'disclosure' ? 'Review disclosure' : 'No reply recorded')
         messages.push({ role: 'Action', text })
       }
     }

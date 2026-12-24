@@ -1,3 +1,4 @@
+import { proposeWait } from './waits.js'
 import { checkInspection, inspectWorkspace } from './workspace-tools.js'
 import { watchedBinding, watchedSource } from './watched-edit.js'
 import { bindFile } from './jobs.js'
@@ -11,7 +12,7 @@ export function agentActions(live, actor, event, projects, extras) {
     checkInspection: (name, args) => checkInspection(app, live.home, scope, name, args),
     inspect: (name, args, approved) => inspectWorkspace(app, live.home, scope, name, args, approved),
     bindFile: (id, target) => bindFile(app, id, target),
-    async prepareReaderEdit(connection, { inputId, transform }, model) {
+    async prepareReaderEdit(connection, { inputId, transform }, model, previous) {
       const c = live.find(connection)
       if (execution.outputPolicy(connection, { tool: 'files.edit' }) !== 'ask')
         throw Error('Edit unavailable')
@@ -24,7 +25,7 @@ export function agentActions(live, actor, event, projects, extras) {
         model,
         live.vault.read(model),
         app.files.prompts.transformSystem,
-        JSON.stringify({ transform, content })
+        JSON.stringify({ transform, content, previous })
       )
       const draft = JSON.parse(wire)
       // The only reader-controlled value is the replacement. Bind both sides
@@ -51,9 +52,10 @@ export function agentActions(live, actor, event, projects, extras) {
     // Batch validation and staging share one policy decision.
     effectivePolicy: (proposal) =>
       proposal.connection
-        ? execution.outputPolicy(proposal.connection, proposal.call)
+        ? execution.outputPolicy(proposal.connection, proposal.call, proposal.pipe)
         : app.planCall(event, actor, proposal.call).policy,
     approvalBlocked: () => app.approvalBlocked(event),
+    waitForEvent: (args, search) => actor === 'pa' && proposeWait(app, event, args, search),
     // Single and batched calls share this execution path.
     submit: async (proposals, replacement) => {
       let staged
@@ -67,6 +69,11 @@ export function agentActions(live, actor, event, projects, extras) {
       }
       // Allow-mode outputs are delivered only after the staging transaction commits.
       for (const entry of staged) if (entry?.policy === 'allow') await execution.deliverAllowed(entry)
+      for (const entry of staged) {
+        entry.status = entry.token
+          ? (app.bus.one('SELECT state FROM operations WHERE token=?', entry.token)?.state ?? 'unknown')
+          : 'unchanged'
+      }
       return staged
     }
   }

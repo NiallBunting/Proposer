@@ -45,7 +45,7 @@ export function Row({ title, desc, children }) {
 export function outputAccess(options, key, enabled = true) {
   if (!enabled || options[key] === 'off' || (key === 'widgetScript' && options['notify.draw'] === 'off'))
     return 'No agent access'
-  if (key === 'files.edit') return 'Proposer · current watched input only'
+  if (key === 'files.edit') return 'Pipe · eligible watched inputs only'
   const roles = ['Proposer', 'Scheduled']
   if (key !== 'memory.add' || options['memory.maintain'] !== 'off') roles.push('Dreamer')
   if (options.chat) roles.push('PA chat')

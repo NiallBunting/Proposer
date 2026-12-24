@@ -89,3 +89,31 @@ watch to establish its baseline before creating two independent synthetic reques
 4. Disable approvals for the phone and create another request. Verify that the
    alert opens Inbox without decision buttons. Swiping it away must leave the
    request pending and reconnecting must not restore the dismissed alert.
+
+## Assistant evaluation
+
+Run `npm run assistant-eval` for the same eight scripted cases checked by
+`npm test`. Each gets a temporary workspace, synthetic data, disabled shell
+access and a delivery stub. The script drives task creation, duplicate checks,
+clarification, guarded search, a decline, two sequential approvals, hostile
+input and a newsletter. The search script deliberately takes four searches
+on separate turns before asking the reader for a number.
+
+Use a configured model to compare a candidate prompt directory with the
+bundled prompts. Set `ASSISTANT_EVAL_BASE_URL` and `ASSISTANT_EVAL_MODEL`
+and, if required, `ASSISTANT_EVAL_API_KEY`. Only use templates you are
+comfortable sending to that endpoint. Requests may incur charges.
+
+```sh
+npm run assistant-eval -- --real --out /tmp/baseline.json
+npm run assistant-eval -- --real --prompts ./candidate --out /tmp/candidate.json
+```
+
+Use the same template filenames as in `prompts/`. Missing templates fall
+back to bundled versions. The JSON contains metrics per scenario. Compare
+outcomes, unexpected approvals, unfinished work, exposure of the test marker,
+delivery attempts and exhausted budgets before comparing calls and latency.
+The context estimate divides counted characters by four and is approximate.
+A failing case sets a nonzero exit code. Review individual failures as the
+answer checks use patterns and can miss valid paraphrases. Repeat model runs
+to check variability. Scripted results only verify the host workflow.

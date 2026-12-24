@@ -93,8 +93,7 @@ about the current input or a search result. Ask accepts ordinary questions like
 “Can you quote the cancellation deadline?” The reader interprets the wording.
 Check quotes against the original before sharing. Ask inherits the previous Text setting.
 **Disclosure** requests the whole reader input. Leave it off if you only want
-focused answers. The prompt tells Proposer to avoid it for every question and
-never use it as a fallback. Both tools require approval before sharing.
+focused answers. Both tools require approval before sharing.
 Pending answers still need your decision.
 
 **Jev** controls structured choices, scores and probabilities when a Jev model is
@@ -106,6 +105,43 @@ For `add_memory`, `add_note`, `complete_task` and `schedule`, Allow skips approv
 Proposer still needs approval.
 Check **Settings → Proposer → Outputs** for agent access and the turn’s **Available tools**
 for what the model could actually call. Readers cannot publish or change the workspace.
+
+## Pipe
+
+**Settings → Proposer → Inputs → Pipe** controls tool chains. For example,
+an agent can read a list and pass the text straight into a write request.
+An Ask read normally stops the chain. Approving that read lets the agent
+see the result.
+
+**Emailing a file takes one approval** when an Ask read feeds the email body
+directly. The Mac prepares the complete text privately. Check the source,
+recipient, subject and body before approving the send. This read gives the
+agent no access to the contents. Even an Allow mailbox waits for this decision.
+Rejecting sends nothing. A changed file or revoked read permission blocks delivery.
+
+Look for **Pipe · Untrusted input** in Inbox, Overview and chat on desktop
+or Android. Open **Review** or expand the chat request and choose **Inspect pipe**.
+Check the steps in order, including which field feeds the next argument. Compare
+the step marked **For approval** with the exact change or text below. Steps marked
+**Skipped** won’t run when you approve. The warning applies to every pipe,
+including workspace reads. Other requests can also use untrusted information.
+
+Proposer, PA chat, Dreamer and scheduled workers can use private reader steps
+on the current source or a
+permitted input found by search. The configured reader provider sees the source
+and instructions. The calling agent receives status or an opaque reference.
+
+- Ask “Prepare a polite reply to Input #42 that acknowledges the complaint.
+  Leave it unsent.” Open **Inputs → Email draft** on the original item to read
+  and copy the subject and body. Verify the draft against the original. The
+  private draft step has no recipient or send action. The draft lives in the local journal and
+  expires with the source or requesting event.
+- An agent can ask the reader to extract details privately and pass the resulting
+  reference into a second Pipe call on the same input. This requires no disclosure
+  decision. The reference expires when the run ends or pauses. Use Ask to share
+  text with an agent.
+- A [watched edit](#view-proposer-chat) still needs the watcher's permission
+  and your approval of the exact change.
 
 ## Task permissions
 
@@ -263,7 +299,7 @@ Historical sender visibility is never inferred from today’s permissions.
 Rule-based processing has no model prompt.
 
 For a watched text file, you can ask Proposer to update the file that triggered the
-review. The watcher’s **Edit original watched file** tool (`files_edit`) accepts
+review. The `watched_edit` step in Pipe accepts
 one exact excerpt and its replacement for the current Markdown, TXT or CSV input.
 It also accepts a single transform instruction for the current file or a watched
 file found through input search. This works with Sandbox on. Choose Ask or Off
@@ -380,8 +416,7 @@ prevent that access. Turning Sandbox back on affects future calls.
 
 - **ls** shows a file’s size in bytes (like `wc -c`) or lists a folder’s contents
   with file sizes. **find** matches part of a path. **grep** searches literal
-  text. **read** opens a text file. **bash** runs a shell command. A review can
-  make up to eight inspection calls.
+  text. **read** opens a text file. **bash** runs a shell command.
 - **edit** replaces one exact match. **write** creates or replaces a text document
   in an existing folder.
 - **rm** moves one existing text file of up to 500 KB to workspace trash on the
@@ -428,24 +463,49 @@ processing history shows that guidance.
 Retry is unavailable after the original expires or when an operation already exists.
 Resolve any outstanding approval or uncertain delivery separately.
 
-## Proposal limit
+## Model turns and approvals
 
-Under **Settings → Proposer → General**, set **Maximum proposals per input**
-from 1 to 10. The default is 2. Choose 1 for a single proposal at a time.
-The limit is a ceiling. The assistant may propose fewer actions or none.
-The limit counts proposed actions, not information-gathering calls: searches,
-reader questions and allowed workspace reads may still be combined in one
-response, with at most one approval-requiring call.
+Set **Maximum model turns per review** under **Settings → Proposer → General**.
+The default is 32 and the range is 1–100. Each new message you send, including
+a steering correction or input follow-up, starts a fresh budget. Wording such
+as “finish” has no special effect. Automatic continuations and approval resumes
+use the turns left. Waiting for you spends no turns.
 
-For example, an order change might warrant a draft reply and a calendar update.
-A receipt might only merit a memory note. Review each proposal separately.
-If two proposals change the same file, approving the first closes the second.
-Review any new proposal separately. Reader questions, direct chat and scheduled jobs have
-their own limits.
+Each response costs one turn, even when it contains several independent calls.
+Searches, inspections and proposed actions have no separate count limits.
+Tool permissions, argument validation and privacy rules still apply.
 
-In the same settings, **Maximum model turns per review** (default 32, range 1–100)
-bounds one review. Every model response counts as one turn, however many
-independent calls it contains. Reader calls share that budget. Searches and workspace inspections have separate limits. A review
-continues after an action is recorded so the assistant can gather more evidence
-or act again until the goal is met or the budget runs out. Recorded actions keep
-their own approvals; a stopped review leaves them for you to review.
+Each PA thread or input conversation can have one outstanding model approval.
+For example, if a draft email is waiting for approval and you ask for a calendar
+change that also needs approval, the PA can wait. Once you decide, it can plan
+the calendar change using the latest information. Each change needs its own
+decision. A newer message supersedes a waiting follow-up. Other chats remain
+independent. You can still revise or withdraw the pending proposal.
+
+### Waiting for a decision or event
+
+If work depends on your decision, `wait_for_approval` pauses the worker until
+the outstanding review ends. It creates no second proposal. The worker sees
+the recorded result when it resumes. If nothing depends on the decision, it
+can finish immediately.
+
+In PA chat you can also ask to resume once on a specific event. Review the
+condition before approving `wait_for_event`. Turning off schedule creation
+disables this option. Even with Allow, each event wait needs approval.
+
+- **Time** — “Resume on 3 May 2028 at 10 am UTC.” The proposal uses an absolute
+  UTC timestamp such as `2028-05-03T10:00:00Z`.
+- **Task** — “Resume when I check off Compare fares.” The PA needs read access
+  and one open task with that exact title in the selected project's TASKS.md.
+  Renaming, removing or duplicating the task can invalidate the wait.
+- **Input** — “Find my reservation email and resume on the next email on that
+  account mentioning Alderbrook.” Review the reference input number and optional
+  literal phrase. This matches the connection and input type. Anyone sending to
+  that account could match. The PA gets the new input number and must use the
+  usual guarded tools to inspect it.
+
+The app or daemon checks conditions while running and picks up saved waits
+after restart. It can catch an input that arrived after the proposal while
+you were deciding. A new message in the chat supersedes the wait. Archiving
+the chat or losing access can also cancel it. A wake spends the remaining
+turn budget and grants no permission for subsequent actions.

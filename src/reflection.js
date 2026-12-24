@@ -45,6 +45,47 @@ function evidence(b, row) {
   }
 }
 
+// Count only host-observed signals in the same role, scope and model.
+function patterns(bus, rows) {
+  const counts = {
+    reviews: rows.length,
+    invalidCalls: 0,
+    repeatedActions: 0,
+    exhausted: 0,
+    conflicts: 0,
+    recovered: 0,
+    declined: 0
+  }
+  for (const row of rows) {
+    const steps = bus
+      .all('SELECT detail FROM trace WHERE event=? ORDER BY rowid', row.id)
+      .map((r) => JSON.parse(r.detail))
+    let corrected = false
+    for (const step of steps) {
+      if (step.correctionKind) {
+        counts[step.correctionKind === 'repeat' ? 'repeatedActions' : 'invalidCalls']++
+        corrected = true
+      }
+      if (step.budgetExhausted) counts.exhausted++
+    }
+    const states = bus.all(
+      `SELECT state FROM operations WHERE event=? OR event IN
+      (SELECT id FROM events WHERE parent=? AND topic='proposal.requested')`,
+      row.id,
+      row.id
+    )
+    counts.declined += steps.filter((s) => s.actor === 'owner' && s.state === 'rejected').length
+    counts.conflicts += states.filter((s) => s.state === 'conflict').length
+    if (
+      corrected &&
+      !steps.some((s) => s.budgetExhausted) &&
+      (steps.some((s) => s.reply && !s.error) || states.some((s) => s.state === 'executed'))
+    )
+      counts.recovered++
+  }
+  return counts
+}
+
 // Reuse the ordinary edit contract without offering any other workspace tools.
 async function review(live, row, model, input, promptFiles, allowed) {
   const { app, b } = live
@@ -151,13 +192,36 @@ export async function reflectDue(live) {
     if (!turns.at(-1).promptFiles.length) return false
     promptFiles = [...new Set(turns.flatMap((t) => t.promptFiles))]
     const systems = [...new Set(turns.map((t) => t.system))]
+    const sample = chat
+      ? b.all(
+          `SELECT id FROM events WHERE topic='chat.received' AND id<=?
+        AND json_extract(metadata,'$.thread')=? AND json_extract(metadata,'$.model')=?
+        AND json_extract(metadata,'$.project')=? ORDER BY id DESC LIMIT 20`,
+          row.id,
+          thread,
+          row.model,
+          meta.project
+        )
+      : b.all(
+          `SELECT e.id FROM events e WHERE e.topic=? AND e.id<=?
+          AND json_extract(e.metadata,'$.connection') IS ? AND json_extract(e.metadata,'$.worker') IS ?
+          AND EXISTS(SELECT 1 FROM trace t WHERE t.event=e.id AND json_extract(t.detail,'$.modelBinding')=?)
+          ORDER BY e.id DESC LIMIT 20`,
+          row.topic,
+          row.id,
+          meta.connection ?? null,
+          meta.worker ?? null,
+          row.model
+        )
+    const summary = patterns(b, sample)
     const input = JSON.stringify({
       role,
+      patterns: summary,
       'SOUL.md': app.files.read('SOUL.md', '@memory').slice(0, 12000),
       systems,
       turns: turns.map((t) => ({ ...t, system: systems.indexOf(t.system) }))
     })
-    report = await review(live, row, model, input, promptFiles, allowed)
+    report = { ...(await review(live, row, model, input, promptFiles, allowed)), patterns: summary }
   } catch {
     report = {
       reflection: 'Reflection unavailable. Check the model connection, response format and SOUL.md.'

@@ -1,3 +1,4 @@
+import { currentWake, resumeWaits } from './waits.js'
 import { queueReflection, reflectDue } from './reflection.js'
 import { OperationExecutor } from './execution.js'
 import { agentActions } from './agent-actions.js'
@@ -346,6 +347,21 @@ export class Live {
     this.agentsBusy = true
     try {
       const models = activeModels(this.app.files.connections())
+      resumeWaits(this.app)
+      // Replan only the latest waiting request after its decision slot clears.
+      // The journal survives restart, and no model turns are spent polling.
+      for (const row of this.b.all("SELECT * FROM events WHERE state='waiting_approval'")) {
+        const latest =
+          row.topic === 'chat.received'
+            ? this.latestChat(JSON.parse(row.metadata).thread, row.id)
+            : !this.b.one(
+                "SELECT 1 FROM events WHERE parent=? AND topic='proposer.command' AND id>?",
+                row.parent ?? row.id,
+                row.id
+              )
+        if (latest && pendingApproval(this.b, row.id)) continue
+        this.b.run('UPDATE events SET state=? WHERE id=?', latest ? 'agent' : 'done', row.id)
+      }
       const queued = this.b.all(
         "SELECT * FROM events WHERE state IN ('agent','after_yield') ORDER BY id LIMIT 10"
       )
@@ -373,6 +389,7 @@ export class Live {
           this.b.run("UPDATE events SET state='done' WHERE id=?", event.id)
           if (
             !this.app.options().chat ||
+            (meta.wake && !currentWake(this.app, event, meta)) ||
             !this.b.one(
               'SELECT id FROM threads WHERE id=? AND archived=0 AND project=?',
               meta.thread,
@@ -405,8 +422,7 @@ export class Live {
         const grants = this.app.extraFiles()
         const { options, refresh } = turnPolicy(this.app)
         const source = this.find(meta.connection)
-        const cancelled = () =>
-          this.b.one("SELECT 1 FROM events WHERE id=? AND state='cancelled'", event.id)
+        const cancelled = () => this.b.one("SELECT 1 FROM events WHERE id=? AND state='cancelled'", event.id)
         if (cancelled()) continue
         const eligible = () =>
           !cancelled() &&
@@ -593,7 +609,11 @@ export class Live {
               projects
             })
             if (cancelled()) continue
-            if (!worker || dreaming) queueReflection(this, event.id, models.chat)
+            if (
+              (!worker || dreaming) &&
+              !this.b.one("SELECT 1 FROM events WHERE id=? AND state='waiting_approval'", event.id)
+            )
+              queueReflection(this, event.id, models.chat)
             // Actions are submitted as they are recorded. Only the eligibility report remains.
             if (!eligible()) this.b.log(event.id, { outcome: 'Review stopped because permissions changed' })
           } else this.b.log(event.id, { outcome: 'Agent review disabled or scope changed' })
@@ -963,7 +983,8 @@ export class Live {
         this.b.log(id, { actor: 'pa', outcome: 'Settings changed. Retrying with current permissions.' })
         await assistantTurn(this, event)
       }
-      queueReflection(this, id, model, JSON.parse(event.metadata).thread)
+      if (this.b.one('SELECT state FROM events WHERE id=?', id).state !== 'waiting_approval')
+        queueReflection(this, id, model, JSON.parse(event.metadata).thread)
     } catch (error) {
       this.b.log(id, {
         actor: 'pa',
@@ -977,7 +998,12 @@ export class Live {
       this.b.onStep?.()
       this.busy.delete(model.id)
     }
-    if (this.b.one("SELECT event FROM operations WHERE event=? AND state='executed'", id))
+    if (
+      this.b.one(
+        "SELECT event FROM operations WHERE event=? AND state='executed' AND json_type(plan,'$.wait') IS NULL",
+        id
+      )
+    )
       await this.continueChat(id)
     return id
   }
@@ -987,11 +1013,14 @@ export class Live {
   }
 
   async continueChat(eventId) {
-    const event = this.b.one('SELECT * FROM events WHERE id=?', eventId)
+    let event = this.b.one('SELECT * FROM events WHERE id=?', eventId)
+    if (event.topic === 'proposal.requested')
+      event = this.b.one('SELECT * FROM events WHERE id=?', event.parent)
     const meta = JSON.parse(event.metadata)
     if (
       event.topic === 'chat.received' &&
-      meta.round < 3 &&
+      this.app.chatTurns(event.id) < this.app.options().toolBudget &&
+      !pendingApproval(this.b, event.id) &&
       meta.model &&
       this.app.options().chat &&
       this.app.modelActive(meta.model) &&

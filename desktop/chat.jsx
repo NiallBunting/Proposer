@@ -1,4 +1,4 @@
-import { CallFields, ScheduleChange } from './approval.jsx'
+import { PipeReview, CallFields, ScheduleChange } from './approval.jsx'
 import { toolIcons } from './tool-icons.js'
 import { activeModels } from '../src/models.js'
 import React, { useEffect, useState, useRef, useMemo, useSyncExternalStore } from 'react'
@@ -146,10 +146,13 @@ export function Decision({ op, app }) {
         <ShieldCheck />
         {watched
           ? `Edit original watched file · Input #${op.input}`
-          : schedule
-            ? 'Create schedule'
-            : op.call.tool}
+          : op.wait
+            ? 'Pause and resume this chat'
+            : schedule
+              ? 'Create schedule'
+              : op.call.tool}
       </h2>
+      <PipeReview pipe={op.pipe} />
       {schedule ? (
         <ScheduleChange op={op} name={app.name} />
       ) : watched ? (
@@ -162,7 +165,7 @@ export function Decision({ op, app }) {
         <>
           <p>{op.destination || app.name(op.call.project) + ' / ' + op.file}</p>
           <pre>
-            {op.external || op.inspection || op.call.tool.startsWith('notify.')
+            {op.wait || op.external || op.inspection || op.call.tool.startsWith('notify.')
               ? JSON.stringify(op.call, null, 2)
               : op.after}
           </pre>
@@ -272,7 +275,9 @@ export function ChatNav({ app, Icon, opening, create }) {
               const count = pending.filter((p) =>
                 events.some(
                   (e) =>
-                    e.id === p.event && e.topic === 'chat.received' && (e.metadata.thread || 'main') === t.id
+                    e.id === (p.input ?? p.event) &&
+                    e.topic === 'chat.received' &&
+                    (e.metadata.thread || 'main') === t.id
                 )
               ).length
               return (
@@ -601,6 +606,7 @@ export default function Chat({ app, opening }) {
               const ops = pending.filter(
                 (o) =>
                   o.event === e.id ||
+                  (!source && o.input === e.id) ||
                   e.trace?.children.some((c) => c.topic === 'proposal.requested' && c.id === o.event)
               )
               return (
@@ -653,6 +659,14 @@ export default function Chat({ app, opening }) {
                       .map((report) => (
                         <details key={event.id} className="chatWork selfReflection">
                           <summary>Self Reflection</summary>
+                          {report.patterns && (
+                            <p>
+                              Across {report.patterns.reviews} recent runs · {report.patterns.invalidCalls}{' '}
+                              invalid calls · {report.patterns.repeatedActions} repeats ·{' '}
+                              {report.patterns.recovered} recoveries · {report.patterns.conflicts} conflicts ·{' '}
+                              {report.patterns.exhausted} turn limits
+                            </p>
+                          )}
                           <Reflection report={report} app={app} />
                         </details>
                       ))
@@ -665,6 +679,36 @@ export default function Chat({ app, opening }) {
                       decide={(token, approve) => run('disclose', { id: e.id, token, approve })}
                     />
                   ))}
+                  {turn.events.flatMap((event) =>
+                    event.steps
+                      .filter((s) => s.progress)
+                      .map((s, index) => (
+                        <details className="chatWork" key={event.id + '-progress-' + index}>
+                          <summary>Progress · {s.progress.objective}</summary>
+                          {Object.entries(s.progress)
+                            .filter(([, items]) => Array.isArray(items) && items.length)
+                            .map(([field, items]) => (
+                              <div key={field}>
+                                <strong>{field[0].toUpperCase() + field.slice(1)}</strong>
+                                <ul>
+                                  {items.map((item, i) => (
+                                    <li key={i}>{item}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            ))}
+                        </details>
+                      ))
+                  )}
+                  {e.state === 'waiting_event' && (
+                    <div className="outcome">
+                      Waiting · {e.steps.findLast((s) => s.tool === 'wait_for_event')?.outcome}. Send a new
+                      message to supersede this wait.
+                    </div>
+                  )}
+                  {e.state === 'waiting_approval' && (
+                    <div className="outcome">Waiting for the earlier approval in this chat.</div>
+                  )}
                   {reply && <div className="bubble">{reply}</div>}
                   {e.trace?.operations
                     .filter((op) => op.state !== 'pending')

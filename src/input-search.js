@@ -1,6 +1,7 @@
 import { editableCapture } from './watched-edit.js'
 import { fileIdentity } from './jobs.js'
 import { fileContext } from './file-input.js'
+import { querySnapshot, workspaceRows } from './agent-sql.js'
 import { digest } from './policy.js'
 
 // Sparse local term vectors. No external embedding service or second retained corpus.
@@ -38,10 +39,6 @@ export function inputAllowed(row, connections, config, project) {
   )
 }
 
-// A review retains at most this many searches; the model sees the remainder.
-export const searchLimit = 3
-
-// Argument shape only; the retained-search count is checked where results live.
 export function searchRequestValid(args) {
   return (
     !!args &&
@@ -62,6 +59,7 @@ export function inputSearch(app, id, models, project) {
     WHERE (e.id<(SELECT id FROM caller) OR (e.topic='plugin.input' AND e.id IN
       (SELECT json_extract(detail,'$.resultInput') FROM trace WHERE event=(SELECT id FROM caller))))
     AND e.topic IN ('email.received','file.changed','plugin.input','calendar.changed')`
+  let summaryStatement
   const past = bus.trace(id).steps.filter((s) => s.inputSearch)
   if (past.some((s) => s.binding !== binding)) throw Error('Search destination changed')
   const results = past.map(({ inputSearch: r }) => ({
@@ -75,14 +73,26 @@ export function inputSearch(app, id, models, project) {
     if (!inputAllowed(row, connections, config, project)) throw Error('Input unavailable')
     return row
   }
+  // Expiry can remove a summary while the original input still exists.
+  // Model, source and project bindings are rechecked by the turn's eligible().
+  const expirations = () => bus.one("SELECT count(*) AS n FROM events WHERE topic='expired'").n
+  let sqlScope
   function check() {
+    if (sqlScope) {
+      const options = app.options()
+      if (
+        (sqlScope.tasks && !(options.workspaceTools && options.workspaceRead === 'allow')) ||
+        expirations() !== sqlScope.expired
+      )
+        throw Error('SQL context changed')
+    }
     if (!results.length) return
     const connections = app.files.connections(),
       config = app.options()
     for (const inputId of new Set(ids())) lookup(inputId, connections, config)
   }
   function search(args) {
-    if (results.length >= searchLimit || !searchRequestValid(args)) throw Error('Invalid input search')
+    if (!searchRequestValid(args)) throw Error('Invalid input search')
     const query = terms(args.query)
     const ranked = []
     const connections = app.files.connections(),
@@ -133,14 +143,59 @@ export function inputSearch(app, id, models, project) {
       outcome: 'Input search · ' + matches.length + ' matches'
     })
   }
-  function match(inputId) {
-    const row = bus.one(
+  function releasedSummary(inputId) {
+    summaryStatement ??= bus.db.prepare(
       `SELECT i.history,s.round,s.slot FROM shared_summaries s JOIN interviews i ON i.event=s.event
-        WHERE s.input=? AND i.binding=? ORDER BY s.event DESC,s.round DESC,s.slot DESC LIMIT 1`,
-      inputId,
-      binding
+        WHERE s.input=? AND i.binding=? ORDER BY s.event DESC,s.round DESC,s.slot DESC LIMIT 1`
     )
+    const row = summaryStatement.get(inputId, binding)
     const summary = row && JSON.parse(row.history)[row.round - 1][row.slot].answer
+    return typeof summary === 'string' ? summary : null
+  }
+  // Project before crossing into the query worker. Even a predicate, join
+  // or aggregate must never be evaluated against hidden columns or rows.
+  async function sql(query) {
+    const connections = app.files.connections(),
+      options = app.options()
+    const inputs = []
+    let bytes = 0
+    for (const row of bus.db
+      .prepare(
+        `SELECT e.id,e.topic,e.created,e.metadata FROM events e
+      JOIN quarantine q ON q.event=e.id WHERE e.id<? AND
+      e.topic IN ('email.received','file.changed','plugin.input','calendar.changed')
+      ORDER BY e.id DESC`
+      )
+      .iterate(id)) {
+      if (!inputAllowed(row, connections, options, project)) continue
+      const sender = options.sender && row.topic === 'email.received' && JSON.parse(row.metadata).sender
+      const fields = [
+        row.id,
+        row.topic,
+        row.created,
+        typeof sender === 'string' && /^[a-f0-9]{32}@[a-f0-9]{32}$/.test(sender) ? sender : null,
+        releasedSummary(row.id)
+      ]
+      bytes += Buffer.byteLength(JSON.stringify(fields))
+      if (inputs.length >= 10000 || bytes > 4000000) return null
+      inputs.push(fields)
+    }
+    const { projects, tasks, tasksAvailable } = workspaceRows(
+      app,
+      project,
+      options,
+      new Set(inputs.map((row) => row[0]))
+    )
+    if (bytes + Buffer.byteLength(JSON.stringify([projects, tasks])) > 4000000) return null
+    const expired = expirations()
+    const result = await querySnapshot(query, { inputs, projects, tasks })
+    if (!result) return null
+    sqlScope ??= { expired }
+    sqlScope.tasks ||= tasksAvailable
+    return { ...result, tasksAvailable }
+  }
+  function match(inputId) {
+    const summary = releasedSummary(inputId)
     const result = summary ? { id: inputId, summary } : { id: inputId }
     const file = bus.one(select + " AND e.id=? AND e.topic='file.changed'", id, inputId)
     if (file && inputAllowed(file, app.files.connections(), app.options(), project)) {
@@ -168,5 +223,5 @@ export function inputSearch(app, id, models, project) {
   function read(inputId) {
     return source(inputId).text
   }
-  return { results, check, search, read, source }
+  return { results, check, search, read, source, sql }
 }

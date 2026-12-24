@@ -70,9 +70,45 @@ then recorded as policy, not as an owner decision. See the
 [isolation tests](../../test/isolation.test.js), which trace randomly generated canaries
 through both sides of the boundary.
 
+## Private reader results
+
+[Pipe](../../src/pipe.js) checks offered calls and argument bindings before
+dispatch. Workspace inspections, searches and validated Jev or SafeTypes
+answers can feed later calls. Bash and nesting are excluded. A missing field,
+uncertain answer or approval request stops the chain. An approved inspection
+resumes the agent with its result and grants no subsequent action. The final
+call follows ordinary validation and policy. See [chain tests](../../test/pipe.test.js).
+
+For `read → email_send.body` with an Ask read, only the host resolves the file.
+The agent supplies the envelope. The [executor](../../src/execution.js) stages
+the complete body in the local approval plan, outside model history and the trace.
+Send must be enabled and always waits for approval in this case. Dispatch checks
+the current read scope and exact file text against that plan. This exception
+does not cover recipients, arbitrary transforms or other destinations.
+
+The host binds the [pipe summary](../../src/pipe.js) to the operation plan
+or held disclosure before computing its approval token. The inspector shows
+tool names, bindings, selected source arguments and the step requesting approval.
+Private handles and intermediate payloads stay out of the summary. Phone alerts
+carry the warning only. Review access is required to inspect the chain.
+
+A [private reader](../../src/reader-pipe.js)
+response cannot choose an operation, recipient, address or file. The host
+validates the closed response for each destination. Private text lives in
+a per-run map. Its HMAC covers the source ID and a fresh slot with a random
+run key. Identical text yields different handles, preventing equality probes.
+Only another Pipe request for the same eligible input can resolve a handle.
+The reference cannot unmask a sender, release text or grant permission.
+
+The owner-only `reader_drafts` table holds email subjects and bodies outside
+search, model history, phone views and general snapshots. Desktop shows draft
+presence and fetches text in the input detail. Retention deletes drafts with
+either source or caller. Treat the journal as local plaintext. See the
+[Pipe tests](../../test/reader-pipe.test.js).
+
 ## Private watched edits
 
-A `files_edit` transform binds a single current capture or an in-scope search
+A `watched_edit` step binds a single current capture or an in-scope search
 match to the original watcher. Only the host builds the patch. The Reader can
 supply one replacement string, with no path, tool or authority. The exact pair
 of strings lives in the local owner approval plan. Keep both out of trace
@@ -286,11 +322,13 @@ their original content digest and, for removals, file identity. A mismatch or
 unreadable target closes the operation as a conflict. The journal keeps the old
 plan and a fixed feedback message without file contents. Eligible input reviews
 resume within their existing turn budget. Only the latest active PA turn can
-continue automatically, within the usual continuation limit. A retry goes through
+continue automatically, within the remaining turn budget. A retry goes through
 normal planning and permission checks.
 
 At most one outstanding model-requested human approval may exist
-per input and its entire event tree. Commands, staged proposals and
+per input and its entire event tree. PA messages have separate roots,
+so the gate includes every root in the same thread and its descendants.
+Commands, staged proposals and
 outputs may attach to descendant events at any depth; the gate
 resolves the original root input and counts every descendant,
 however deep the operation is nested or which related event
@@ -401,9 +439,10 @@ never silently fail the review or execute any part of a batch.
 
 Never include rejected quarantined content in correction guidance.
 
-Model retries count against the turn budget. A direct owner completion request can double
-the configured budget once per review. Scheduled instructions, reader answers and tool
-results cannot extend it. Inspection and search limits remain independent.
+Corrections spend model turns. New owner messages reset the configured budget.
+Automatic continuations, approval decisions, scheduled instructions, reader
+answers and tool results cannot reset it. No separate quotas apply to the
+number of searches, inspections or proposed actions.
 
 A manual schedule follow-up retains the original conversation and binds new work to the
 current schedule revision, including absence. Recheck that binding at execution. Never
@@ -513,3 +552,19 @@ transaction and rechecks external calls at dispatch. On restart it marks
 interrupted browser reads failed and other interrupted dispatches uncertain.
 Phone cards return after settlement so the model follow-up can run separately.
 Desktop decisions wait for that follow-up.
+
+## Suspended requests
+
+An approval wait references the existing decision. An event wait stores one
+condition in the approved operation. The host checks the model, thread,
+project, remaining budget and permissions when arming and waking. A task
+binds the checkbox text including provenance. An input binds a guarded search
+match, connection revision, topic and journal position. Historical imports
+and result events cannot trigger it. Literal matching runs inside the host.
+Only the matching ID reaches the PA. A match is untrusted evidence.
+
+Closing the wait and publishing its continuation share a transaction.
+The queued worker checks the binding again. No trigger stores a command.
+Model progress and recent owner corrections can outlive a shortened history
+window in the retained journal. Neither substitutes for an operation result,
+permission check or owner decision.

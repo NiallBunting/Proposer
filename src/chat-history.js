@@ -29,7 +29,17 @@ function read(bus, row) {
   const results = steps
     .filter((s) => s.resultInput)
     .map((s) => s.tool + ' result saved as input #' + s.resultInput)
+  // A PA response may stage several proposals. Surface child outcomes without
+  // copying arguments or private reader material into the next request.
+  const actions = bus.all(
+    `SELECT json_extract(plan,'$.call.tool') AS tool,state AS status FROM operations
+    WHERE event=? OR event IN (SELECT id FROM events WHERE parent=? AND topic='proposal.requested') ORDER BY event`,
+    row.id,
+    row.id
+  )
+  if (actions.length > 1) for (const item of actions) results.push(item.tool + ': ' + item.status)
   return {
+    ...(actions.length && { actions }),
     user: [
       JSON.parse(row.metadata).text,
       ...steps.filter((s) => s.actor === 'owner' && s.steer).map((s) => s.steer)

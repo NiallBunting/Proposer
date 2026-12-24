@@ -1,4 +1,11 @@
-import { actionTools, connectionTools, inspections, proposerTools, readerTools } from './tool-definitions.js'
+import {
+  waitTools,
+  actionTools,
+  connectionTools,
+  inspections,
+  proposerTools,
+  readerTools
+} from './tool-definitions.js'
 import { internal, outputs } from './tool-names.js'
 
 const external = Object.values(outputs).flat()
@@ -41,13 +48,16 @@ export function toolCatalog({ options, projects, connections, extras = [], bash,
       extras,
       bash: true
     }),
+    ...waitTools({ approval: true, event: true }),
     ...connectionTools()
   ]
   return schemas.map(({ function: fn }) => {
     const name = fn.name
     const key = keys[name] || inspections[name]?.key
     let status = options[key] || 'Enabled'
-    if (external.includes(key)) {
+    if (name === 'wait_for_event') status = options['schedules.create'] === 'off' ? 'off' : 'PA · Ask'
+    else if (name === 'wait_for_approval') status = 'While a decision is pending'
+    else if (external.includes(key)) {
       const targets = connections.filter((c) => c.tool === key)
       status = targets.map((c) => c.name + ' · ' + c.mode).join(', ') || 'No enabled connection'
     } else if (Object.hasOwn(readerTools, name)) {

@@ -84,6 +84,7 @@ final class Workspace {
                     JSONObject a = approvals.getJSONObject(i);
                     LinearLayout box = panel();
                     long id = a.getLong("event");
+                    if (a.has("pipeLabel")) app.label(box, a.getString("pipeLabel"), 14, true).setTextColor(ACCENT);
                     if (a.has("ref")) {
                         app.label(box, a.getString("title"), 16, true);
                         facts(box, a);
@@ -299,6 +300,13 @@ final class Workspace {
         boolean approve = "approve".equals(choiceHint) && !item.has("choices") && !item.optBoolean("stale");
         if (!inline) link(list, "Back to Inbox", () -> app.open("Inbox"));
         LinearLayout box = panel();
+        if (item.has("pipeSteps")) {
+            app.label(box, item.getString("pipeLabel"), 15, true).setTextColor(ACCENT);
+            app.label(box, "Check the source and proposed action. Only the marked step is up for approval.", 14, false);
+            JSONArray steps = item.getJSONArray("pipeSteps");
+            LinearLayout chain = app.fold(box, "pipe/" + ref, "Inspect pipe", false);
+            for (int i = 0; i < steps.length(); i++) app.label(chain, steps.getString(i), 14, false);
+        }
         if (!inline) app.label(box, item.getString("title"), 18, true);
         if (item.has("destination")) app.label(box, item.getString("destination"), 15, false).setTextColor(ACCENT);
         facts(box, item);

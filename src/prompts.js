@@ -29,6 +29,7 @@ export function loadPrompts(source) {
     triageSystem,
     safeSystem,
     textSystem,
+    pipeSystem: read('reader_pipe'),
     transformSystem: read('reader_transform'),
     chatSystem: agent('pa_agent'),
     preview: { triage: triageSystem, hint: hintSystem, safe: safeSystem, text: textSystem },

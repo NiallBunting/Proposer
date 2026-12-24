@@ -17,6 +17,7 @@ import { validateConnection, outputs, proposerTurn } from '../src/connectors.js'
 import { capabilities } from '../src/assistant.js'
 import { inspectWorkspace } from '../src/workspace-tools.js'
 import { reviewEvidence } from '../src/dream.js'
+import { inputSearch } from '../src/input-search.js'
 import { activeModels } from '../src/models.js'
 
 const codec = {
@@ -366,6 +367,9 @@ test('input search exposes matches only, summaries only after owner release', as
   )
   assert.equal(before.state.inputSearch[0].matches[0].id, a)
   assert.ok(!JSON.stringify(before.state).includes(excerp))
+  const models = activeModels(s.live.list())
+  const query = 'SELECT summary FROM inputs WHERE id=' + a
+  assert.deepEqual((await inputSearch(s.desk.app, b, models).sql(query)).rows, [[null]])
   // The owner releases the answer; it also becomes a reusable summary.
   s.desk.dispatch('disclose', { id: a, token: item.token, approve: true })
   await s.live.evaluate()
@@ -373,6 +377,10 @@ test('input search exposes matches only, summaries only after owner release', as
   const c = s.receive('srch-c', 'Trip to paris dates.')
   await s.live.evaluate()
   const after = JSON.parse(s.privileged().at(-1))
+  assert.deepEqual((await inputSearch(s.desk.app, c, models).sql(query)).rows, [[excerp]])
+  assert.throws(() => inputSearch(s.desk.app, c, {}), /Search destination changed/)
+  const fresh = s.receive('srch-d', 'Fresh review')
+  assert.deepEqual((await inputSearch(s.desk.app, fresh, {}).sql(query)).rows, [[null]])
   assert.equal(after.state.inputSearch[0].matches.find((m) => m.id === a).summary, excerp)
   assert.equal(stateOf(s.live, c), 'no_action_needed')
 })
@@ -744,7 +752,7 @@ test('PA chat outputs deliver immediately on Allow', async (t) => {
 
 // ------------------------------------------------- the serialised request boundary
 
-const loopbackProposer = (t, bodies) => {
+const loopbackProposer = (t, bodies, firstCall) => {
   const server = createServer((req, res) => {
     let raw = ''
     req.on('data', (chunk) => (raw += chunk))
@@ -761,7 +769,10 @@ const loopbackProposer = (t, bodies) => {
                 tool_calls: [
                   {
                     type: 'function',
-                    function: { name: 'no_action_needed', arguments: '{"reason":"Nothing actionable."}' }
+                    function:
+                      bodies.length === 1 && firstCall
+                        ? firstCall
+                        : { name: 'no_action_needed', arguments: '{"reason":"Nothing actionable."}' }
                   }
                 ]
               }
@@ -778,6 +789,30 @@ const loopbackProposer = (t, bodies) => {
     })
   })
 }
+
+test('SQL results cross the wire without raw captures or rejected reader answers', async (t) => {
+  const bodies = []
+  const url = await loopbackProposer(t, bodies, {
+    name: 'query_sql',
+    arguments: JSON.stringify({ query: 'SELECT * FROM inputs', reason: 'Review earlier inputs' })
+  })
+  const secret = canary('raw')
+  const rejected = canary('rejected')
+  const s = setup(t, { complete: async () => 'invoice' })
+  const prior = s.receive('old', secret)
+  s.live.b.run("UPDATE events SET state='done' WHERE id=?", prior)
+  s.live.b.run('UPDATE quarantine SET rejected=? WHERE event=?', JSON.stringify([rejected]), prior)
+  s.live.api.proposerTurn = (c, ...args) => proposerTurn({ ...c, url }, ...args)
+  s.receive('new', 'Another invoice')
+  await s.live.evaluate()
+  assert.equal(bodies.length, 2)
+  const result = JSON.parse(JSON.parse(bodies[1]).messages.find((m) => m.role === 'tool').content)
+  assert.deepEqual(
+    result.rows.map((row) => row[0]),
+    [prior]
+  )
+  for (const value of [secret, rejected, 'private@example.test']) assert.ok(!bodies.join('').includes(value))
+})
 
 test('the privileged request boundary excludes state fields outside the allowlist', async (t) => {
   const leak = canary('leak')

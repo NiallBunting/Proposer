@@ -58,7 +58,7 @@ export function workFor(bus, id, steps, privateDetails = true) {
     item.group = toolGroup(item.tool)
     if (privateDetails) item.input = JSON.stringify(args, null, 2)
     if (s.workspaceRead) inspection = item
-    if (search) item.result = s.outcome
+    if (search || call?.name === 'query_sql') item.result = s.outcome
     items.push(item)
   }
   // Delayed reviews are separate from the original turn's elapsed time.

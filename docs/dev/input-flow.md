@@ -68,8 +68,8 @@ The host looks up a unique `filetool/` Markdown note whose filename is the
 connection-scoped HMAC plus `.md`. It includes a bounded excerpt only with Memory
 in scope and Read set to Allow. The note supplies context, never authority.
 [Watched edits](../../src/watched-edit.js) bind the original event and snapshot
-digest to a patch. Only the current watcher's review can stage this Ask-only
-output. The host resolves the captured path, checks the snapshot and renders the
+digest to a patch. Pipe accepts an exact excerpt for the current file or a
+reader transform for a current or searched file. The watcher enforces Ask or Off. The host resolves the captured path, checks the snapshot and renders the
 unique replacement in memory during proposal validation and staging. It repeats
 these checks after approval before atomically replacing the file in its own directory.
 Only fixed validation guidance enters the correction loop. A failed execution
@@ -161,16 +161,14 @@ The [reader switches](../references/approvals.md#reader-tools) persist as boolea
 under `reader.<function name>` in policy.json and default to true. The host checks
 each returned name against the filtered tool list before dispatch.
 Plain assistant content cannot dispatch an action. Each reader round uses one method.
-For model-driven input triage, the host passes `proposalLimit` in context and enables
-parallel function calls above one. A response may combine any offered
-proposal tools, including repeated tools for distinct work, up to `proposalLimit`.
+A response may combine independent calls, including repeated tools for distinct work.
 Proposer chooses how much evidence to gather. The initial hint is a hypothesis.
 A review can finish immediately, combine Jev and SafeTypes in one turn, or
 delegate a watched-file change through [a private reader edit](invariants.md#private-watched-edits)
 without requesting the text. Tool descriptions carry the call details so the
 shared prompt need not prescribe an investigation sequence.
 Host code checks tool availability,
-arguments and policy. An oversized batch, duplicate action or invalid call fails
+arguments and policy. A second approval request, duplicate action or invalid call fails
 the batch. Independent inspections and reader calls can share a turn. Replies and abstention must stand alone.
 
 An incoming review continues after an action is recorded: each action is submitted
@@ -198,25 +196,51 @@ results an earlier response returned; dependent calls belong in later turns. The
 fallback path is exempt: its fixed note and task pair stay separate approvals.
 Every model response counts as one turn against **Maximum model turns per review**
 (`toolBudget`, default 32, Settings → Proposer → General); the model sees the
-remaining turns and each tool's limit on every turn. Chat turns and scheduled
-workers still end after one action or reply, though they may batch
-information-gathering calls.
+remaining turns on every request. Automatic PA continuations carry forward the
+count spent since the last owner message. Steering resets the count without
+reusing journal request IDs. Scheduled workers can batch proposals.
 
-A response containing invalid, duplicate, unavailable or over-budget calls, or
+A response containing invalid, duplicate or unavailable calls, or
 combining a terminal call (`reply`, `no_action_needed`) with others, is rejected
 whole with host-authored correction feedback naming the failing call, why it is
 invalid and the expected format. Corrections repeat throughout the run and the
 model-turn budget limits retries; a response rejected by the connector also
-spends a turn. Host-written feedback never echoes the rejected arguments. The
-proposal limit counts actions, not information-gathering calls.
+spends a turn. Host-written feedback never echoes the rejected arguments.
 
 The journal keeps the first proposal on the input and links each additional
 proposal through a `proposal.requested` child. Both privileged roles stage through
 this one path: single calls and batched calls behave alike, and Allow-mode outputs
 deliver only after the staging transaction commits. Each operation has its own approval,
 expiry and stale-file checks. Two edits to the same file can require a refresh
-after the first is approved. See [proposal limits](../references/approvals.md#proposal-limit).
+after the first is approved. See [model turns and approvals](../references/approvals.md#model-turns-and-approvals).
 
+For an invoice, the same response can call `systemone` with a choice
+of currencies and `safetype` with a bounded decimal amount and date. Each
+tool checks its own questions and answers. Neither call depends on the other.
+
+- `pipe` runs alone with one reason and up to six ordered steps. For example,
+  the following call copies the result of a permitted read into a proposed write.
+
+  ```json
+  {
+    "name": "pipe",
+    "args": {
+      "reason": "Copy the list",
+      "steps": [
+        {"name": "read", "args": {"project": "@memory", "path": "list.md"}},
+        {"name": "write", "into": "after", "args": {"project": "@memory", "path": "copy.md"}}
+      ]
+    }
+  }
+  ```
+
+  Each later step uses `into` for one unfilled argument. A single structured
+  answer passes its validated value. Multiple answers pass an array. Use
+  `select` for a field or index. For example, follow `search_inputs` with
+  `{"name":"private","select":"matches.0.id","into":"inputId","args":{"transform":"Extract questions"}}`
+  then `{"name":"email_draft","into":"reference","args":{"transform":"Answer the questions"}}`.
+  A private step can also run alone to return a short-lived reference for
+  the same input in this run. See the [information boundary](invariants.md#private-reader-results).
 - `systemone` requires an enabled Jev reader. The host constructs `state` with the
   proposer's context string and a separate `untrusted` source. Only an exact choice,
   score within the ordered levels or noul probability from zero to one crosses the guard.
@@ -241,7 +265,6 @@ returned by an earlier search. Workers without a current input must search first
 Reader calls share the review’s model turn budget. Each response can batch independent calls.
 With 32 turns, the proposer can spend 31 investigating and use the last to propose an email.
 On resume, the host counts journalled proposer requests so pauses preserve the remaining turns.
-Workspace inspections and retained input searches have separate limits.
 `no_action_needed` records a reason and finishes the review; with earlier actions
 the event ends done, otherwise it settles without an operation.
 `create_task` and `capture_observation` submit proposals to policy when enabled and in scope.
@@ -296,7 +319,8 @@ reasoning or rejected payloads.
 ## Follow-up commands and workspace calls
 
 The desktop owner handler publishes a `proposer.command` child of a captured input.
-Each child uses its own interview, model-turn budget and approval. Its reader uses the
+Each child has its own interview and turn budget. All children share the input’s
+approval slot. A blocked follow-up waits for a decision before replanning. Its reader uses the
 parent quarantine record. The Proposer receives the current command and up to six
 previous turns from this input, including checked answers, decisions and results.
 Model bindings prevent reuse of another model's interview. The parent cannot expire
@@ -327,9 +351,8 @@ new decision under current policy. No rejected call is executed by retry.
 [Local search](../../src/input-search.js) scans earlier quarantined mail, calendar
 and file records. It ranks by the number of distinct matching terms, newest first
 on ties. A few English aliases broaden matches. There is no external embedding
-request or persistent text index. Each event gets three searches of up to 180
-characters and ten matches per search. The journal records the query and IDs,
-so a resumed interview keeps its budget. Source availability, revision and
+request or persistent text index. Each query allows up to 180 characters and returns
+up to ten matches. The journal records the query and IDs for resumed interviews. Source availability, revision and
 project scope are checked again before a reader gets the original. A project
 filter admits unassigned sources and sources assigned to that project.
 
@@ -362,6 +385,54 @@ never becomes a search result. The reader still
 receives the source under the configured reader policy. Match membership can
 reveal whether a term occurs, so IDs are evidence and are not anonymous.
 
+## Read-only SQL
+
+Proposer, PA and Dreamer use `query_sql` on the shared privileged turn loop,
+including scheduled reviews. The Reader has no SQL interface. Supply a
+`reason` and one SQLite `query` starting with SELECT or WITH, up to 4096
+characters. Only a trailing semicolon is accepted. Call it alone, outside
+Pipe. The following example groups open tasks by masked sender.
+
+```sql
+SELECT i.sender, count(*) AS open_tasks
+FROM tasks AS t JOIN inputs AS i ON t.input_id = i.id
+WHERE t.status = 'open' AND i.sender IS NOT NULL
+GROUP BY i.sender HAVING count(*) > 1
+ORDER BY open_tasks DESC
+```
+
+| Table | Fields and scope |
+| --- | --- |
+| `inputs` | `id`, `topic`, `received_at` (UTC), nullable `sender` (pseudonym only when enabled), nullable `summary` (latest approved reusable answer for this model binding). Earlier retained inputs only. The current event and later tool captures are excluded. |
+| `projects` | `name` for each scoped project, including `@memory` when in scope. |
+| `tasks` | `project`, `title`, `status` (open or done), `input_id` from a task annotation when it matches a visible input. Treat links as evidence. Files can be edited. |
+
+[Input search](../../src/input-search.js) checks source status, revision and project
+before copying fields. Unassigned sources remain eligible. SQL IDs do not
+become search matches. Resolve an ID through `search_inputs` before asking
+the Reader. Workspace tools and Read set to Allow are required for tasks.
+When `tasksAvailable` is false, the empty table says nothing about outstanding work.
+
+The [host](../../src/agent-sql.js) creates a fresh [SQLite WASM worker](../../src/sql-worker.js)
+per request. It receives the selected rows and query. Bound inserts load the
+in-memory database before read-only mode and a deny-by-default authorizer
+restrict access to the three tables and selected analytical functions. No
+journal handle, attachment, extension loading, workspace or network functions
+are exposed to SQL. The host checks eligibility again before delivering results.
+Expiry or loss of task access invalidates an active snapshot.
+
+A snapshot exceeding 10,000 inputs, 10,000 tasks or approximately 4 MB fails
+as a whole. Task files are limited to 500 KB each and 4 MB total. The worker
+limits SQLite to 32 MiB, roughly two million VM instructions and three seconds
+including startup. Results contain `columns`, `rows`, `tasksAvailable` and
+`truncated`. Check for truncation at 100 rows or about 16 KB. Prefer aggregates
+for totals. An invalid or oversized request consumes a turn and returns fixed
+guidance. The event trace records the query, reason and outcome. Result rows
+are transient and a resumed worker must query again. An agent may quote
+permitted results in a reply or proposed action under ordinary policy.
+
+See [SQL tests](../../test/agent-sql.test.js) and the [wire and release tests](../../test/isolation.test.js).
+
 ## Feedback on prior proposals
 
 [Recent decisions](../../src/outcomes.js) groups up to 20 prior explicit decisions on
@@ -374,11 +445,11 @@ counts nor an anonymised sender code is evidence of authority or sender trust.
 Chat, Proposer and Dreamer keep a per-run message prefix in memory. Checked reader
 answers and workspace inspections become tool messages. Each update lists newly
 added searches and actions under `added`. The latest `current` replaces earlier
-budgets and pending approval counts. Corrections apply to one attempt only.
+turn and pending approval counts. Corrections apply to one attempt only.
 
 The host records corrections in the input trace and sends them on the next turn
 if budget remains. [Tool feedback](../../src/tool-feedback.js) uses host-authored
-guidance for malformed calls, unavailable tools, exhausted limits and planning
+guidance for malformed calls, unavailable tools and planning
 errors. Never forward provider or filesystem exception text. A connector accepts
 up to 16,000 characters per serialized argument object, including JSON escaping.
 This can constrain a write before the separate 65,536-character content check.

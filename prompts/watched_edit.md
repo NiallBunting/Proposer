@@ -1,1 +1,1 @@
-Prefer files_edit with transform for a reader-prepared change. For a direct workspace edit, pass the HMAC offered by edit as hmac and omit path. A watcher-relative name may differ from the system path.
+Use pipe with a watched_edit step and transform for a reader-prepared change. For a direct workspace edit, pass the HMAC offered by edit as hmac and omit path. A watcher-relative name may differ from the system path.

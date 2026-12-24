@@ -17,6 +17,8 @@ const labels = {
   conflict: 'File changed before execution',
   disclosure: 'Waiting for a disclosure decision',
   no_action_needed: 'No action needed',
+  waiting_event: 'Waiting for an event',
+  waiting_approval: 'Waiting for approval',
   agent: 'Review in progress'
 }
 const status = (state) => labels[state] || readable(state)

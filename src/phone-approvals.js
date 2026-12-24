@@ -1,7 +1,7 @@
 import { sourceThread } from './phone-history.js'
 import { editDiff, diffHighlights } from './diff-highlight.js'
 import { disclosureRequests, approvalView } from './approval-view.js'
-import { describeApproval, describeDisclosure } from './approval-labels.js'
+import { describeApproval, describeDisclosure, pipeLabel, pipeLines } from './approval-labels.js'
 import { isRoleAddress, updateContact } from './contacts.js'
 import { disclosures, disclose } from './agents.js'
 import { digest } from './policy.js'
@@ -30,6 +30,11 @@ function context(bus, id) {
     threads: bus.all('SELECT id,title FROM threads'),
     name: (id) => ({ '@memory': 'Personal memory', '@config': 'Settings' })[id] || id
   }
+}
+
+function pipeInfo(info, detail) {
+  if (!info.pipe) return {}
+  return { pipeLabel, ...(detail && { pipeSteps: pipeLines(info.pipe) }) }
 }
 
 export function phoneSummary(app, row, detail = false) {
@@ -65,6 +70,7 @@ export function phoneSummary(app, row, detail = false) {
     const summary = {
       event,
       ref,
+      ...pipeInfo(info, detail),
       title: info.request,
       trigger: info.trigger,
       reason: info.reason,
@@ -88,6 +94,7 @@ export function phoneSummary(app, row, detail = false) {
   const summary = {
     event,
     ref,
+    ...pipeInfo(info, detail),
     title: info.request,
     trigger: info.trigger,
     reason: info.reason,
@@ -109,7 +116,11 @@ export function phoneSummary(app, row, detail = false) {
     return {
       ...result,
       content: JSON.stringify(plan.call, null, 2),
-      explanation: plan.inspection ? 'The model will receive the result of this tool call.' : 'Exact request'
+      explanation: plan.pipe?.privateRead
+        ? 'Approving sends this file as the email body. This read stays private from the agent.'
+        : plan.inspection
+          ? 'The model will receive the result of this tool call.'
+          : 'Exact request'
     }
   const preview = editDiff(before, after, { excerpt, phone: true })
   if (!preview) return { ...result, before, after }

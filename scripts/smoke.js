@@ -67,7 +67,7 @@ const server = createServer((req, res) => {
         const message = request.messages[1].content
         const parts = message.split('\n\n')
         const snapshot = JSON.parse(
-          request.tools ? parts.findLast((part) => part.startsWith('{"proposalLimit":')) : message
+          request.tools ? parts.findLast((part) => part.startsWith('{"turnBudget":')) : message
         )
         if (request.tools) {
           snapshot.workspaceResults = request.messages.filter((m) => m.tool_call_id?.startsWith('workspace_'))
@@ -87,7 +87,13 @@ const server = createServer((req, res) => {
           }
         }
         if (JSON.parse(body).messages[0].content.includes('dictionary word'))
-          content = snapshot.text?.includes?.('unclear subject') ? 'message' : 'invoice'
+          content = snapshot.text?.includes?.('unclear subject')
+            ? 'message'
+            : snapshot.text?.includes?.('private reply')
+              ? 'letter'
+              : 'invoice'
+        if (snapshot.to === 'email_draft')
+          content = JSON.stringify({ subject: 'Draft subject', body: 'Owner-only draft canary' })
         if (snapshot.question) {
           await firstBatch.promise
           content =
@@ -114,17 +120,26 @@ const server = createServer((req, res) => {
                 snapshot.description?.includes('note.txt') &&
                 !snapshot.previousActivity.at(-1)?.result
                 ? {
-                    name: 'files_create',
+                    name: 'pipe',
                     arguments: JSON.stringify({
                       reason: 'Writing the note.',
-                      connection: file.connection,
-                      name: 'note.txt',
-                      body: 'Hello'
+                      steps: [
+                        { name: 'read', args: { project: '@memory', path: 'sample.md' } },
+                        {
+                          name: 'files_create',
+                          into: 'body',
+                          args: { connection: file.connection, name: 'note.txt' }
+                        }
+                      ]
                     })
                   }
                 : {
                     name: 'reply',
-                    arguments: JSON.stringify({ reason: 'Checked', message: 'Synthetic PA reply' })
+                    arguments: JSON.stringify({
+                      reason: 'Checked',
+                      message: 'Synthetic PA reply',
+                      progress: { objective: 'Check the reservation', completed: ['Located booking'] }
+                    })
                   }
               : snapshot.ownerCommand
                 ? !snapshot.workspaceResults?.length
@@ -154,6 +169,17 @@ const server = createServer((req, res) => {
                     name: answered ? 'no_action_needed' : 'ask',
                     arguments: JSON.stringify(answered ? { reason: 'Booking noted.' } : { question })
                   }
+          if (snapshot.hint === 'letter') {
+            fn.name = snapshot.takenActions.length ? 'no_action_needed' : 'pipe'
+            fn.arguments = JSON.stringify(
+              snapshot.takenActions.length
+                ? { reason: 'Draft ready' }
+                : {
+                    reason: 'Draft only',
+                    steps: [{ name: 'email_draft', args: { transform: 'Prepare a reply' } }]
+                  }
+            )
+          }
           if (snapshot.worker === 'task.due') {
             fn.name = drawTile ? 'notify_draw' : 'notify_user'
             fn.arguments = JSON.stringify({
@@ -199,11 +225,21 @@ const server = createServer((req, res) => {
                   name: 'search_inputs',
                   arguments: JSON.stringify({ query: 'cabin', reason: 'Find the booking' })
                 }
-              : fn
+              : !snapshot.workspaceResults.length
+                ? {
+                    name: 'query_sql',
+                    arguments: JSON.stringify({
+                      query: 'SELECT count(*) FROM inputs',
+                      reason: 'Count earlier inputs'
+                    })
+                  }
+                : fn
             res.writeHead(200, { 'content-type': 'text/event-stream' })
             const emit = (delta, finish_reason = null) =>
               res.write('data: ' + JSON.stringify({ choices: [{ delta, finish_reason }] }) + '\n\n')
-            emit({ reasoning_text: first ? 'Searching' : 'Synthetic' })
+            emit({
+              reasoning_text: first ? 'Searching' : call.name === 'query_sql' ? 'Counting' : 'Synthetic'
+            })
             await (first ? firstThought : secondThought).promise
             emit({ reasoning_content: first ? ' for details' : ' detail' })
             if (first) await nextFragment.promise
@@ -421,13 +457,8 @@ try {
   await page.locator('summary').filter({ hasText: 'safetype' }).first().click()
   await text('Proposer triage').waitFor()
   await page.locator('.settingsNav').getByText('Proposer').click()
-  const proposalLimit = page.getByLabel('Maximum proposals per input')
-  assert.equal(await proposalLimit.inputValue(), '2')
-  await proposalLimit.selectOption('3')
-  await page.locator('.settingsNav').getByText('General', { exact: true }).click()
-  await page.locator('.settingsNav').getByText('Proposer').click()
-  assert.equal(await proposalLimit.inputValue(), '3')
-  await proposalLimit.selectOption('2')
+  assert.equal(await page.getByLabel('Maximum proposals per input').count(), 0)
+  assert.equal(await page.getByLabel('Maximum model turns per review').inputValue(), '32')
   await page.locator('.tabs').getByText('Inputs', { exact: true }).click()
   for (const name of ['Disclosure', 'Ask', 'Jev', 'SafeTypes']) {
     const control = page.getByRole('switch', { name, exact: true })
@@ -436,7 +467,10 @@ try {
     await page.getByRole('switch', { name, exact: true, checked: true }).waitFor()
   }
   await click('Outputs')
-  await page.getByText(/email\.send · /).first().waitFor()
+  await page
+    .getByText(/email\.send · /)
+    .first()
+    .waitFor()
   const widgetAccess = page.locator('.pref').filter({ has: page.getByLabel('notify.draw', { exact: true }) })
   assert.match(await widgetAccess.innerText(), /Proposer · Scheduled · Dreamer · PA chat/)
   await page.getByLabel('projects.create_task').selectOption('allow')
@@ -747,6 +781,7 @@ try {
   await text('Remove access').waitFor({ state: 'detached' })
   await page.getByLabel('workspace.edit').selectOption('off')
   await page.getByLabel('workspace.edit').selectOption('ask')
+  await page.getByLabel('workspace.read').selectOption('allow')
   await click('File / Folder Watcher')
   const pollForm = page.locator('.pollInterval').filter({ has: page.getByLabel('Poll every (seconds)') })
   const poll = pollForm.getByLabel('Poll every (seconds)')
@@ -797,7 +832,11 @@ try {
   await click('Save')
   await text('Connection saved').waitFor()
   await click('Check now')
-  await text('Listening for new changes').waitFor()
+  // A background check can establish the baseline before Check now runs.
+  await page
+    .locator('.result')
+    .filter({ hasText: /^(Listening for new changes|0 input\(s\) checked) ·/ })
+    .waitFor()
   writeFileSync(join(watched, 'invoice.txt'), 'Sample line for diff')
   await click('Check now')
   // A detected change shows a countdown before it is processed.
@@ -836,14 +875,23 @@ try {
   await click('Test connection')
   await page.locator('.result').filter({ hasText: 'Connected' }).first().waitFor()
   await nav('Chat')
+  writeFileSync(join(dir, 'home/workspace/memory/sample.md'), 'Hello')
   await page.getByLabel('Message', { exact: true }).fill('Write note.txt in the watcher with content Hello')
   await click('Send')
+  await page.locator('.decision .pipeBadge').waitFor()
   await nav('Inbox')
-  await page.locator('.approval').filter({ hasText: 'note.txt' }).getByText('Review').click()
+  const pipeCard = page.locator('.approval').filter({ hasText: 'note.txt' })
+  await pipeCard.getByText('Pipe · Untrusted input').waitFor()
+  await pipeCard.getByText('Review').click()
+  await page.locator('.modal .pipeReview summary').click()
+  await page.locator('.modal .pipeReview pre').filter({ hasText: 'sample.md' }).waitFor()
+  await page.locator('.modal .pipeCurrent').filter({ hasText: 'result → body' }).waitFor()
   await click('Approve')
   await text('Completed').waitFor()
   assert.equal(readFileSync(join(watched, 'note.txt'), 'utf8'), 'Hello')
   await nav('Settings')
+  await page.locator('.settingsNav').getByText('Workspace', { exact: true }).click()
+  await page.getByLabel('workspace.read').selectOption('ask')
   await page.locator('.settingsNav').getByText('Email').click()
   await page.locator('.settingsContent').getByText('Add mailbox').click()
   await page.screenshot({ scale: 'css', path: join(dir, 'mail.png') })
@@ -886,7 +934,7 @@ try {
   firstThought.resolve()
   await liveWork.getByText('Searching for details', { exact: true }).waitFor()
   nextFragment.resolve()
-  await liveWork.getByText('Synthetic', { exact: true }).waitFor()
+  await liveWork.getByText('Counting', { exact: true }).waitFor()
   await liveWork.getByText('Searching for details').waitFor({ state: 'hidden' })
   const toolRow = liveWork.locator('.workTool summary').filter({ hasText: 'Find the booking' })
   await toolRow.locator('svg.lucide-box').waitFor()
@@ -900,8 +948,15 @@ try {
   secondThought.resolve()
   await resume.waitFor({ state: 'hidden' })
   await text('Synthetic PA reply').waitFor()
+  const checklist = chat.locator('details').filter({ hasText: 'Progress · Check the reservation' }).last()
+  await checklist.locator('summary').first().click()
+  await checklist.getByText('Located booking', { exact: true }).waitFor()
   const paTurn = page.locator('.chatWork').filter({ hasText: 'Find the booking' }).last()
   await paTurn.getByText('Checked', { exact: true }).waitFor({ state: 'attached' })
+  const sqlResult = proposerTurns
+    .flat()
+    .find((m) => m.tool_call_id === 'workspace_1' && m.content.includes('count(*)'))
+  assert.ok(sqlResult && JSON.parse(sqlResult.content).rows[0][0] > 0)
   assert.equal(await paTurn.getAttribute('open'), null)
   assert.equal(await paTurn.locator('.systemPrompt, .inputMessage').count(), 0)
   await paTurn.locator(':scope > summary').click()
@@ -998,8 +1053,14 @@ try {
   await reflection.locator('.workTool pre').filter({ hasText: 'Lead with the next action.' }).waitFor()
   await reflection.getByText('Details', { exact: true }).click()
   const editPreview = page.locator('.modal .approvalDiff')
-  await editPreview.locator('.removal mark').filter({ hasText: /^last$/ }).waitFor()
-  await editPreview.locator('.addition mark').filter({ hasText: /^next$/ }).waitFor()
+  await editPreview
+    .locator('.removal mark')
+    .filter({ hasText: /^last$/ })
+    .waitFor()
+  await editPreview
+    .locator('.addition mark')
+    .filter({ hasText: /^next$/ })
+    .waitFor()
   for (const side of ['above', 'below']) {
     const more = editPreview.getByText('Show more ' + side)
     await more.click()
@@ -1073,6 +1134,16 @@ try {
   await page.locator('.stepReleased').filter({ hasText: 'A booking needs attention.' }).waitFor()
   await page.locator('.inputTimeline .stepLabel').filter({ hasText: 'No action needed' }).waitFor()
   assert.match(JSON.stringify(lastEmailTurn()), /booking needs attention/)
+  await page.keyboard.press('Escape')
+  await nav('Inputs')
+  await click('Add input')
+  await page.locator('textarea[name=body]').fill('Please prepare a private reply')
+  await click('Process input')
+  await page.locator('.mailOverview pre').filter({ hasText: 'Owner-only draft canary' }).waitFor()
+  await page.keyboard.press('Escape')
+  await page.locator('button.input').filter({ hasText: 'Email draft' }).first().click()
+  await text('Email draft · owner only · unsent').waitFor()
+  assert.doesNotMatch(JSON.stringify(proposerTurns), /Owner-only draft canary/)
   await page.keyboard.press('Escape')
   await nav('Scheduled')
   await click('New job')

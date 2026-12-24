@@ -170,7 +170,7 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
       '',
       system,
       {
-        proposalLimit: system === 'capture_observation' ? 2 : 1,
+        turnBudget: 1,
         readerValidationError: system === 'no_action_needed' ? 'Include state.' : undefined,
         markdown: {},
         input: 'Test',
@@ -186,7 +186,7 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
     (await turn('capture_observation')).map((call) => call.name),
     ['capture_observation', 'create_task']
   )
-  // Parallel calls are available regardless of the proposal limit.
+  // Several calls may share the only turn.
   assert.deepEqual(
     (await turn('batch')).map((call) => call.name),
     ['capture_observation', 'create_task']

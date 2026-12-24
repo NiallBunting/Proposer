@@ -552,24 +552,8 @@ export default function Settings({ app }) {
                   {tab === 'General' ? (
                     <>
                       <Row
-                        title="Maximum proposals per input"
-                        desc="The assistant chooses which actions to propose together. Review each separately. Reader questions have their own limit."
-                      >
-                        <select
-                          aria-label="Maximum proposals per input"
-                          value={o.proposalLimit}
-                          onChange={(e) => change('proposalLimit', Number(e.target.value))}
-                        >
-                          {Array.from({ length: 10 }, (_, index) => index + 1).map((n) => (
-                            <option key={n} value={n}>
-                              {n === 2 ? '2 (default)' : n}
-                            </option>
-                          ))}
-                        </select>
-                      </Row>
-                      <Row
                         title="Maximum model turns per review"
-                        desc="Every model response counts as one turn, however many independent calls it contains. Reader calls share this budget. Searches and workspace inspections have separate limits. Start a chat message with /finish to allow twice this many turns for that request."
+                        desc="Every model response counts as one turn, however many independent calls it contains. Reader calls share this budget. Each new owner message resets the budget. Automatic follow-ups share the remaining turns. Only one approval can wait in a chat."
                       >
                         <input
                           className="budgetInput"
